@@ -1,0 +1,30 @@
+#include "driverlib.h"
+#include "device.h"
+
+// SYSCLK = 10 MHz INTOSC2 * 40 / (1 * 2 * 1) = 200 MHz. SysCtl_delay burns
+// 5 cycles per count, so 20,000,000 counts = 500 ms.
+#define SYSCLK_CFG (SYSCTL_OSCSRC_OSC2 | SYSCTL_IMULT(40) | SYSCTL_REFDIV(1) | \
+                    SYSCTL_ODIV(2) | SYSCTL_SYSDIV(1) | SYSCTL_PLL_ENABLE)
+#define HALF_PERIOD_COUNTS 20000000UL
+
+void main(void)
+{
+    SysCtl_disableWatchdog();
+    SysCtl_setClock(SYSCLK_CFG);
+
+    GPIO_setPadConfig(DEVICE_GPIO_PIN_LED1, GPIO_PIN_TYPE_STD);
+    GPIO_setDirectionMode(DEVICE_GPIO_PIN_LED1, GPIO_DIR_MODE_OUT);
+    GPIO_setPinConfig(DEVICE_GPIO_CFG_LED1);
+
+    for(;;)
+    {
+        GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
+        SysCtl_delay(HALF_PERIOD_COUNTS);
+    }
+}
+
+// Required by the driverlib debug build's ASSERT().
+void __error__(const char *filename, uint32_t line)
+{
+    ESTOP0;
+}
