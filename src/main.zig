@@ -8,23 +8,44 @@
 const std = @import("std");
 const Io = std.Io;
 
+const easycli = @import("parser");
 const emu = @import("c2000_emulator");
 
 /// Default cycle budget for the run: 0.5 s of emulated time at 200 MHz.
 const default_max_cycles: u64 = 100_000_000;
 
+const Args = struct {
+    program: []const u8,
+};
+
+const Options = struct {
+    max_cycles: u64 = default_max_cycles,
+};
+
+const arg_doc = [_]easycli.ArgInfo{
+    .{ .name = "program", .help = "C28x executable (.out) to load" },
+};
+
+const opt_doc = [_]easycli.OptionInfo{
+    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles if `main` is not reached" },
+};
+
+const Parser = easycli.CliParser(.{
+    .args = Args,
+    .opts = Options,
+    .opts_info = &opt_doc,
+    .args_info = &arg_doc,
+    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it up to `main`.",
+});
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
 
-    const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 2 or args.len > 3) usage(args[0]);
-    const max_cycles = if (args.len == 3)
-        std.fmt.parseInt(u64, args[2], 0) catch usage(args[0])
-    else
-        default_max_cycles;
+    const params = if (try Parser.runStandalone(init)) |p| p else return;
+    const max_cycles = params.options.max_cycles;
 
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(64 << 20));
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
     const entry = try emu.loader.load(&mem, &elf);
@@ -59,14 +80,4 @@ pub fn main(init: std.process.Init) !void {
     const event = try cpu.runUntil(@intCast(main_symbol.value), max_cycles);
     try out.print("\nrun: stopped at 0x{x:0>6} after {d} cycles ({t})\n", .{ cpu.pc, cpu.cycles, event });
     try out.flush();
-}
-
-fn usage(program: []const u8) noreturn {
-    std.debug.print(
-        \\usage: {s} <program.out> [max_cycles]
-        \\  max_cycles: stop the run after this many CPU cycles if `main` is not
-        \\              reached (default {d}; accepts 0x/0o/0b prefixes and _)
-        \\
-    , .{ program, default_max_cycles });
-    std.process.exit(2);
 }

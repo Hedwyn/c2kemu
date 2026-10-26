@@ -14,6 +14,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    const easycli = b.dependency("zig_easy_cli", .{}).module("parser");
+
     const exe = b.addExecutable(.{
         .name = "c2000_emulator",
         .root_module = b.createModule(.{
@@ -22,6 +24,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "c2000_emulator", .module = mod },
+                .{ .name = "parser", .module = easycli },
             },
         }),
     });
