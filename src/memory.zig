@@ -5,14 +5,17 @@
 //! space; the region table below only decides which addresses exist (RAM, flash,
 //! ROM, OTP, peripheral frames) and is used to reject accesses to unmapped space.
 //!
-//! Peripheral frames are plain storage for now: registers read back what was
-//! written, until device models take over their address ranges. No protection is
-//! modelled (EALLOW, DCSM zones, write-ignore on flash/ROM).
+//! Device models (see `mmio`) can be attached to address ranges: accesses there
+//! are routed to the device, and the backing storage is left untouched. Mapped
+//! addresses without a device, including unmodelled peripheral registers, behave
+//! as plain storage. No protection is modelled (EALLOW, DCSM zones, write-ignore
+//! on flash/ROM).
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const mmio = @import("mmio.zig");
 
 /// 22-bit word address.
 pub const Address = u22;
@@ -122,19 +125,42 @@ comptime {
 
 pub const Error = error{UnmappedAddress};
 
+pub const AttachError = error{ UnmappedAddress, DeviceOverlap, TooManyDevices } ||
+    std.mem.Allocator.Error;
+
+/// Device attached to an address range.
+pub const Mapping = struct {
+    start: Address,
+    /// Length in 16-bit words.
+    len: u23,
+    device: mmio.Device,
+
+    pub fn contains(self: Mapping, addr: Address) bool {
+        return addr >= self.start and addr - self.start < self.len;
+    }
+};
+
+const no_device: u8 = 0xFF;
+/// Several devices share the page: lookups scan the whole device list.
+const multi_device: u8 = 0xFE;
+
 pub const Memory = struct {
     regions: []const Region,
     words: []u16,
     /// Region index for each page, or `no_region`.
     page_region: *[page_count]u8,
+    devices: std.ArrayList(Mapping),
+    /// Device index for each page, `no_device` or `multi_device`.
+    page_device: *[page_count]u8,
 
-    /// All mapped memory starts zeroed.
+    /// All mapped memory starts zeroed, with no device attached.
     pub fn init(gpa: std.mem.Allocator, regions: []const Region) std.mem.Allocator.Error!Memory {
         const words = try gpa.alloc(u16, address_space_words);
         errdefer gpa.free(words);
         @memset(words, 0);
 
         const page_region = try gpa.create([page_count]u8);
+        errdefer gpa.destroy(page_region);
         @memset(page_region, no_region);
         for (regions, 0..) |region, i| {
             const first = region.start / page_words;
@@ -142,13 +168,54 @@ pub const Memory = struct {
             @memset(page_region[first..last], @intCast(i));
         }
 
-        return .{ .regions = regions, .words = words, .page_region = page_region };
+        const page_device = try gpa.create([page_count]u8);
+        @memset(page_device, no_device);
+
+        return .{
+            .regions = regions,
+            .words = words,
+            .page_region = page_region,
+            .devices = .empty,
+            .page_device = page_device,
+        };
     }
 
     pub fn deinit(self: *Memory, gpa: std.mem.Allocator) void {
         gpa.free(self.words);
         gpa.destroy(self.page_region);
+        self.devices.deinit(gpa);
+        gpa.destroy(self.page_device);
         self.* = undefined;
+    }
+
+    /// Routes accesses to `[start, start + len)` to `device`. The range must be
+    /// even-aligned, so that 32-bit accesses never straddle a device boundary, and
+    /// lie within one mapped region.
+    pub fn attach(self: *Memory, gpa: std.mem.Allocator, start: Address, len: u23, device: mmio.Device) AttachError!void {
+        std.debug.assert(start % 2 == 0 and len % 2 == 0 and len > 0);
+        const region = self.regionAt(start) orelse return error.UnmappedAddress;
+        if (@as(u23, start) + len > region.end()) return error.UnmappedAddress;
+        const mapping: Mapping = .{ .start = start, .len = len, .device = device };
+        for (self.devices.items) |other| {
+            if (start < @as(u23, other.start) + other.len and other.start < @as(u23, start) + len)
+                return error.DeviceOverlap;
+        }
+        if (self.devices.items.len >= multi_device) return error.TooManyDevices;
+
+        const index: u8 = @intCast(self.devices.items.len);
+        try self.devices.append(gpa, mapping);
+        const first = start / page_words;
+        const last = (@as(u23, start) + len - 1) / page_words;
+        for (self.page_device[first .. last + 1]) |*slot| {
+            slot.* = if (slot.* == no_device) index else multi_device;
+        }
+    }
+
+    /// Advances every attached device by `cycles` CPU cycles.
+    pub fn advance(self: *Memory, cycles: u64) void {
+        for (self.devices.items) |mapping| {
+            if (mapping.device.vtable.tick) |tick| tick(mapping.device.ctx, cycles);
+        }
     }
 
     pub fn regionAt(self: *const Memory, addr: Address) ?*const Region {
@@ -157,31 +224,48 @@ pub const Memory = struct {
         return &self.regions[index];
     }
 
+    pub fn deviceAt(self: *const Memory, addr: Address) ?*const Mapping {
+        const index = self.page_device[addr / page_words];
+        if (index == no_device) return null;
+        if (index != multi_device) {
+            const mapping = &self.devices.items[index];
+            return if (mapping.contains(addr)) mapping else null;
+        }
+        for (self.devices.items) |*mapping| {
+            if (mapping.contains(addr)) return mapping;
+        }
+        return null;
+    }
+
     fn check(self: *const Memory, addr: Address) Error!void {
         if (self.page_region[addr / page_words] == no_region) return error.UnmappedAddress;
     }
 
-    pub fn read16(self: *const Memory, addr: Address) Error!u16 {
+    pub fn read16(self: *Memory, addr: Address) Error!u16 {
         try self.check(addr);
+        if (self.deviceAt(addr)) |m| return @truncate(m.device.read(addr - m.start, .w16));
         return self.words[addr];
     }
 
     pub fn write16(self: *Memory, addr: Address, value: u16) Error!void {
         try self.check(addr);
+        if (self.deviceAt(addr)) |m| return m.device.write(addr - m.start, value, .w16);
         self.words[addr] = value;
     }
 
     /// 32-bit accesses are aligned by the C28x: the address LSB is ignored, the low
     /// half lives at the even address.
-    pub fn read32(self: *const Memory, addr: Address) Error!u32 {
+    pub fn read32(self: *Memory, addr: Address) Error!u32 {
         const lo_addr = addr & ~@as(Address, 1);
         try self.check(lo_addr);
+        if (self.deviceAt(lo_addr)) |m| return m.device.read(lo_addr - m.start, .w32);
         return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
     }
 
     pub fn write32(self: *Memory, addr: Address, value: u32) Error!void {
         const lo_addr = addr & ~@as(Address, 1);
         try self.check(lo_addr);
+        if (self.deviceAt(lo_addr)) |m| return m.device.write(lo_addr - m.start, value, .w32);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);
     }

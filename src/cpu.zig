@@ -459,8 +459,10 @@ pub const Cpu = struct {
             }
         }
         const outcome = try self.execute(instr);
+        const spent = outcome.cycles + extra_cycles;
         self.pc = outcome.pc;
-        self.cycles += outcome.cycles + extra_cycles;
+        self.cycles += spent;
+        self.mem.advance(spent);
         return outcome.event;
     }
 

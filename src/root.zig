@@ -1,9 +1,13 @@
-//! C2000 (C28x) emulator library: emulated memory, executable loading, CPU core.
+//! C2000 (C28x) emulator library: emulated memory, peripheral models, executable
+//! loading, CPU core.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
 pub const memory = @import("memory.zig");
+pub const mmio = @import("mmio.zig");
+pub const dcc = @import("dcc.zig");
+pub const peripherals = @import("peripherals.zig");
 pub const elf = @import("elf.zig");
 pub const loader = @import("loader.zig");
 pub const decode = @import("decode.zig");

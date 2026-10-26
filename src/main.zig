@@ -48,6 +48,8 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
+    var periph: emu.peripherals.Peripherals = .{};
+    try periph.attach(&mem, arena);
     const entry = try emu.loader.load(&mem, &elf);
 
     var stdout_buffer: [4096]u8 = undefined;

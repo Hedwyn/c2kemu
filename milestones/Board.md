@@ -33,6 +33,7 @@ kanban-plugin: board
 **Complete**
 - [x] [[M1.1 ELF loader and memory map]] #M1
 - [x] [[M1.2 C28x core subset]] #M1
+- [x] [[M1.3a Peripheral register model]] #M1
 
 
 %% kanban:settings
