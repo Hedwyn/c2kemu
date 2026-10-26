@@ -38,7 +38,8 @@ make
 make C2000WARE=/path/to/C2000Ware CGT=/path/to/ti-cgt-c2000
 ```
 
-Produces `led_blink.out` (ELF/COFF with symbols) and `led_blink.map`.
+Produces `led_blink.out` (ELF/COFF with symbols), `led_blink.map` and the
+`dis2000` listing `led_blink.dis` (used by the emulator tests).
 `make clean` removes build outputs.
 
 ## Run on the LaunchPad

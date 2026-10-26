@@ -12,12 +12,12 @@ kanban-plugin: board
 - [ ] Boot ROM emulation + other boot modes #later
 - [ ] CPU2 + IPC #later
 - [ ] CLA #later
+- [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset) #later
+- [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0) #later
 
 
 ## Todo
 
-- [ ] [[M1.1 ELF loader and memory map]] #M1
-- [ ] [[M1.2 C28x core subset]] #M1
 - [ ] [[M1.3 Clock and watchdog stubs]] #M1
 - [ ] [[M1.4 GPIO output]] #M1
 - [ ] [[M1.5 Cycle-accurate SysCtl_delay]] #M1
@@ -31,6 +31,8 @@ kanban-plugin: board
 ## Done
 
 **Complete**
+- [x] [[M1.1 ELF loader and memory map]] #M1
+- [x] [[M1.2 C28x core subset]] #M1
 
 
 %% kanban:settings
