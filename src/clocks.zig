@@ -1,0 +1,148 @@
+//! Clock configuration registers (CLKCFG frame of system control) and the clock
+//! tree they drive: oscillator selection, system PLL and SYSCLK divider.
+//!
+//! Firmware programs these registers at startup (driverlib's `SysCtl_setClock`),
+//! and other device models derive their timing from the resulting frequencies:
+//! the DCC compares clocks against each other, and CPU cycles are SYSCLK cycles.
+//!
+//! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
+//! detection are not emulated. The crystal is assumed to be running, X1CNT and
+//! the XTAL power-up sequence are not emulated. AUXPLL registers are storage only.
+//!
+//! @date: 26.10.2026
+//! @author: Baptiste Pestourie
+
+const std = @import("std");
+const mmio = @import("mmio.zig");
+const memory = @import("memory.zig");
+
+pub const base: memory.Address = 0x05D200;
+pub const frame_words = Clocks.Regs.len;
+
+pub const intosc1_hz: u64 = 10_000_000;
+pub const intosc2_hz: u64 = 10_000_000;
+/// Crystal fitted on the LAUNCHXL-F28P65X.
+pub const default_xtal_hz: u64 = 25_000_000;
+
+pub const clksrcctl1_oscclksrcsel = 0x3;
+pub const syspllctl1_pllen = 0x1;
+pub const syspllctl1_pllclken = 0x2;
+pub const syspllsts_locks = 0x1;
+pub const sysclkdivsel_div = 0x3F;
+pub const sysclkdivsel_lsb = 0x100;
+pub const mcdcr_mclksts = 0x1;
+
+pub const Clocks = struct {
+    regs: Regs = .init,
+    xtal_hz: u64 = default_xtal_hz,
+
+    // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
+    pub const Regs = mmio.RegisterFile(&.{
+        .{ .name = "CLKSEM", .offset = 0x00, .width = .w32, .key = .{ .mask = 0xFFFF_0000, .value = 0xA5A5_0000 } },
+        .{ .name = "CLKCFGLOCK1", .offset = 0x02, .width = .w32 },
+        // OSCCLKSRCSEL resets to INTOSC2.
+        .{ .name = "CLKSRCCTL1", .offset = 0x08, .width = .w32 },
+        .{ .name = "CLKSRCCTL2", .offset = 0x0A, .width = .w32 },
+        .{ .name = "CLKSRCCTL3", .offset = 0x0C, .width = .w32 },
+        .{ .name = "SYSPLLCTL1", .offset = 0x0E, .width = .w32 },
+        .{ .name = "SYSPLLMULT", .offset = 0x14, .width = .w32 },
+        .{ .name = "SYSPLLSTS", .offset = 0x16, .width = .w32, .read_only = 0xFFFF_FFFF },
+        .{ .name = "AUXPLLCTL1", .offset = 0x18, .width = .w32 },
+        .{ .name = "AUXPLLMULT", .offset = 0x1E, .width = .w32 },
+        .{ .name = "AUXPLLSTS", .offset = 0x20, .width = .w32, .read_only = 0xFFFF_FFFF },
+        // Resets to /4.
+        .{ .name = "SYSCLKDIVSEL", .offset = 0x22, .width = .w32, .reset = 0x2 },
+        .{ .name = "AUXCLKDIVSEL", .offset = 0x24, .width = .w32 },
+        .{ .name = "PERCLKDIVSEL", .offset = 0x26, .width = .w32 },
+        .{ .name = "XCLKOUTDIVSEL", .offset = 0x28, .width = .w32 },
+        .{ .name = "CLBCLKCTL", .offset = 0x2A, .width = .w32 },
+        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32 },
+        // MCLKSTS is never set: no missing clock is ever detected.
+        .{ .name = "MCDCR", .offset = 0x2E, .width = .w32, .read_only = mcdcr_mclksts },
+        .{ .name = "X1CNT", .offset = 0x30, .width = .w32, .read_only = 0xFFFF_FFFF },
+        // Crystal oscillator powered down at reset.
+        .{ .name = "XTALCR", .offset = 0x32, .width = .w32, .reset = 0x1 },
+        .{ .name = "XTALCR2", .offset = 0x3A, .width = .w32 },
+        .{ .name = "CLKFAILCFG", .offset = 0x3C, .width = .w32 },
+        .{ .name = "ETHERCATCLKCTL", .offset = 0x40, .width = .w32 },
+        .{ .name = "SYNCBUSY", .offset = 0x42, .width = .w32, .read_only = 0xFFFF_FFFF },
+    });
+
+    pub fn read(self: *Clocks, offset: mmio.Offset, width: mmio.Width) u32 {
+        return self.regs.read(offset, width);
+    }
+
+    pub fn write(self: *Clocks, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        self.regs.write(offset, value, width);
+        // Immediate lock: LOCKS follows PLLEN.
+        const pllen = self.regs.get("SYSPLLCTL1") & syspllctl1_pllen != 0;
+        self.regs.set("SYSPLLSTS", if (pllen) syspllsts_locks else 0);
+    }
+
+    /// OSCCLK: oscillator selected as PLL reference and bypass clock.
+    pub fn oscclkHz(self: *const Clocks) u64 {
+        return switch (self.regs.get("CLKSRCCTL1") & clksrcctl1_oscclksrcsel) {
+            0 => intosc2_hz,
+            1 => self.xtal_hz,
+            else => intosc1_hz,
+        };
+    }
+
+    /// PLLRAWCLK: system PLL output, 0 while the PLL is powered down.
+    pub fn pllRawHz(self: *const Clocks) u64 {
+        if (self.regs.get("SYSPLLCTL1") & syspllctl1_pllen == 0) return 0;
+        const mult = self.regs.get("SYSPLLMULT");
+        const imult: u64 = mult & 0xFF;
+        const odiv: u64 = (mult >> 16) & 0x1F;
+        const refdiv: u64 = (mult >> 24) & 0x1F;
+        return self.oscclkHz() * imult / ((refdiv + 1) * (odiv + 1));
+    }
+
+    /// PLLSYSCLK divided by SYSCLKDIVSEL. CPU cycles are SYSCLK cycles.
+    pub fn sysclkHz(self: *const Clocks) u64 {
+        const ctl1 = self.regs.get("SYSPLLCTL1");
+        const pll_used = ctl1 & (syspllctl1_pllen | syspllctl1_pllclken) == syspllctl1_pllen | syspllctl1_pllclken;
+        const pllsysclk = if (pll_used) self.pllRawHz() else self.oscclkHz();
+        // Divide by 2 * PLLSYSCLKDIV + LSB, with 0 meaning /1.
+        const divsel = self.regs.get("SYSCLKDIVSEL");
+        const div: u64 = 2 * @as(u64, divsel & sysclkdivsel_div) + @intFromBool(divsel & sysclkdivsel_lsb != 0);
+        return pllsysclk / @max(div, 1);
+    }
+};
+
+test "SYSCLK at reset is INTOSC2 / 4" {
+    var clk: Clocks = .{};
+    try std.testing.expectEqual(2_500_000, clk.sysclkHz());
+}
+
+test "PLL configuration drives SYSCLK" {
+    var clk: Clocks = .{};
+    const ctl1 = Clocks.Regs.offsetOf("SYSPLLCTL1");
+    const sts = Clocks.Regs.offsetOf("SYSPLLSTS");
+    // INTOSC2 * 40 / (REFDIV 1 * ODIV 2).
+    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+    try std.testing.expectEqual(0, clk.read(sts, .w16));
+    clk.write(ctl1, syspllctl1_pllen, .w16);
+    try std.testing.expectEqual(syspllsts_locks, clk.read(sts, .w16));
+    try std.testing.expectEqual(200_000_000, clk.pllRawHz());
+    // PLL locked but still bypassed.
+    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
+    try std.testing.expectEqual(10_000_000, clk.sysclkHz());
+    clk.write(ctl1, syspllctl1_pllen | syspllctl1_pllclken, .w16);
+    try std.testing.expectEqual(200_000_000, clk.sysclkHz());
+    // /3.
+    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 1 | sysclkdivsel_lsb, .w16);
+    try std.testing.expectEqual(66_666_666, clk.sysclkHz());
+    clk.write(ctl1, 0, .w16);
+    try std.testing.expectEqual(0, clk.read(sts, .w16));
+    try std.testing.expectEqual(3_333_333, clk.sysclkHz());
+}
+
+test "oscillator source selection" {
+    var clk: Clocks = .{};
+    const sel = Clocks.Regs.offsetOf("CLKSRCCTL1");
+    clk.write(sel, 1, .w16);
+    try std.testing.expectEqual(default_xtal_hz, clk.oscclkHz());
+    clk.write(sel, 2, .w16);
+    try std.testing.expectEqual(intosc1_hz, clk.oscclkHz());
+}

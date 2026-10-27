@@ -8,15 +8,25 @@ const std = @import("std");
 const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
 const dcc = @import("dcc.zig");
+const clocks = @import("clocks.zig");
+const watchdog = @import("watchdog.zig");
 
 /// Devices are referenced by address once attached: a `Peripherals` must not
 /// move or be freed while its `Memory` is in use.
 pub const Peripherals = struct {
-    dcc0: dcc.Dcc = .{},
-    dcc1: dcc.Dcc = .{},
-    dcc2: dcc.Dcc = .{},
+    clocks: clocks.Clocks = .{},
+    watchdog: watchdog.Watchdog = .{},
+    // DCCs reference `clocks`, they are created by `attach`.
+    dcc0: dcc.Dcc = undefined,
+    dcc1: dcc.Dcc = undefined,
+    dcc2: dcc.Dcc = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
+        self.dcc0 = .{ .clocks = &self.clocks };
+        self.dcc1 = .{ .clocks = &self.clocks };
+        self.dcc2 = .{ .clocks = &self.clocks };
+        try mem.attach(gpa, clocks.base, clocks.frame_words, mmio.Device.of(clocks.Clocks, &self.clocks));
+        try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
         try mem.attach(gpa, dcc.base_dcc0, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc0));
         try mem.attach(gpa, dcc.base_dcc1, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc1));
         try mem.attach(gpa, dcc.base_dcc2, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc2));
@@ -43,4 +53,27 @@ test "led_blink: DCC0 status reads 0 after clearing its flags" {
     try t.expectEqual(.none, try cpu.runUntil(stop, 1_000_000));
     try t.expectEqual(stop, cpu.pc);
     try t.expectEqual(0, try mem.read16(dcc.base_dcc0 + dcc.Dcc.Regs.offsetOf("STATUS")));
+}
+
+test "led_blink: reaches its main loop at 200 MHz with the watchdog disabled" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
+    defer elf.deinit(t.allocator);
+    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    defer mem.deinit(t.allocator);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, t.allocator);
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    // GPIO_togglePin is only called from the main loop. An ESTOP0 in
+    // SysCtl_setClock (PLL check failed) would stop the run early.
+    const stop: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
+    try t.expectEqual(.none, try cpu.runUntil(stop, 1_000_000));
+    try t.expectEqual(stop, cpu.pc);
+    try t.expectEqual(200_000_000, periph.clocks.sysclkHz());
+    try t.expect(!periph.watchdog.enabled());
 }
