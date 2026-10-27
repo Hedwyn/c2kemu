@@ -126,3 +126,43 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
         if (i > 0) try t.expect(event.cycle > rec.events[i - 1].cycle);
     }
 }
+
+test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
+    defer elf.deinit(t.allocator);
+    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    defer mem.deinit(t.allocator);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, t.allocator);
+
+    const Recorder = struct {
+        cycles: [2]u64 = undefined,
+        len: usize = 0,
+
+        fn emit(ctx: *anyopaque, event: gpio.PinEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.len < self.cycles.len) self.cycles[self.len] = event.cycle;
+            self.len += 1;
+        }
+    };
+    var rec: Recorder = .{};
+    periph.gpio.sink = .{ .ctx = &rec, .emitFn = Recorder.emit };
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    // led_blink is linked to RAM (SysCtl_delay in RAMM0): all fetches are zero wait state.
+    const half_period_counts = 20_000_000;
+    while (rec.len < 2) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
+        try t.expect(cpu.cycles < 2 * 5 * half_period_counts);
+    }
+    // Loop overhead between the two GPATOGGLE stores:
+    // * SysCtl_delay exit: last SUBB (1) + BF not taken (4) + LRETR (4)
+    // * main loop: SB (4), MOVB (1), LCR GPIO_togglePin (4), then MOV AL/AH (2), LCR SysCtl_delay (4)
+    // * GPIO_togglePin: 16 single-cycle instructions before the store, store + SUBB SP (2) + LRETR (4)
+    try t.expectEqual(5 * half_period_counts + 46, rec.cycles[1] - rec.cycles[0]);
+}
