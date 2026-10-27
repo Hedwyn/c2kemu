@@ -22,7 +22,6 @@ kanban-plugin: board
 
 ## Todo
 
-- [ ] [[M1.5 Cycle-accurate SysCtl_delay]] #M1
 - [ ] [[M1.6 Hardware validation]] #M1
 
 
@@ -38,6 +37,7 @@ kanban-plugin: board
 - [x] [[M1.3a Peripheral register model]] #M1
 - [x] [[M1.3 Clock and watchdog stubs]] #M1
 - [x] [[M1.4 GPIO output]] #M1
+- [x] [[M1.5 Cycle-accurate SysCtl_delay]] #M1
 
 
 %% kanban:settings
