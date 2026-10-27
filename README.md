@@ -12,8 +12,10 @@ The emulator loads an executable into the emulated F28P65x CPU1 memory map the
 way a debugger would (sections copied to their load addresses, execution
 starting at the ELF entry point) and executes it on a C28x core model with
 per-instruction cycle counts. The core covers the instructions used by
-`examples/led_blink` (C28x and single-precision FPU). Peripherals are plain
-memory for now, so `led_blink` runs through its C startup code up to `main`.
+`examples/led_blink` (C28x and single-precision FPU). The peripherals it uses
+(watchdog, clock tree and PLL, DCC, GPIO) are modelled, so `led_blink` runs its
+main loop and its LED pin changes are reported with cycle timestamps. Other
+peripherals are plain memory.
 
 ## Requirements
 
@@ -38,12 +40,13 @@ zig build run -- examples/led_blink/led_blink.out
 zig-out/bin/c2000_emulator examples/led_blink/led_blink.out
 ```
 
-An optional second argument sets the cycle budget of the run (default
-100,000,000): execution stops there if `main` has not been reached.
+The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
+at 200 MHz) or on an `ESTOP0`. `--stop_at <symbol>` stops it when execution
+reaches that symbol instead, e.g. `--stop_at main`.
 
 The output lists the entry point, each loaded section with its word address,
-size in words and the memory region it lands in, the global symbols, and the
-cycle count of the run from the entry point to `main`:
+size in words and the memory region it lands in, the global symbols, then each
+GPIO pin change during the run and where the run stopped:
 
 ```
 entry point: 0x000000
@@ -58,7 +61,12 @@ global symbols:
   0x00c3f9 main
   ...
 
-run: stopped at 0x00c3f9 after 423 cycles (none)
+run:
+cycle         4398: GPIO12 = 1
+cycle    100004444: GPIO12 = 0
+cycle    200004490: GPIO12 = 1
+cycle    300004536: GPIO12 = 0
+stopped at 0x0001b1 after 400000003 cycles (none)
 ```
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.

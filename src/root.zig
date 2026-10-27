@@ -9,6 +9,7 @@ pub const mmio = @import("mmio.zig");
 pub const clocks = @import("clocks.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const dcc = @import("dcc.zig");
+pub const gpio = @import("gpio.zig");
 pub const peripherals = @import("peripherals.zig");
 pub const elf = @import("elf.zig");
 pub const loader = @import("loader.zig");

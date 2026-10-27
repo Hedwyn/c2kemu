@@ -1,6 +1,7 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
 //! memory, prints its sections and global symbols, then runs it from its entry
-//! point up to `main`, or until a cycle budget is spent.
+//! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
+//! symbol is reached. GPIO pin changes are printed as they happen.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -11,8 +12,8 @@ const Io = std.Io;
 const easycli = @import("parser");
 const emu = @import("c2000_emulator");
 
-/// Default cycle budget for the run: 0.5 s of emulated time at 200 MHz.
-const default_max_cycles: u64 = 100_000_000;
+/// Default cycle budget for the run: 2 s of emulated time at 200 MHz.
+const default_max_cycles: u64 = 400_000_000;
 
 const Args = struct {
     program: []const u8,
@@ -20,6 +21,7 @@ const Args = struct {
 
 const Options = struct {
     max_cycles: u64 = default_max_cycles,
+    stop_at: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -27,7 +29,8 @@ const arg_doc = [_]easycli.ArgInfo{
 };
 
 const opt_doc = [_]easycli.OptionInfo{
-    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles if `main` is not reached" },
+    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles" },
+    .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -35,7 +38,7 @@ const Parser = easycli.CliParser(.{
     .opts = Options,
     .opts_info = &opt_doc,
     .args_info = &arg_doc,
-    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it up to `main`.",
+    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it, printing GPIO pin changes.",
 });
 
 pub fn main(init: std.process.Init) !void {
@@ -73,13 +76,22 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const main_symbol = elf.findSymbol("main") orelse {
-        try out.print("\nno main symbol, not running\n", .{});
-        try out.flush();
-        return;
-    };
+    var stop_at: ?emu.memory.Address = null;
+    if (params.options.stop_at) |name| {
+        const symbol = elf.findSymbol(name) orelse {
+            try out.print("\nno symbol named {s}, not running\n", .{name});
+            try out.flush();
+            return;
+        };
+        stop_at = @intCast(symbol.value);
+    }
+
+    try out.print("\nrun:\n", .{});
+    var pin_log: emu.gpio.WriterSink = .{ .writer = out };
+    periph.gpio.sink = pin_log.sink();
     var cpu = emu.cpu.Cpu.init(&mem, entry);
-    const event = try cpu.runUntil(@intCast(main_symbol.value), max_cycles);
-    try out.print("\nrun: stopped at 0x{x:0>6} after {d} cycles ({t})\n", .{ cpu.pc, cpu.cycles, event });
+    const event = if (stop_at) |target| try cpu.runUntil(target, max_cycles) else try cpu.run(max_cycles);
+    if (pin_log.err) |err| return err;
+    try out.print("stopped at 0x{x:0>6} after {d} cycles ({t})\n", .{ cpu.pc, cpu.cycles, event });
     try out.flush();
 }

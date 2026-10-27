@@ -15,12 +15,13 @@ kanban-plugin: board
 - [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset) #later
 - [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0) #later
 - [ ] Watchdog counter: expiry and bad WDCHK writes reset the device #later
+- [ ] GPIO: pull-ups, open-drain, input qualification, GPxLOCK, core select (CPU2 pins) #later
+- [ ] Simulation CAN backend for GPIO pin events #later
 - [ ] PLL lock time, XTAL power-up (X1CNT), DCC live counter registers #later
 
 
 ## Todo
 
-- [ ] [[M1.4 GPIO output]] #M1
 - [ ] [[M1.5 Cycle-accurate SysCtl_delay]] #M1
 - [ ] [[M1.6 Hardware validation]] #M1
 
@@ -36,6 +37,7 @@ kanban-plugin: board
 - [x] [[M1.2 C28x core subset]] #M1
 - [x] [[M1.3a Peripheral register model]] #M1
 - [x] [[M1.3 Clock and watchdog stubs]] #M1
+- [x] [[M1.4 GPIO output]] #M1
 
 
 %% kanban:settings

@@ -1,0 +1,300 @@
+//! GPIO module: pin configuration and data registers, and the output pin levels
+//! they produce.
+//!
+//! Firmware drives pins through the data registers (GPxDAT and the
+//! GPxSET/GPxCLEAR/GPxTOGGLE shortcuts); each change of a pin level is reported
+//! to a `Sink` as an event timestamped in CPU cycles, which is how the outside
+//! world observes the emulated board (an LED blinking, a chip select toggling).
+//!
+//! A pin is driven by its output latch when it is configured as an output (GPxDIR)
+//! and muxed to GPIO (GPxMUX and GPxGMUX fields both 0). Every other pin reads 0:
+//! inputs are not connected to anything, pull-ups, open-drain outputs and pins
+//! muxed to a peripheral are not emulated. Control registers (qualification,
+//! pad, core select, lock) are plain storage: GPxLOCK does not lock anything and
+//! the core selection is ignored, CPU1 owns every pin.
+//!
+//! @date: 27.10.2026
+//! @author: Baptiste Pestourie
+
+const std = @import("std");
+const mmio = @import("mmio.zig");
+const memory = @import("memory.zig");
+
+/// Ports A to H, 32 pins each.
+pub const port_count = 8;
+
+/// The control (GPIOCTRL), data (GPIODATA) and data read (GPIODATAREAD) frames
+/// are attached as a single device, with nothing else in between.
+pub const base: memory.Address = 0x007C00;
+pub const ctrl_offset: mmio.Offset = 0x000;
+pub const data_offset: mmio.Offset = 0x300;
+pub const data_read_offset: mmio.Offset = 0x380;
+pub const frame_words = data_read_offset + port_words_data_read * port_count;
+
+const port_words_ctrl = 0x40;
+const port_words_data = 0x8;
+const port_words_data_read = 0x2;
+
+// 32-bit register offsets within a port, in each frame.
+pub const ctrl_mux1 = 0x06;
+pub const ctrl_mux2 = 0x08;
+pub const ctrl_dir = 0x0A;
+pub const ctrl_gmux1 = 0x20;
+pub const ctrl_gmux2 = 0x22;
+pub const data_dat = 0x0;
+pub const data_set = 0x2;
+pub const data_clear = 0x4;
+pub const data_toggle = 0x6;
+
+pub const PinEvent = struct {
+    /// CPU cycle count at the start of the instruction that changed the level.
+    cycle: u64,
+    /// GPIO number (GPIO0 to GPIO255).
+    pin: u8,
+    level: bool,
+};
+
+/// Receiver of pin level changes.
+pub const Sink = struct {
+    ctx: *anyopaque,
+    emitFn: *const fn (ctx: *anyopaque, event: PinEvent) void,
+
+    pub fn emit(self: Sink, event: PinEvent) void {
+        self.emitFn(self.ctx, event);
+    }
+};
+
+/// Prints each pin event as one line to `writer`, flushed right away so that
+/// events show up live. The first write error stops the output and is kept in
+/// `err`.
+pub const WriterSink = struct {
+    writer: *std.Io.Writer,
+    err: ?std.Io.Writer.Error = null,
+
+    pub fn sink(self: *WriterSink) Sink {
+        return .{ .ctx = self, .emitFn = emitFn };
+    }
+
+    fn emitFn(ctx: *anyopaque, event: PinEvent) void {
+        const self: *WriterSink = @ptrCast(@alignCast(ctx));
+        if (self.err != null) return;
+        self.writer.print("cycle {d:>12}: GPIO{d} = {d}\n", .{ event.cycle, event.pin, @intFromBool(event.level) }) catch |e| {
+            self.err = e;
+            return;
+        };
+        self.writer.flush() catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+pub const Gpio = struct {
+    ctrl: [port_words_ctrl * port_count]u16 = @splat(0),
+    latch: [port_count]u32 = @splat(0),
+    /// Pin levels, as read back from GPxDAT and GPxDAT_R.
+    level: [port_count]u32 = @splat(0),
+    cycles: u64 = 0,
+    sink: ?Sink = null,
+
+    pub fn read(self: *Gpio, offset: mmio.Offset, width: mmio.Width) u32 {
+        return switch (width) {
+            .w16 => self.readWord(offset),
+            .w32 => self.readWord(offset & ~@as(mmio.Offset, 1)) | @as(u32, self.readWord(offset | 1)) << 16,
+        };
+    }
+
+    pub fn write(self: *Gpio, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        switch (width) {
+            .w16 => self.writeWord(offset, @truncate(value)),
+            .w32 => {
+                const even = offset & ~@as(mmio.Offset, 1);
+                if (even >= data_offset and even < data_read_offset) {
+                    // Applied at once, so a 32-bit toggle emits its events once.
+                    self.writeData(even - data_offset, value, 0xFFFF_FFFF);
+                } else {
+                    self.writeWord(even, @truncate(value));
+                    self.writeWord(even + 1, @truncate(value >> 16));
+                }
+            },
+        }
+    }
+
+    pub fn tick(self: *Gpio, cycles: u64) void {
+        self.cycles += cycles;
+    }
+
+    /// Level of GPIO `pin`.
+    pub fn pinLevel(self: *const Gpio, pin: u8) bool {
+        return self.level[pin / 32] >> @intCast(pin % 32) & 1 != 0;
+    }
+
+    fn readWord(self: *Gpio, offset: mmio.Offset) u16 {
+        if (offset < data_offset) {
+            return if (offset < self.ctrl.len) self.ctrl[offset] else 0;
+        }
+        if (offset < data_read_offset) {
+            const rel = offset - data_offset;
+            if (rel >= port_words_data * port_count) return 0;
+            // SET/CLEAR/TOGGLE read as 0.
+            if (rel % port_words_data >= 2) return 0;
+            return half(self.level[rel / port_words_data], rel);
+        }
+        const rel = offset - data_read_offset;
+        if (rel >= port_words_data_read * port_count) return 0;
+        return half(self.level[rel / port_words_data_read], rel);
+    }
+
+    fn writeWord(self: *Gpio, offset: mmio.Offset, value: u16) void {
+        if (offset < data_offset) {
+            if (offset >= self.ctrl.len) return;
+            self.ctrl[offset] = value;
+            self.update(offset / port_words_ctrl);
+        } else if (offset < data_read_offset) {
+            const high = offset % 2 != 0;
+            const v: u32 = value;
+            self.writeData((offset - data_offset) & ~@as(mmio.Offset, 1), if (high) v << 16 else v, if (high) 0xFFFF_0000 else 0x0000_FFFF);
+        }
+        // GPxDAT_R is read-only.
+    }
+
+    /// Applies a write of `value` to the bits selected by `lanes` of the data
+    /// register at even offset `rel` from the data frame.
+    fn writeData(self: *Gpio, rel: mmio.Offset, value: u32, lanes: u32) void {
+        if (rel >= port_words_data * port_count) return;
+        const port = rel / port_words_data;
+        const bits = value & lanes;
+        const latch = &self.latch[port];
+        switch (rel % port_words_data) {
+            data_dat => latch.* = (latch.* & ~lanes) | bits,
+            data_set => latch.* |= bits,
+            data_clear => latch.* &= ~bits,
+            data_toggle => latch.* ^= bits,
+            else => unreachable,
+        }
+        self.update(port);
+    }
+
+    fn ctrl32(self: *const Gpio, port: usize, reg: usize) u32 {
+        const i = port * port_words_ctrl + reg;
+        return self.ctrl[i] | @as(u32, self.ctrl[i + 1]) << 16;
+    }
+
+    /// Pins of `port` whose MUX and GMUX fields both select GPIO.
+    fn gpioMuxed(self: *const Gpio, port: usize) u32 {
+        // Two bits per pin, pins 0-15 in MUX1/GMUX1 and 16-31 in MUX2/GMUX2.
+        const lo = self.ctrl32(port, ctrl_mux1) | self.ctrl32(port, ctrl_gmux1);
+        const hi = self.ctrl32(port, ctrl_mux2) | self.ctrl32(port, ctrl_gmux2);
+        var mask: u32 = 0;
+        for (0..16) |i| {
+            const shift: u5 = @intCast(2 * i);
+            if (lo >> shift & 3 == 0) mask |= @as(u32, 1) << @intCast(i);
+            if (hi >> shift & 3 == 0) mask |= @as(u32, 1) << @intCast(i + 16);
+        }
+        return mask;
+    }
+
+    /// Recomputes the pin levels of `port` and reports those that changed.
+    fn update(self: *Gpio, port: usize) void {
+        const driven = self.ctrl32(port, ctrl_dir) & self.gpioMuxed(port);
+        const level = self.latch[port] & driven;
+        var changed = level ^ self.level[port];
+        self.level[port] = level;
+        const sink = self.sink orelse return;
+        while (changed != 0) : (changed &= changed - 1) {
+            const bit: u5 = @intCast(@ctz(changed));
+            sink.emit(.{
+                .cycle = self.cycles,
+                .pin = @intCast(port * 32 + bit),
+                .level = level >> bit & 1 != 0,
+            });
+        }
+    }
+
+    fn half(v: u32, rel: mmio.Offset) u16 {
+        return @truncate(if (rel % 2 != 0) v >> 16 else v);
+    }
+};
+
+// Tests.
+
+const testing = std.testing;
+
+const Recorder = struct {
+    events: [16]PinEvent = undefined,
+    len: usize = 0,
+
+    fn sink(self: *Recorder) Sink {
+        return .{ .ctx = self, .emitFn = emitFn };
+    }
+
+    fn emitFn(ctx: *anyopaque, event: PinEvent) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.events[self.len] = event;
+        self.len += 1;
+    }
+
+    fn slice(self: *const Recorder) []const PinEvent {
+        return self.events[0..self.len];
+    }
+};
+
+const gpadat = data_offset + data_dat;
+const gpaset = data_offset + data_set;
+const gpaclear = data_offset + data_clear;
+const gpatoggle = data_offset + data_toggle;
+const gpadat_r = data_read_offset;
+
+test "output latch drives GPIO-muxed output pins only" {
+    var rec: Recorder = .{};
+    var gpio: Gpio = .{ .sink = rec.sink() };
+
+    // Latch set while the pin is still an input: no change on the pin.
+    gpio.write(gpaset, 0x1000, .w32);
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
+    gpio.tick(10);
+    gpio.write(ctrl_offset + ctrl_dir, 0x1000, .w32);
+    try testing.expectEqual(0x1000, gpio.read(gpadat, .w32));
+    try testing.expectEqual(0x1000, gpio.read(gpadat_r, .w32));
+    // Muxed to a peripheral.
+    gpio.tick(5);
+    gpio.write(ctrl_offset + ctrl_gmux1, 0x1 << 24, .w32);
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
+
+    try testing.expectEqualSlices(PinEvent, &.{
+        .{ .cycle = 10, .pin = 12, .level = true },
+        .{ .cycle = 15, .pin = 12, .level = false },
+    }, rec.slice());
+}
+
+test "set, clear and toggle registers" {
+    var rec: Recorder = .{};
+    var gpio: Gpio = .{ .sink = rec.sink() };
+    gpio.write(ctrl_offset + ctrl_dir, 0xFFFF_FFFF, .w32);
+
+    gpio.write(gpaset, 0x0001_0003, .w32);
+    try testing.expectEqual(0x0001_0003, gpio.read(gpadat, .w32));
+    gpio.write(gpaclear, 0x0000_0001, .w32);
+    try testing.expectEqual(0x0001_0002, gpio.read(gpadat, .w32));
+    gpio.write(gpatoggle, 0x0001_0001, .w32);
+    try testing.expectEqual(0x0000_0003, gpio.read(gpadat, .w32));
+    // 16-bit write to the high half only affects pins 16-31.
+    gpio.write(gpatoggle + 1, 0x0001, .w16);
+    try testing.expectEqual(0x0001_0003, gpio.read(gpadat, .w32));
+    gpio.write(gpadat, 0x8000_0000, .w32);
+    try testing.expectEqual(0x8000_0000, gpio.read(gpadat, .w32));
+    try testing.expectEqual(0, gpio.read(gpaset, .w32) | gpio.read(gpaclear, .w32) | gpio.read(gpatoggle, .w32));
+    // GPADAT_R is read-only.
+    gpio.write(gpadat_r, 0x1, .w32);
+    try testing.expectEqual(0x8000_0000, gpio.read(gpadat_r, .w32));
+    try testing.expectEqual(11, rec.len);
+}
+
+test "ports are independent" {
+    var gpio: Gpio = .{};
+    // GPIO40: port B, pin 8.
+    gpio.write(ctrl_offset + port_words_ctrl + ctrl_dir, 0x100, .w32);
+    gpio.write(data_offset + port_words_data + data_set, 0x100, .w32);
+    try testing.expect(gpio.pinLevel(40));
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
+    try testing.expectEqual(0x100, gpio.read(data_read_offset + port_words_data_read, .w32));
+}

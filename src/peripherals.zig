@@ -10,12 +10,14 @@ const memory = @import("memory.zig");
 const dcc = @import("dcc.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
+const gpio = @import("gpio.zig");
 
 /// Devices are referenced by address once attached: a `Peripherals` must not
 /// move or be freed while its `Memory` is in use.
 pub const Peripherals = struct {
     clocks: clocks.Clocks = .{},
     watchdog: watchdog.Watchdog = .{},
+    gpio: gpio.Gpio = .{},
     // DCCs reference `clocks`, they are created by `attach`.
     dcc0: dcc.Dcc = undefined,
     dcc1: dcc.Dcc = undefined,
@@ -30,6 +32,7 @@ pub const Peripherals = struct {
         try mem.attach(gpa, dcc.base_dcc0, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc0));
         try mem.attach(gpa, dcc.base_dcc1, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc1));
         try mem.attach(gpa, dcc.base_dcc2, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc2));
+        try mem.attach(gpa, gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
     }
 };
 
@@ -76,4 +79,50 @@ test "led_blink: reaches its main loop at 200 MHz with the watchdog disabled" {
     try t.expectEqual(stop, cpu.pc);
     try t.expectEqual(200_000_000, periph.clocks.sysclkHz());
     try t.expect(!periph.watchdog.enabled());
+}
+
+test "led_blink: GPIO12 toggles with cycle timestamps" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
+    defer elf.deinit(t.allocator);
+    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    defer mem.deinit(t.allocator);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, t.allocator);
+
+    const Recorder = struct {
+        events: [4]gpio.PinEvent = undefined,
+        len: usize = 0,
+
+        fn emit(ctx: *anyopaque, event: gpio.PinEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events[self.len] = event;
+            self.len += 1;
+        }
+    };
+    var rec: Recorder = .{};
+    periph.gpio.sink = .{ .ctx = &rec, .emitFn = Recorder.emit };
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    const toggle: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
+    const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
+    const gpadat = gpio.base + gpio.data_offset + gpio.data_dat;
+    for (0..3) |i| {
+        try t.expectEqual(.none, try cpu.runUntil(toggle, cpu.cycles + 1_000_000));
+        try t.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 1_000));
+        try t.expectEqual(delay, cpu.pc);
+        try t.expectEqual(i + 1, rec.len);
+        try t.expectEqual(i % 2 == 0, try mem.read32(gpadat) & 0x1000 != 0);
+        // Shortens the main loop delay (loop count in ACC) to keep the test fast.
+        cpu.acc = 10;
+    }
+    for (rec.events[0..rec.len], 0..) |event, i| {
+        try t.expectEqual(12, event.pin);
+        try t.expectEqual(i % 2 == 0, event.level);
+        if (i > 0) try t.expect(event.cycle > rec.events[i - 1].cycle);
+    }
 }

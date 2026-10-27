@@ -477,6 +477,16 @@ pub const Cpu = struct {
         return .none;
     }
 
+    /// Steps until `max_cycles` have elapsed (checked between instructions).
+    /// Returns the event that stopped execution early, or `.none`.
+    pub fn run(self: *Cpu, max_cycles: u64) Error!Event {
+        while (self.cycles < max_cycles) {
+            const event = try self.step();
+            if (event != .none) return event;
+        }
+        return .none;
+    }
+
     const Outcome = struct { pc: Address, cycles: u64, event: Event = .none };
 
     /// Executes a decoded instruction located at PC. Leaves PC and the cycle
