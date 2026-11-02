@@ -2,7 +2,7 @@
 //!
 //! Device models publish value changes of named signals (a GPIO pin level, later
 //! PWM outputs or internal state) to a `Bus`, timestamped with the CPU cycle
-//! count. Each subscriber registers a ring buffer; publishing copies the event
+//! count and the emulated time. Each subscriber registers a ring buffer; publishing copies the event
 //! into the ring of every subscriber that selected the signal, with no call into
 //! the subscriber. Subscribers (a text log, export backends such as a VCD dump)
 //! read their ring when it suits them, typically between chunks of emulation.
@@ -23,6 +23,8 @@
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const timebase = @import("timebase.zig");
+const TimeBase = timebase.TimeBase;
 
 pub const SignalId = u16;
 
@@ -39,6 +41,8 @@ pub const Signal = struct {
 pub const Event = struct {
     /// CPU cycle count at the start of the instruction that caused the change.
     cycle: u64,
+    /// Emulated time at `cycle`, in picoseconds.
+    time_ps: u64,
     signal: SignalId,
     value: u64,
 };
@@ -94,8 +98,8 @@ pub const Registration = struct {
 };
 
 pub const Bus = struct {
-    /// Cycle counter events are stamped with, normally the CPU's.
-    cycles: *const u64,
+    /// Time base events are stamped with, counting the CPU's cycles.
+    time_base: *const TimeBase,
     signals: std.ArrayList(Signal) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     started: bool = false,
@@ -110,8 +114,8 @@ pub const Bus = struct {
         err: ?anyerror = null,
     };
 
-    pub fn init(cycles: *const u64) Bus {
-        return .{ .cycles = cycles };
+    pub fn init(time_base: *const TimeBase) Bus {
+        return .{ .time_base = time_base };
     }
 
     pub fn deinit(self: *Bus, gpa: std.mem.Allocator) void {
@@ -153,7 +157,8 @@ pub const Bus = struct {
     /// Reports a new value of signal `id`. Only called on actual changes.
     pub fn publish(self: *Bus, id: SignalId, value: u64) void {
         std.debug.assert(self.started);
-        const event: Event = .{ .cycle = self.cycles.*, .signal = id, .value = value };
+        const cycle = self.time_base.cycles.*;
+        const event: Event = .{ .cycle = cycle, .time_ps = self.time_base.psAt(cycle), .signal = id, .value = value };
         for (self.entries.items) |*entry| {
             if (!entry.selected.isSet(id)) continue;
             const ring = entry.ring;
@@ -256,7 +261,9 @@ pub const LogSubscriber = struct {
             const events = self.ring.readable();
             if (events.len == 0) return;
             for (events) |ev| {
-                try self.writer.print("cycle {d:>12}: {s} = {d}\n", .{ ev.cycle, self.signals[ev.signal].name, ev.value });
+                try self.writer.print("cycle {d:>12} ", .{ev.cycle});
+                try timebase.formatSeconds(ev.time_ps, self.writer);
+                try self.writer.print(": {s} = {d}\n", .{ self.signals[ev.signal].name, ev.value });
             }
             self.ring.release(events.len);
         }
@@ -271,6 +278,9 @@ pub const LogSubscriber = struct {
 // Tests.
 
 const testing = std.testing;
+
+/// 10 ns per cycle.
+const test_hz = 100_000_000;
 
 /// Unread events of `ring`, consumed.
 fn take(ring: *Ring, out: []Event) []Event {
@@ -313,9 +323,10 @@ test "glob patterns" {
     try testing.expect(!matches("clocks.*", pin));
 }
 
-test "events fan out to the rings of selecting subscribers, stamped with the cycle counter" {
+test "events fan out to the rings of selecting subscribers, stamped with cycle count and time" {
     var cycles: u64 = 0;
-    var bus: Bus = .init(&cycles);
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
     defer bus.deinit(testing.allocator);
     const a = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "GPIO0" });
     const b = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "GPIO12" });
@@ -334,15 +345,16 @@ test "events fan out to the rings of selecting subscribers, stamped with the cyc
 
     var out: [8]Event = undefined;
     try testing.expectEqualSlices(Event, &.{
-        .{ .cycle = 7, .signal = a, .value = 1 },
-        .{ .cycle = 7, .signal = b, .value = 1 },
+        .{ .cycle = 7, .time_ps = 70_000, .signal = a, .value = 1 },
+        .{ .cycle = 7, .time_ps = 70_000, .signal = b, .value = 1 },
     }, take(&all, &out));
-    try testing.expectEqualSlices(Event, &.{.{ .cycle = 7, .signal = b, .value = 1 }}, take(&some, &out));
+    try testing.expectEqualSlices(Event, &.{.{ .cycle = 7, .time_ps = 70_000, .signal = b, .value = 1 }}, take(&some, &out));
 }
 
 test "ring wraps around and keeps event order" {
     var cycles: u64 = 0;
-    var bus: Bus = .init(&cycles);
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
     defer bus.deinit(testing.allocator);
     const id = try bus.register(testing.allocator, .{ .scope = "s", .name = "x" });
     var buf: [4]Event = undefined;
@@ -364,7 +376,8 @@ test "ring wraps around and keeps event order" {
 
 test "full ring without drain drops new events until read" {
     var cycles: u64 = 0;
-    var bus: Bus = .init(&cycles);
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
     defer bus.deinit(testing.allocator);
     const id = try bus.register(testing.allocator, .{ .scope = "s", .name = "x" });
     var buf: [4]Event = undefined;
@@ -384,7 +397,8 @@ test "full ring without drain drops new events until read" {
 
 test "full ring calls the drain, a failing drain falls back to dropping" {
     var cycles: u64 = 0;
-    var bus: Bus = .init(&cycles);
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
     defer bus.deinit(testing.allocator);
     const id = try bus.register(testing.allocator, .{ .scope = "s", .name = "x" });
     var ok_buf: [4]Event = undefined;
@@ -407,7 +421,8 @@ test "full ring calls the drain, a failing drain falls back to dropping" {
 
 test "log subscriber prints signal names" {
     var cycles: u64 = 42;
-    var bus: Bus = .init(&cycles);
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
     defer bus.deinit(testing.allocator);
     const id = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "GPIO12" });
 
@@ -421,7 +436,11 @@ test "log subscriber prints signal names" {
     // Ring holds one event: the second publish drains it.
     cycles = 43;
     bus.publish(id, 0);
-    try testing.expectEqualStrings("cycle           42: GPIO12 = 1\n", writer.buffered());
+    // Time starts at cycle 42.
+    try testing.expectEqualStrings("cycle           42 0.000000000000 s: GPIO12 = 1\n", writer.buffered());
     try log.flush();
-    try testing.expectEqualStrings("cycle           42: GPIO12 = 1\ncycle           43: GPIO12 = 0\n", writer.buffered());
+    try testing.expectEqualStrings(
+        "cycle           42 0.000000000000 s: GPIO12 = 1\ncycle           43 0.000000010000 s: GPIO12 = 0\n",
+        writer.buffered(),
+    );
 }

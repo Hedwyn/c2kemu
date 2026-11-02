@@ -3,7 +3,8 @@
 //!
 //! Firmware programs these registers at startup (driverlib's `SysCtl_setClock`),
 //! and other device models derive their timing from the resulting frequencies:
-//! the DCC compares clocks against each other, and CPU cycles are SYSCLK cycles.
+//! the DCC compares clocks against each other, and CPU cycles are SYSCLK cycles,
+//! so SYSCLK changes are reported to the emulated time base.
 //!
 //! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
 //! detection are not emulated. The crystal is assumed to be running, X1CNT and
@@ -15,6 +16,7 @@
 const std = @import("std");
 const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
+const TimeBase = @import("timebase.zig").TimeBase;
 
 pub const base: memory.Address = 0x05D200;
 pub const frame_words = Clocks.Regs.len;
@@ -35,6 +37,8 @@ pub const mcdcr_mclksts = 0x1;
 pub const Clocks = struct {
     regs: Regs = .init,
     xtal_hz: u64 = default_xtal_hz,
+    /// Told the SYSCLK frequency after every register write.
+    time_base: ?*TimeBase = null,
 
     // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
     pub const Regs = mmio.RegisterFile(&.{
@@ -77,6 +81,7 @@ pub const Clocks = struct {
         // Immediate lock: LOCKS follows PLLEN.
         const pllen = self.regs.get("SYSPLLCTL1") & syspllctl1_pllen != 0;
         self.regs.set("SYSPLLSTS", if (pllen) syspllsts_locks else 0);
+        if (self.time_base) |time| time.setFrequency(self.sysclkHz());
     }
 
     /// OSCCLK: oscillator selected as PLL reference and bypass clock.
@@ -136,6 +141,29 @@ test "PLL configuration drives SYSCLK" {
     clk.write(ctl1, 0, .w16);
     try std.testing.expectEqual(0, clk.read(sts, .w16));
     try std.testing.expectEqual(3_333_333, clk.sysclkHz());
+}
+
+test "SYSCLK changes open time base segments" {
+    var clk: Clocks = .{};
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, clk.sysclkHz());
+    clk.time_base = &time;
+    // 100 cycles at 2.5 MHz, then /1: 10 MHz.
+    cycles = 100;
+    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
+    try std.testing.expectEqual(2, time.segment_count);
+    try std.testing.expectEqual(40_000_000, time.start_ps);
+    cycles = 1_100;
+    try std.testing.expectEqual(140_000_000, time.nowPs());
+    // PLL locked but bypassed: same segment.
+    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+    clk.write(Clocks.Regs.offsetOf("SYSPLLCTL1"), syspllctl1_pllen, .w16);
+    try std.testing.expectEqual(2, time.segment_count);
+    clk.write(Clocks.Regs.offsetOf("SYSPLLCTL1"), syspllctl1_pllen | syspllctl1_pllclken, .w16);
+    try std.testing.expectEqual(3, time.segment_count);
+    try std.testing.expectEqual(1_100, time.start_cycle);
+    cycles = 1_300;
+    try std.testing.expectEqual(141_000_000, time.nowPs());
 }
 
 test "oscillator source selection" {

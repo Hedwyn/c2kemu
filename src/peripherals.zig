@@ -12,6 +12,7 @@ const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const gpio = @import("gpio.zig");
 const trace = @import("trace.zig");
+const TimeBase = @import("timebase.zig").TimeBase;
 
 /// Devices are referenced by address once attached: a `Peripherals` must not
 /// move or be freed while its `Memory` is in use.
@@ -96,7 +97,9 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
     try periph.attach(&mem, t.allocator);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
-    var bus: trace.Bus = .init(&cpu.cycles);
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
     defer bus.deinit(t.allocator);
     try periph.gpio.connect(t.allocator, &bus);
     var buffer: [8]trace.Event = undefined;
@@ -138,7 +141,9 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     try periph.attach(&mem, t.allocator);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
-    var bus: trace.Bus = .init(&cpu.cycles);
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
     defer bus.deinit(t.allocator);
     try periph.gpio.connect(t.allocator, &bus);
     var buffer: [4]trace.Event = undefined;
@@ -158,4 +163,7 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     // * GPIO_togglePin: 16 single-cycle instructions before the store, store + SUBB SP (2) + LRETR (4)
     const events = ring.readable();
     try t.expectEqual(5 * half_period_counts + 46, events[1].cycle - events[0].cycle);
+    // Both toggles at 200 MHz: 5 ns per cycle, half period ~0.5 s.
+    try t.expectEqual(200_000_000, time.hz);
+    try t.expectEqual((5 * half_period_counts + 46) * 5_000, events[1].time_ps - events[0].time_ps);
 }

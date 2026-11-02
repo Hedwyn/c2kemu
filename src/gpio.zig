@@ -192,17 +192,20 @@ pub const Gpio = struct {
 // Tests.
 
 const testing = std.testing;
+const TimeBase = @import("timebase.zig").TimeBase;
 
 /// GPIO connected to a trace bus, recording pin changes in a ring.
 const Bench = struct {
     cycles: u64 = 0,
+    time: TimeBase = undefined,
     bus: trace.Bus = undefined,
     gpio: Gpio = .{},
     buffer: [16]trace.Event = undefined,
     ring: trace.Ring = undefined,
 
     fn init(self: *Bench) !void {
-        self.bus = .init(&self.cycles);
+        self.time = .init(&self.cycles, 100_000_000);
+        self.bus = .init(&self.time);
         self.ring = .init(&self.buffer);
         try self.gpio.connect(testing.allocator, &self.bus);
         try self.bus.subscribe(testing.allocator, .{ .ring = &self.ring });

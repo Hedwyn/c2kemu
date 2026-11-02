@@ -1,7 +1,8 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
 //! memory, prints its sections and global symbols, then runs it from its entry
 //! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
-//! symbol is reached. GPIO pin changes can be printed as they happen.
+//! symbol is reached. GPIO pin changes can be printed as they happen, with their
+//! cycle count and emulated time.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -94,7 +95,9 @@ pub fn main(init: std.process.Init) !void {
 
     try out.print("\nrun:\n", .{});
     var cpu = emu.cpu.Cpu.init(&mem, entry);
-    var bus: emu.trace.Bus = .init(&cpu.cycles);
+    var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: emu.trace.Bus = .init(&time);
     try periph.gpio.connect(arena, &bus);
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
@@ -110,6 +113,8 @@ pub fn main(init: std.process.Init) !void {
         if (event != .none or cpu.pc == stop_at) break;
     }
     if (bus.firstError()) |err| return err;
-    try out.print("stopped at 0x{x:0>6} after {d} cycles ({t})\n", .{ cpu.pc, cpu.cycles, event });
+    try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
+    try emu.timebase.formatSeconds(time.nowPs(), out);
+    try out.print(" ({t})\n", .{event});
     try out.flush();
 }

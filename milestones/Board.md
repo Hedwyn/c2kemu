@@ -22,7 +22,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M2.2 Emulated time base]] #M2
 - [ ] [[M2.3 VCD writer]] #M2
 - [ ] [[M2.4 Internal signals in VCD]] #M2
 - [ ] [[M2.5 Live VCD streaming]] #M2
@@ -40,6 +39,7 @@ kanban-plugin: board
 - [x] [[M1.4 GPIO output]] #M1
 - [x] [[M1.5 Cycle-accurate SysCtl_delay]] #M1
 - [x] [[M2.1 Trace event bus]] #M2
+- [x] [[M2.2 Emulated time base]] #M2
 
 %% kanban:settings
 

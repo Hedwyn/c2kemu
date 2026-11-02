@@ -14,7 +14,7 @@ starting at the ELF entry point) and executes it on a C28x core model with
 per-instruction cycle counts. The core covers the instructions used by
 `examples/led_blink` (C28x and single-precision FPU). The peripherals it uses
 (watchdog, clock tree and PLL, DCC, GPIO) are modelled, so `led_blink` runs its
-main loop and its LED pin changes are reported with cycle timestamps. Other
+main loop and its LED pin changes are reported with cycle count and emulated time. Other
 peripherals are plain memory.
 
 ## Requirements
@@ -43,7 +43,9 @@ zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
 The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
 at 200 MHz) or on an `ESTOP0`. `--stop_at <symbol>` stops it when execution
 reaches that symbol instead, e.g. `--stop_at main`. `--log_pins` prints GPIO
-pin changes as they happen.
+pin changes as they happen, with the cycle count and the emulated time. Time
+follows SYSCLK as firmware reconfigures it (2.5 MHz out of reset, 200 MHz for
+`led_blink` once the PLL is set up), in picoseconds.
 
 The output lists the entry point, each loaded section with its word address,
 size in words and the memory region it lands in, the global symbols, then each
@@ -63,11 +65,11 @@ global symbols:
   ...
 
 run:
-cycle         4398: GPIO12 = 1
-cycle    100004444: GPIO12 = 0
-cycle    200004490: GPIO12 = 1
-cycle    300004536: GPIO12 = 0
-stopped at 0x0001b1 after 400000003 cycles (none)
+cycle         4398 0.000630230002 s: GPIO12 = 1
+cycle    100004444 0.500630460002 s: GPIO12 = 0
+cycle    200004490 1.000630690002 s: GPIO12 = 1
+cycle    300004536 1.500630920002 s: GPIO12 = 0
+stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (none)
 ```
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.
