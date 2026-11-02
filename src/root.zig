@@ -1,5 +1,5 @@
 //! C2000 (C28x) emulator library: emulated memory, peripheral models, executable
-//! loading, CPU core.
+//! loading, CPU core, trace bus.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -9,6 +9,7 @@ pub const mmio = @import("mmio.zig");
 pub const clocks = @import("clocks.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const dcc = @import("dcc.zig");
+pub const trace = @import("trace.zig");
 pub const gpio = @import("gpio.zig");
 pub const peripherals = @import("peripherals.zig");
 pub const elf = @import("elf.zig");

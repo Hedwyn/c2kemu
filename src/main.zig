@@ -1,7 +1,7 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
 //! memory, prints its sections and global symbols, then runs it from its entry
 //! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
-//! symbol is reached. GPIO pin changes are printed as they happen.
+//! symbol is reached. GPIO pin changes can be printed as they happen.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -15,6 +15,10 @@ const emu = @import("c2000_emulator");
 /// Default cycle budget for the run: 2 s of emulated time at 200 MHz.
 const default_max_cycles: u64 = 400_000_000;
 
+/// The run is split in chunks of this many cycles; trace output is written
+/// between chunks (5 ms of emulated time at 200 MHz).
+const slice_cycles: u64 = 1_000_000;
+
 const Args = struct {
     program: []const u8,
 };
@@ -22,6 +26,7 @@ const Args = struct {
 const Options = struct {
     max_cycles: u64 = default_max_cycles,
     stop_at: ?[]const u8 = null,
+    log_pins: bool = false,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -31,6 +36,7 @@ const arg_doc = [_]easycli.ArgInfo{
 const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
+    .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -38,7 +44,7 @@ const Parser = easycli.CliParser(.{
     .opts = Options,
     .opts_info = &opt_doc,
     .args_info = &arg_doc,
-    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it, printing GPIO pin changes.",
+    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it.",
 });
 
 pub fn main(init: std.process.Init) !void {
@@ -87,11 +93,23 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("\nrun:\n", .{});
-    var pin_log: emu.gpio.WriterSink = .{ .writer = out };
-    periph.gpio.sink = pin_log.sink();
     var cpu = emu.cpu.Cpu.init(&mem, entry);
-    const event = if (stop_at) |target| try cpu.runUntil(target, max_cycles) else try cpu.run(max_cycles);
-    if (pin_log.err) |err| return err;
+    var bus: emu.trace.Bus = .init(&cpu.cycles);
+    try periph.gpio.connect(arena, &bus);
+    var log_buffer: [256]emu.trace.Event = undefined;
+    var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
+    const log_pins = params.options.log_pins;
+    if (log_pins) try bus.subscribe(arena, pin_log.registration(&.{"gpio.*"}));
+    try bus.begin(arena);
+
+    var event: emu.cpu.Event = .none;
+    while (cpu.cycles < max_cycles) {
+        const slice_end = @min(cpu.cycles + slice_cycles, max_cycles);
+        event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
+        if (log_pins) try pin_log.flush();
+        if (event != .none or cpu.pc == stop_at) break;
+    }
+    if (bus.firstError()) |err| return err;
     try out.print("stopped at 0x{x:0>6} after {d} cycles ({t})\n", .{ cpu.pc, cpu.cycles, event });
     try out.flush();
 }

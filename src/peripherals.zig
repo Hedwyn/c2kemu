@@ -11,6 +11,7 @@ const dcc = @import("dcc.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const gpio = @import("gpio.zig");
+const trace = @import("trace.zig");
 
 /// Devices are referenced by address once attached: a `Peripherals` must not
 /// move or be freed while its `Memory` is in use.
@@ -94,20 +95,15 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
 
-    const Recorder = struct {
-        events: [4]gpio.PinEvent = undefined,
-        len: usize = 0,
-
-        fn emit(ctx: *anyopaque, event: gpio.PinEvent) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.events[self.len] = event;
-            self.len += 1;
-        }
-    };
-    var rec: Recorder = .{};
-    periph.gpio.sink = .{ .ctx = &rec, .emitFn = Recorder.emit };
-
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var bus: trace.Bus = .init(&cpu.cycles);
+    defer bus.deinit(t.allocator);
+    try periph.gpio.connect(t.allocator, &bus);
+    var buffer: [8]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(t.allocator, .{ .ring = &ring, .patterns = &.{"GPIO12"} });
+    try bus.begin(t.allocator);
+
     const toggle: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
     const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
     const gpadat = gpio.base + gpio.data_offset + gpio.data_dat;
@@ -115,15 +111,16 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
         try t.expectEqual(.none, try cpu.runUntil(toggle, cpu.cycles + 1_000_000));
         try t.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 1_000));
         try t.expectEqual(delay, cpu.pc);
-        try t.expectEqual(i + 1, rec.len);
+        try t.expectEqual(i + 1, ring.readable().len);
         try t.expectEqual(i % 2 == 0, try mem.read32(gpadat) & 0x1000 != 0);
         // Shortens the main loop delay (loop count in ACC) to keep the test fast.
         cpu.acc = 10;
     }
-    for (rec.events[0..rec.len], 0..) |event, i| {
-        try t.expectEqual(12, event.pin);
-        try t.expectEqual(i % 2 == 0, event.level);
-        if (i > 0) try t.expect(event.cycle > rec.events[i - 1].cycle);
+    const events = ring.readable();
+    for (events, 0..) |event, i| {
+        try t.expectEqual(periph.gpio.first_signal + 12, event.signal);
+        try t.expectEqual(@intFromBool(i % 2 == 0), event.value);
+        if (i > 0) try t.expect(event.cycle > events[i - 1].cycle);
     }
 }
 
@@ -140,23 +137,18 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
 
-    const Recorder = struct {
-        cycles: [2]u64 = undefined,
-        len: usize = 0,
-
-        fn emit(ctx: *anyopaque, event: gpio.PinEvent) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.len < self.cycles.len) self.cycles[self.len] = event.cycle;
-            self.len += 1;
-        }
-    };
-    var rec: Recorder = .{};
-    periph.gpio.sink = .{ .ctx = &rec, .emitFn = Recorder.emit };
-
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var bus: trace.Bus = .init(&cpu.cycles);
+    defer bus.deinit(t.allocator);
+    try periph.gpio.connect(t.allocator, &bus);
+    var buffer: [4]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(t.allocator, .{ .ring = &ring, .patterns = &.{"GPIO12"} });
+    try bus.begin(t.allocator);
+
     // led_blink is linked to RAM (SysCtl_delay in RAMM0): all fetches are zero wait state.
     const half_period_counts = 20_000_000;
-    while (rec.len < 2) {
+    while (ring.readable().len < 2) {
         try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
         try t.expect(cpu.cycles < 2 * 5 * half_period_counts);
     }
@@ -164,5 +156,6 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     // * SysCtl_delay exit: last SUBB (1) + BF not taken (4) + LRETR (4)
     // * main loop: SB (4), MOVB (1), LCR GPIO_togglePin (4), then MOV AL/AH (2), LCR SysCtl_delay (4)
     // * GPIO_togglePin: 16 single-cycle instructions before the store, store + SUBB SP (2) + LRETR (4)
-    try t.expectEqual(5 * half_period_counts + 46, rec.cycles[1] - rec.cycles[0]);
+    const events = ring.readable();
+    try t.expectEqual(5 * half_period_counts + 46, events[1].cycle - events[0].cycle);
 }

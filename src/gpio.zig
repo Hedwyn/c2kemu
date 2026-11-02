@@ -2,9 +2,10 @@
 //! they produce.
 //!
 //! Firmware drives pins through the data registers (GPxDAT and the
-//! GPxSET/GPxCLEAR/GPxTOGGLE shortcuts); each change of a pin level is reported
-//! to a `Sink` as an event timestamped in CPU cycles, which is how the outside
-//! world observes the emulated board (an LED blinking, a chip select toggling).
+//! GPxSET/GPxCLEAR/GPxTOGGLE shortcuts); each change of a pin level is published
+//! on the trace bus, which is how the outside world observes the emulated board
+//! (an LED blinking, a chip select toggling). Pins are the `gpio` scope signals
+//! `GPIO0` to `GPIO255`.
 //!
 //! A pin is driven by its output latch when it is configured as an output (GPxDIR)
 //! and muxed to GPIO (GPxMUX and GPxGMUX fields both 0). Every other pin reads 0:
@@ -19,6 +20,7 @@
 const std = @import("std");
 const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
+const trace = @import("trace.zig");
 
 /// Ports A to H, 32 pins each.
 pub const port_count = 8;
@@ -46,46 +48,14 @@ pub const data_set = 0x2;
 pub const data_clear = 0x4;
 pub const data_toggle = 0x6;
 
-pub const PinEvent = struct {
-    /// CPU cycle count at the start of the instruction that changed the level.
-    cycle: u64,
-    /// GPIO number (GPIO0 to GPIO255).
-    pin: u8,
-    level: bool,
-};
+pub const pin_count = port_count * 32;
 
-/// Receiver of pin level changes.
-pub const Sink = struct {
-    ctx: *anyopaque,
-    emitFn: *const fn (ctx: *anyopaque, event: PinEvent) void,
-
-    pub fn emit(self: Sink, event: PinEvent) void {
-        self.emitFn(self.ctx, event);
-    }
-};
-
-/// Prints each pin event as one line to `writer`, flushed right away so that
-/// events show up live. The first write error stops the output and is kept in
-/// `err`.
-pub const WriterSink = struct {
-    writer: *std.Io.Writer,
-    err: ?std.Io.Writer.Error = null,
-
-    pub fn sink(self: *WriterSink) Sink {
-        return .{ .ctx = self, .emitFn = emitFn };
-    }
-
-    fn emitFn(ctx: *anyopaque, event: PinEvent) void {
-        const self: *WriterSink = @ptrCast(@alignCast(ctx));
-        if (self.err != null) return;
-        self.writer.print("cycle {d:>12}: GPIO{d} = {d}\n", .{ event.cycle, event.pin, @intFromBool(event.level) }) catch |e| {
-            self.err = e;
-            return;
-        };
-        self.writer.flush() catch |e| {
-            self.err = e;
-        };
-    }
+/// Trace signal names, by pin number.
+const pin_names = blk: {
+    @setEvalBranchQuota(100_000);
+    var names: [pin_count][]const u8 = undefined;
+    for (&names, 0..) |*name, pin| name.* = std.fmt.comptimePrint("GPIO{d}", .{pin});
+    break :blk names;
 };
 
 pub const Gpio = struct {
@@ -93,8 +63,19 @@ pub const Gpio = struct {
     latch: [port_count]u32 = @splat(0),
     /// Pin levels, as read back from GPxDAT and GPxDAT_R.
     level: [port_count]u32 = @splat(0),
-    cycles: u64 = 0,
-    sink: ?Sink = null,
+    /// Bus pin changes are published on, and the signal of GPIO0. Pins have
+    /// consecutive signal ids.
+    trace: ?*trace.Bus = null,
+    first_signal: trace.SignalId = 0,
+
+    /// Registers the pins as signals of `bus` and publishes their changes there.
+    pub fn connect(self: *Gpio, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
+        for (pin_names, 0..) |name, pin| {
+            const id = try bus.register(gpa, .{ .scope = "gpio", .name = name, .initial = @intFromBool(self.pinLevel(@intCast(pin))) });
+            if (pin == 0) self.first_signal = id;
+        }
+        self.trace = bus;
+    }
 
     pub fn read(self: *Gpio, offset: mmio.Offset, width: mmio.Width) u32 {
         return switch (width) {
@@ -117,10 +98,6 @@ pub const Gpio = struct {
                 }
             },
         }
-    }
-
-    pub fn tick(self: *Gpio, cycles: u64) void {
-        self.cycles += cycles;
     }
 
     /// Level of GPIO `pin`.
@@ -199,14 +176,11 @@ pub const Gpio = struct {
         const level = self.latch[port] & driven;
         var changed = level ^ self.level[port];
         self.level[port] = level;
-        const sink = self.sink orelse return;
+        const bus = self.trace orelse return;
         while (changed != 0) : (changed &= changed - 1) {
             const bit: u5 = @intCast(@ctz(changed));
-            sink.emit(.{
-                .cycle = self.cycles,
-                .pin = @intCast(port * 32 + bit),
-                .level = level >> bit & 1 != 0,
-            });
+            const pin: trace.SignalId = @intCast(port * 32 + bit);
+            bus.publish(self.first_signal + pin, level >> bit & 1);
         }
     }
 
@@ -219,22 +193,39 @@ pub const Gpio = struct {
 
 const testing = std.testing;
 
-const Recorder = struct {
-    events: [16]PinEvent = undefined,
-    len: usize = 0,
+/// GPIO connected to a trace bus, recording pin changes in a ring.
+const Bench = struct {
+    cycles: u64 = 0,
+    bus: trace.Bus = undefined,
+    gpio: Gpio = .{},
+    buffer: [16]trace.Event = undefined,
+    ring: trace.Ring = undefined,
 
-    fn sink(self: *Recorder) Sink {
-        return .{ .ctx = self, .emitFn = emitFn };
+    fn init(self: *Bench) !void {
+        self.bus = .init(&self.cycles);
+        self.ring = .init(&self.buffer);
+        try self.gpio.connect(testing.allocator, &self.bus);
+        try self.bus.subscribe(testing.allocator, .{ .ring = &self.ring });
+        try self.bus.begin(testing.allocator);
     }
 
-    fn emitFn(ctx: *anyopaque, event: PinEvent) void {
-        const self: *Recorder = @ptrCast(@alignCast(ctx));
-        self.events[self.len] = event;
-        self.len += 1;
+    fn deinit(self: *Bench) void {
+        self.bus.deinit(testing.allocator);
     }
 
-    fn slice(self: *const Recorder) []const PinEvent {
-        return self.events[0..self.len];
+    /// Never wraps: the tests publish fewer events than the ring holds.
+    fn events(self: *const Bench) []const trace.Event {
+        return self.ring.readable();
+    }
+
+    fn expectEvents(self: *const Bench, expected: []const struct { u64, u8, u1 }) !void {
+        const actual = self.events();
+        try testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |e, ev| {
+            try testing.expectEqual(e[0], ev.cycle);
+            try testing.expectEqual(e[1], ev.signal - self.gpio.first_signal);
+            try testing.expectEqual(e[2], ev.value);
+        }
     }
 };
 
@@ -245,30 +236,31 @@ const gpatoggle = data_offset + data_toggle;
 const gpadat_r = data_read_offset;
 
 test "output latch drives GPIO-muxed output pins only" {
-    var rec: Recorder = .{};
-    var gpio: Gpio = .{ .sink = rec.sink() };
+    var bench: Bench = .{};
+    try bench.init();
+    defer bench.deinit();
+    const gpio = &bench.gpio;
 
     // Latch set while the pin is still an input: no change on the pin.
     gpio.write(gpaset, 0x1000, .w32);
     try testing.expectEqual(0, gpio.read(gpadat, .w32));
-    gpio.tick(10);
+    bench.cycles = 10;
     gpio.write(ctrl_offset + ctrl_dir, 0x1000, .w32);
     try testing.expectEqual(0x1000, gpio.read(gpadat, .w32));
     try testing.expectEqual(0x1000, gpio.read(gpadat_r, .w32));
     // Muxed to a peripheral.
-    gpio.tick(5);
+    bench.cycles = 15;
     gpio.write(ctrl_offset + ctrl_gmux1, 0x1 << 24, .w32);
     try testing.expectEqual(0, gpio.read(gpadat, .w32));
 
-    try testing.expectEqualSlices(PinEvent, &.{
-        .{ .cycle = 10, .pin = 12, .level = true },
-        .{ .cycle = 15, .pin = 12, .level = false },
-    }, rec.slice());
+    try bench.expectEvents(&.{ .{ 10, 12, 1 }, .{ 15, 12, 0 } });
 }
 
 test "set, clear and toggle registers" {
-    var rec: Recorder = .{};
-    var gpio: Gpio = .{ .sink = rec.sink() };
+    var bench: Bench = .{};
+    try bench.init();
+    defer bench.deinit();
+    const gpio = &bench.gpio;
     gpio.write(ctrl_offset + ctrl_dir, 0xFFFF_FFFF, .w32);
 
     gpio.write(gpaset, 0x0001_0003, .w32);
@@ -286,7 +278,7 @@ test "set, clear and toggle registers" {
     // GPADAT_R is read-only.
     gpio.write(gpadat_r, 0x1, .w32);
     try testing.expectEqual(0x8000_0000, gpio.read(gpadat_r, .w32));
-    try testing.expectEqual(11, rec.len);
+    try testing.expectEqual(11, bench.events().len);
 }
 
 test "ports are independent" {

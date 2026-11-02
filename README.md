@@ -35,18 +35,19 @@ zig build test
 the TI tools.
 
 ```
-zig build run -- examples/led_blink/led_blink.out
+zig build run -- examples/led_blink/led_blink.out --log_pins
 # or, after `zig build`:
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
 ```
 
 The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
 at 200 MHz) or on an `ESTOP0`. `--stop_at <symbol>` stops it when execution
-reaches that symbol instead, e.g. `--stop_at main`.
+reaches that symbol instead, e.g. `--stop_at main`. `--log_pins` prints GPIO
+pin changes as they happen.
 
 The output lists the entry point, each loaded section with its word address,
 size in words and the memory region it lands in, the global symbols, then each
-GPIO pin change during the run and where the run stopped:
+GPIO pin change during the run (with `--log_pins`) and where the run stopped:
 
 ```
 entry point: 0x000000
