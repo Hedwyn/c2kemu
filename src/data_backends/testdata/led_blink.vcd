@@ -1,0 +1,22 @@
+$date led_blink test $end
+$version c2000_emulator $end
+$timescale 1 ps $end
+$scope module gpio $end
+$var wire 1 - GPIO12 $end
+$var wire 1 . GPIO13 $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0-
+0.
+$end
+#630230002
+1-
+#630710002
+0-
+#631190002
+1-
+#631670002
+0-
+#631730002

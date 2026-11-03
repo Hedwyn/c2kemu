@@ -2,7 +2,7 @@
 //! memory, prints its sections and global symbols, then runs it from its entry
 //! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
 //! symbol is reached. GPIO pin changes can be printed as they happen, with their
-//! cycle count and emulated time.
+//! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file).
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -28,6 +28,9 @@ const Options = struct {
     max_cycles: u64 = default_max_cycles,
     stop_at: ?[]const u8 = null,
     log_pins: bool = false,
+    @"export": ?[]const u8 = null,
+    vcd: ?[]const u8 = null,
+    vcd_signals: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -38,6 +41,9 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
+    .{ .name = "export", .help = "Exports traced signals, <kind>:<file|->, repeatable (e.g. vcd:blink.vcd)" },
+    .{ .name = "vcd", .help = "Shorthand for --export vcd:<file>" },
+    .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: all)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -54,6 +60,8 @@ pub fn main(init: std.process.Init) !void {
 
     const params = if (try Parser.runStandalone(init)) |p| p else return;
     const max_cycles = params.options.max_cycles;
+    const export_specs = try exportSpecs(arena, try init.minimal.args.toSlice(arena));
+    const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else null;
 
     const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
@@ -62,9 +70,12 @@ pub fn main(init: std.process.Init) !void {
     try periph.attach(&mem, arena);
     const entry = try emu.loader.load(&mem, &elf);
 
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const out = &stdout_file_writer.interface;
+    // Text output moves to stderr when an export streams to stdout.
+    var exports_to_stdout = false;
+    for (export_specs) |spec| exports_to_stdout = exports_to_stdout or spec.target == .stdout;
+    var out_buffer: [4096]u8 = undefined;
+    var out_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
+    const out = &out_file_writer.interface;
 
     try out.print("entry point: 0x{x:0>6}\n\nsections (words):\n", .{entry});
     for (elf.sections) |section| {
@@ -103,18 +114,90 @@ pub fn main(init: std.process.Init) !void {
     var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
     const log_pins = params.options.log_pins;
     if (log_pins) try bus.subscribe(arena, pin_log.registration(&.{"gpio.*"}));
+
+    var date_buffer: [32]u8 = undefined;
+    const backend_options: emu.data_backends.Options = .{
+        .io = io,
+        .signals = bus.signals.items,
+        .vcd_signals = vcd_signals,
+        .date = formatDate(io, &date_buffer),
+    };
+    const backends = try arena.alloc(emu.data_backends.Backend, export_specs.len);
+    var backend_count: usize = 0;
+    defer for (backends[0..backend_count]) |backend| backend.destroy(arena);
+    for (export_specs) |spec| {
+        backends[backend_count] = try .create(arena, spec, backend_options);
+        backend_count += 1;
+        try bus.subscribe(arena, backends[backend_count - 1].registration());
+    }
     try bus.begin(arena);
 
-    var event: emu.cpu.Event = .none;
-    while (cpu.cycles < max_cycles) {
-        const slice_end = @min(cpu.cycles + slice_cycles, max_cycles);
-        event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
-        if (log_pins) try pin_log.flush();
-        if (event != .none or cpu.pc == stop_at) break;
-    }
-    if (bus.firstError()) |err| return err;
+    const run: Run = .{ .cpu = &cpu, .bus = &bus, .pin_log = if (log_pins) &pin_log else null, .backends = backends };
+    const event = run.slices(max_cycles, stop_at) catch |err| {
+        // Keeps what was traced up to the error.
+        for (backends) |backend| backend.finish(time.nowPs()) catch {};
+        return err;
+    };
+    for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
     try out.print(" ({t})\n", .{event});
     try out.flush();
+}
+
+/// Run loop: the CPU runs in slices, trace output is written between them.
+const Run = struct {
+    cpu: *emu.cpu.Cpu,
+    bus: *const emu.trace.Bus,
+    pin_log: ?*emu.trace.LogSubscriber,
+    backends: []const emu.data_backends.Backend,
+
+    fn slices(self: Run, max_cycles: u64, stop_at: ?emu.memory.Address) !emu.cpu.Event {
+        const cpu = self.cpu;
+        var event: emu.cpu.Event = .none;
+        while (cpu.cycles < max_cycles) {
+            const slice_end = @min(cpu.cycles + slice_cycles, max_cycles);
+            event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
+            if (self.pin_log) |log| try log.flush();
+            for (self.backends) |backend| try backend.flush();
+            if (event != .none or cpu.pc == stop_at) break;
+        }
+        if (self.bus.firstError()) |err| return err;
+        return event;
+    }
+};
+
+/// Every `--export` spec and `--vcd` shorthand of the command line, in order.
+/// Scanned from the raw arguments since the option parser keeps only the last
+/// occurrence of an option.
+fn exportSpecs(arena: std.mem.Allocator, argv: []const [:0]const u8) ![]const emu.data_backends.Spec {
+    var specs: std.ArrayList(emu.data_backends.Spec) = .empty;
+    var i: usize = 1;
+    while (i + 1 < argv.len) : (i += 1) {
+        const value = argv[i + 1];
+        if (std.mem.eql(u8, argv[i], "--export")) {
+            try specs.append(arena, try .parse(value));
+        } else if (std.mem.eql(u8, argv[i], "--vcd")) {
+            try specs.append(arena, .{ .kind = .vcd, .target = .parse(value) });
+        } else continue;
+        i += 1;
+    }
+    return specs.items;
+}
+
+/// Current UTC date and time, `YYYY-MM-DD HH:MM:SS UTC`.
+fn formatDate(io: Io, buffer: []u8) []const u8 {
+    const epoch = std.time.epoch;
+    const seconds: epoch.EpochSeconds = .{ .secs = @intCast(@max(0, Io.Clock.real.now(io).toSeconds())) };
+    const year_day = seconds.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = seconds.getDaySeconds();
+    return std.fmt.bufPrint(buffer, "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+        day_seconds.getSecondsIntoMinute(),
+    }) catch unreachable;
 }

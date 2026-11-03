@@ -74,5 +74,22 @@ stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (none)
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.
 
+## Waveform export
+
+Traced signals (GPIO pin levels) can be exported as a VCD file, for waveform
+viewers such as GTKWave or Surfer:
+
+```
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd
+gtkwave blink.vcd
+```
+
+`--export <kind>:<target>` selects an export backend and its destination, a file
+path or `-` for stdout (the emulator's own text output then goes to stderr). It can
+be repeated; `--vcd <file>` is short for `--export vcd:<file>`. Only `vcd` exists
+for now. The VCD has one `gpio` module with the 256 pins, times in picoseconds;
+`--vcd_signals` restricts it to signals matching comma-separated globs, e.g.
+`--vcd_signals 'GPIO1?,GPIO31'` (`*` and `?`, `gpio.GPIO1*` to match the scope too).
+
 The tests also use `examples/led_blink/led_blink.dis`, the `dis2000` listing
 produced by the example's Makefile, to cross-check the instruction decoder.
