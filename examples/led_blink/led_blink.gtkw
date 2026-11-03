@@ -1,0 +1,7 @@
+[*] GTKWave save file for the live view of led_blink: GPIO12 and the
+[*] GPIO_togglePin marker, zoomed to show about 20 s.
+*-43.000000 0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+[timestart] 0
+@28
+gpio.GPIO12
+marker.GPIO_togglePin

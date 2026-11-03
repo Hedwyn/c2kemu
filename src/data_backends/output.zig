@@ -1,9 +1,12 @@
 //! Byte-stream transports shared by export backends: where an encoded trace goes
-//! (a file, or stdout so that it can be piped into a viewer). Backends only see a
-//! `std.Io.Writer`; the format and the destination are chosen independently.
+//! (a file, or stdout / a named pipe so that it can be read live by a viewer).
+//! Backends only see a `std.Io.Writer`; the format and the destination are chosen
+//! independently.
 //!
 //! Output is buffered and written when the buffer is full or on `flush`. Nothing
 //! is ever rewritten once written (no seeking), so pipes behave like files.
+//! Anything but a regular file is a stream: backends flush it periodically, and a
+//! reader closing it shows up as `readerGone`.
 //!
 //! @date: 02.11.2026
 //! @author: Baptiste Pestourie
@@ -12,7 +15,8 @@ const std = @import("std");
 const Io = std.Io;
 
 pub const Target = union(enum) {
-    /// Path to a file, created or truncated. A named pipe works too.
+    /// Path to a file, created or truncated. A named pipe works too: opening it
+    /// waits for a reader.
     file: []const u8,
     stdout,
 
@@ -29,6 +33,8 @@ pub const Output = struct {
     file: Io.File,
     /// Files opened by `open` are closed by `close`, stdout is left open.
     owned: bool,
+    /// Not a regular file: a pipe, a terminal, a socket.
+    streaming: bool,
     file_writer: Io.File.Writer,
 
     pub fn open(self: *Output, io: Io, target: Target, buffer: []u8) !void {
@@ -36,7 +42,14 @@ pub const Output = struct {
             .file => |path| .{ try Io.Dir.cwd().createFile(io, path, .{}), true },
             .stdout => .{ Io.File.stdout(), false },
         };
-        self.* = .{ .io = io, .file = file, .owned = owned, .file_writer = .init(file, io, buffer) };
+        const streaming = if (file.stat(io)) |stat| stat.kind != .file else |_| true;
+        self.* = .{
+            .io = io,
+            .file = file,
+            .owned = owned,
+            .streaming = streaming,
+            .file_writer = if (streaming) .initStreaming(file, io, buffer) else .init(file, io, buffer),
+        };
     }
 
     pub fn writer(self: *Output) *Io.Writer {
@@ -45,6 +58,12 @@ pub const Output = struct {
 
     pub fn flush(self: *Output) Io.Writer.Error!void {
         try self.file_writer.interface.flush();
+    }
+
+    /// Whether the last write failed because nothing reads the stream anymore.
+    pub fn readerGone(self: *const Output) bool {
+        const err = self.file_writer.err orelse return false;
+        return err == error.BrokenPipe;
     }
 
     /// Closes the file, without flushing.

@@ -4,7 +4,7 @@
 //! symbol is reached. GPIO pin changes can be printed as they happen, with their
 //! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
 //! along with internal signals (SYSCLK, watchdog counter, run state, markers on
-//! symbols).
+//! symbols), to a file or streamed live to a viewer.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -38,6 +38,7 @@ const Options = struct {
     vcd: ?[]const u8 = null,
     vcd_signals: ?[]const u8 = null,
     vcd_mark: ?[]const u8 = null,
+    flush_ms: u32 = 50,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -52,6 +53,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "vcd", .help = "Shorthand for --export vcd:<file>" },
     .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: gpio.*,marker.*)" },
     .{ .name = "vcd_mark", .help = "Symbols pulsing a marker.<symbol> signal when execution reaches them, comma-separated" },
+    .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -66,9 +68,20 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
 
-    const params = if (try Parser.runStandalone(init)) |p| p else return;
-    const max_cycles = params.options.max_cycles;
     const export_specs = try exportSpecs(arena, try init.minimal.args.toSlice(arena));
+    // Text output, the option parser's included, moves to stderr when an export
+    // streams to stdout.
+    var exports_to_stdout = false;
+    for (export_specs) |spec| exports_to_stdout = exports_to_stdout or spec.target == .stdout;
+    var out_buffer: [4096]u8 = undefined;
+    var out_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
+    const out = &out_file_writer.interface;
+
+    var arg_it = try init.minimal.args.iterateAllocator(arena);
+    const parsed = try Parser.runStandaloneWithOptions(io, &arg_it, if (exports_to_stdout) out else null);
+    try out.flush();
+    const params = parsed orelse return;
+    const max_cycles = params.options.max_cycles;
     const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
@@ -78,13 +91,6 @@ pub fn main(init: std.process.Init) !void {
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
     const entry = try emu.loader.load(&mem, &elf);
-
-    // Text output moves to stderr when an export streams to stdout.
-    var exports_to_stdout = false;
-    for (export_specs) |spec| exports_to_stdout = exports_to_stdout or spec.target == .stdout;
-    var out_buffer: [4096]u8 = undefined;
-    var out_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
-    const out = &out_file_writer.interface;
 
     try out.print("entry point: 0x{x:0>6}\n\nsections (words):\n", .{entry});
     for (elf.sections) |section| {
@@ -142,6 +148,7 @@ pub fn main(init: std.process.Init) !void {
         .signals = bus.signals.items,
         .vcd_signals = vcd_signals,
         .date = formatDate(io, &date_buffer),
+        .flush_ms = params.options.flush_ms,
     };
     const backends = try arena.alloc(emu.data_backends.Backend, export_specs.len);
     var backend_count: usize = 0;
@@ -155,10 +162,13 @@ pub fn main(init: std.process.Init) !void {
 
     const run: Run = .{
         .cpu = &cpu,
+        .time = &time,
         .bus = &bus,
+        .out = out,
         .markers = if (marks.len != 0) markers else null,
         .pin_log = if (log_pins) &pin_log else null,
         .backends = backends,
+        .export_specs = export_specs,
     };
     const event = run.slices(max_cycles, stop_at) catch |err| {
         // Keeps what was traced up to the error.
@@ -182,11 +192,16 @@ pub fn main(init: std.process.Init) !void {
 /// Run loop: the CPU runs in slices, trace output is written between them.
 const Run = struct {
     cpu: *emu.cpu.Cpu,
+    time: *const emu.timebase.TimeBase,
     bus: *const emu.trace.Bus,
+    /// Text output, for notices.
+    out: *Io.Writer,
     /// Set when markers are requested: the CPU then runs through them.
     markers: ?emu.probes.Markers,
     pin_log: ?*emu.trace.LogSubscriber,
     backends: []const emu.data_backends.Backend,
+    /// Spec of each backend, for notices.
+    export_specs: []const emu.data_backends.Spec,
 
     fn slices(self: Run, max_cycles: u64, stop_at: ?emu.memory.Address) !emu.cpu.Event {
         const cpu = self.cpu;
@@ -199,11 +214,26 @@ const Run = struct {
                 event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
             }
             if (self.pin_log) |log| try log.flush();
-            for (self.backends) |backend| try backend.flush();
+            try self.flushBackends();
             if (event != .none or cpu.pc == stop_at) break;
         }
         if (self.bus.firstError()) |err| return err;
         return event;
+    }
+
+    fn flushBackends(self: Run) !void {
+        const now_ps = self.time.nowPs();
+        for (self.backends, self.export_specs) |backend, spec| backend.flush(now_ps) catch |err| switch (err) {
+            error.ReaderGone => {
+                const target = switch (spec.target) {
+                    .file => |path| path,
+                    .stdout => "-",
+                };
+                try self.out.print("export {t}:{s}: reader gone, export stopped\n", .{ spec.kind, target });
+                try self.out.flush();
+            },
+            else => return err,
+        };
     }
 };
 

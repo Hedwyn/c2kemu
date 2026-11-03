@@ -6,7 +6,8 @@
 //! one `$scope module` per signal scope, then dumps their initial values at
 //! time 0. Each event becomes a value change, preceded by a `#<ps>` timestamp
 //! line when time advanced since the previous one. Output is written strictly
-//! in order, never patched afterwards, so it can go to a pipe.
+//! in order, never patched afterwards, so it can go to a pipe; a live viewer is
+//! kept scrolling by timestamps without value changes (`advance`).
 //!
 //! @date: 02.11.2026
 //! @author: Baptiste Pestourie
@@ -74,15 +75,29 @@ pub const Encoder = struct {
         }
     }
 
-    /// Writes pending events and a last timestamp at `now_ps`, so that viewers
-    /// show the final values up to the end of the run, then flushes the writer.
-    pub fn finish(self: *Encoder, now_ps: u64) Io.Writer.Error!void {
+    /// Writes pending events and a timestamp at `now_ps`, so that viewers show
+    /// the current values up to now, even when nothing changed.
+    pub fn advance(self: *Encoder, now_ps: u64) Io.Writer.Error!void {
         try self.encode();
         if (now_ps > self.time_ps) {
             try self.writer.print("#{d}\n", .{now_ps});
             self.time_ps = now_ps;
         }
+    }
+
+    /// `advance` to the end of the run, then flushes the writer.
+    pub fn finish(self: *Encoder, now_ps: u64) Io.Writer.Error!void {
+        try self.advance(now_ps);
         try self.writer.flush();
+    }
+
+    /// Drops pending events without writing them.
+    pub fn discard(self: *Encoder) void {
+        while (true) {
+            const events = self.ring.readable();
+            if (events.len == 0) return;
+            self.ring.release(events.len);
+        }
     }
 
     fn writeValue(self: *Encoder, id: trace.SignalId, value: u64) Io.Writer.Error!void {
@@ -238,6 +253,36 @@ test "real variables" {
         \\$end
         \\#10000
         \\r200000000 !
+        \\
+    , writer.buffered());
+}
+
+test "advance: idle timestamps, none backwards or repeated" {
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, 100_000_000);
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    const a = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "GPIO0" });
+
+    var text: [512]u8 = undefined;
+    var writer: Io.Writer = .fixed(&text);
+    var buffer: [4]trace.Event = undefined;
+    var vcd: Encoder = .init(&writer, bus.signals.items, null, &buffer);
+    try bus.subscribe(testing.allocator, vcd.registration());
+    try bus.begin(testing.allocator);
+    try vcd.writeHeader("today");
+    writer.end = 0;
+
+    cycles = 2;
+    try vcd.advance(time.nowPs());
+    try vcd.advance(time.nowPs());
+    bus.publish(a, 1);
+    cycles = 5;
+    try vcd.advance(time.nowPs());
+    try testing.expectEqualStrings(
+        \\#20000
+        \\1!
+        \\#50000
         \\
     , writer.buffered());
 }

@@ -3,6 +3,10 @@
 //! waveform viewers. Backends are independent of the device models: each one
 //! subscribes to the bus and reads its ring between chunks of emulation.
 //!
+//! Streamed targets (stdout, a named pipe) are written out every `flush_ms` of
+//! wall-clock time so that a viewer follows the run live. A reader closing the
+//! stream disables its backend only; emulation goes on.
+//!
 //! A backend is selected on the command line by a spec `<kind>:<target>`, e.g.
 //! `vcd:blink.vcd` or `vcd:-` for stdout. Adding a backend means a new file, a
 //! `Kind` tag and a `Backend` variant.
@@ -43,6 +47,9 @@ pub const Options = struct {
     vcd_signals: ?[]const []const u8 = null,
     /// Creation date written in file headers, free text.
     date: []const u8,
+    /// Wall-clock time between writes to streamed targets. Plain files are
+    /// written when their buffer fills.
+    flush_ms: u32 = 50,
 };
 
 /// Splits a comma-separated pattern list, e.g. `gpio.GPIO1*,GPIO31`.
@@ -64,6 +71,44 @@ pub const Backend = union(Kind) {
         /// Room for well over a run slice's worth of pin changes.
         events: [4096]trace.Event,
         encoder: vcd.Encoder,
+        /// Null for plain files.
+        flush_interval: ?Io.Duration,
+        last_flush: Io.Timestamp,
+        state: State = .open,
+
+        const State = enum {
+            open,
+            /// Seen by a drain during a run slice, reported by the next `flush`.
+            reader_gone,
+            /// Nothing is written anymore, events are dropped as they come.
+            closed,
+        };
+
+        fn write(self: *Vcd, now_ps: u64) !void {
+            try self.encoder.encode();
+            const interval = self.flush_interval orelse return;
+            const io = self.output.io;
+            const now = Io.Clock.awake.now(io);
+            if (self.last_flush.durationTo(now).nanoseconds < interval.nanoseconds) return;
+            // Also when idle: the timestamp alone moves the viewer forward.
+            try self.encoder.advance(now_ps);
+            try self.output.flush();
+            self.last_flush = now;
+        }
+
+        /// Whether `err` means the reader left, in which case writing stops.
+        fn readerLeft(self: *Vcd, err: anyerror) bool {
+            if (err != error.WriteFailed or !self.output.readerGone()) return false;
+            self.state = .reader_gone;
+            self.encoder.discard();
+            return true;
+        }
+
+        fn drainFn(ctx: *anyopaque, _: *trace.Ring) anyerror!void {
+            const self: *Vcd = @ptrCast(@alignCast(ctx));
+            if (self.state != .open) return self.encoder.discard();
+            self.encoder.encode() catch |err| if (!self.readerLeft(err)) return err;
+        }
     };
 
     /// Opens the target and writes the file header. Called once every signal is
@@ -76,6 +121,9 @@ pub const Backend = union(Kind) {
                 try self.output.open(options.io, spec.target, &self.buffer);
                 errdefer self.output.close();
                 self.encoder = .init(self.output.writer(), options.signals, options.vcd_signals, &self.events);
+                self.flush_interval = if (self.output.streaming) .fromMilliseconds(options.flush_ms) else null;
+                self.last_flush = Io.Clock.awake.now(options.io);
+                self.state = .open;
                 try self.encoder.writeHeader(options.date);
                 return .{ .vcd = self };
             },
@@ -84,22 +132,44 @@ pub const Backend = union(Kind) {
 
     pub fn registration(self: Backend) trace.Registration {
         return switch (self) {
-            .vcd => |b| b.encoder.registration(),
+            .vcd => |b| blk: {
+                var reg = b.encoder.registration();
+                reg.drain_handler = .{ .ctx = b, .func = Vcd.drainFn };
+                break :blk reg;
+            },
         };
     }
 
-    /// Encodes pending events, called between run slices. Output is written
-    /// whenever the buffer fills up.
-    pub fn flush(self: Backend) !void {
+    /// Encodes pending events, called between run slices with the emulated time.
+    /// Output is written whenever the buffer fills up and, for streams, every
+    /// `flush_ms`. Returns `error.ReaderGone`, once, when the reader of a stream
+    /// has left: the backend then stays idle.
+    pub fn flush(self: Backend, now_ps: u64) !void {
         switch (self) {
-            .vcd => |b| try b.encoder.encode(),
+            .vcd => |b| switch (b.state) {
+                .closed => b.encoder.discard(),
+                .reader_gone => {
+                    b.encoder.discard();
+                    b.state = .closed;
+                    return error.ReaderGone;
+                },
+                .open => b.write(now_ps) catch |err| {
+                    if (!b.readerLeft(err)) return err;
+                    b.state = .closed;
+                    return error.ReaderGone;
+                },
+            },
         }
     }
 
     /// Encodes pending events, closes the trace at `now_ps` and writes it all out.
+    /// Nothing to do once the reader has left.
     pub fn finish(self: Backend, now_ps: u64) !void {
         switch (self) {
-            .vcd => |b| try b.encoder.finish(now_ps),
+            .vcd => |b| {
+                if (b.state != .open) return;
+                b.encoder.finish(now_ps) catch |err| if (!b.readerLeft(err)) return err;
+            },
         }
     }
 

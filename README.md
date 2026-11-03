@@ -109,5 +109,47 @@ zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd \
 `--vcd_mark` takes comma-separated symbols. Each marker costs a PC compare per
 instruction, for the whole run.
 
+### Live view
+
+Exports to stdout or to an existing named pipe are streams: they are written out
+every `--flush_ms` of wall-clock time (default 50 ms), with a timestamp even when
+nothing changed, so that a viewer follows the run as it goes. Plain files are
+written when their buffer fills. Opening a named pipe waits for its reader. If the
+reader goes away, the export stops and the run carries on.
+
+#### LED blink in GTKWave
+
+Needs `gtkwave` and `shmidcat`, which ships with it. Build in release mode, the
+debug build runs too slowly to follow:
+
+```
+zig build -Doptimize=ReleaseFast
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_cycles 4000000000 \
+    --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
+    --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
+```
+
+`--max_cycles 4000000000` is 20 s of emulated time at 200 MHz, about 25 s of
+wall-clock time; the default budget (2 s) ends before GTKWave is up. The
+emulator's own text output goes to stderr since the VCD takes stdout.
+
+`examples/led_blink/led_blink.gtkw` is a GTKWave save file that adds GPIO12 and
+the `GPIO_togglePin` marker to the wave pane and zooms out to about 20 s.
+Without it GTKWave starts with no signal shown and a view a few picoseconds
+wide, which looks empty: add the signals from the SST tree and use *Zoom Fit*.
+GPIO12 toggles every 0.5 s of emulated time, the trace grows as the run goes.
+
+The same with a named pipe, emulator and viewer in separate terminals:
+
+```
+mkfifo /tmp/blink.fifo
+shmidcat /tmp/blink.fifo | gtkwave -v -I examples/led_blink/led_blink.gtkw
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_cycles 4000000000 \
+    --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin --export vcd:/tmp/blink.fifo
+```
+
+Closing GTKWave before the end of the run stops the export; the emulator prints
+`export vcd:...: reader gone, export stopped` and finishes the run.
+
 The tests also use `examples/led_blink/led_blink.dis`, the `dis2000` listing
 produced by the example's Makefile, to cross-check the instruction decoder.
