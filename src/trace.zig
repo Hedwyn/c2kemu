@@ -32,10 +32,19 @@ pub const Signal = struct {
     /// Group the signal belongs to, usually its device (`gpio`).
     scope: []const u8,
     name: []const u8,
-    /// Bit width: 1 for a wire, more for a vector.
+    /// Bit width: 1 for a wire, more for a vector. 64 for a real.
     width: u8 = 1,
     /// Value at the start of the run.
     initial: u64 = 0,
+    kind: Kind = .wire,
+
+    pub const Kind = enum {
+        /// Logic level, or bit vector when wider than 1.
+        wire,
+        /// Quantity shown as a number on an analog axis (a frequency). Values
+        /// are integers all the same.
+        real,
+    };
 };
 
 pub const Event = struct {

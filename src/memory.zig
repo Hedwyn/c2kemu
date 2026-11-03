@@ -11,6 +11,11 @@
 //! as plain storage. No protection is modelled (EALLOW, DCSM zones, write-ignore
 //! on flash/ROM).
 //!
+//! Devices are not advanced after every instruction: a device state only changes
+//! on its own at the time the device announced, or on an access. CPU cycles are
+//! accumulated until the earliest announced change, and passed on to every device
+//! then, or before any device access.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
@@ -152,6 +157,10 @@ pub const Memory = struct {
     devices: std.ArrayList(Mapping),
     /// Device index for each page, `no_device` or `multi_device`.
     page_device: *[page_count]u8,
+    /// CPU cycles elapsed since devices were last advanced.
+    pending_cycles: u64 = 0,
+    /// CPU cycles from the last device advance until the next device state change.
+    next_change: u64 = 0,
 
     /// All mapped memory starts zeroed, with no device attached.
     pub fn init(gpa: std.mem.Allocator, regions: []const Region) std.mem.Allocator.Error!Memory {
@@ -211,11 +220,44 @@ pub const Memory = struct {
         }
     }
 
-    /// Advances every attached device by `cycles` CPU cycles.
+    /// Accounts for `cycles` CPU cycles, spent by the last instruction. Devices
+    /// are advanced once a device state change is due.
     pub fn advance(self: *Memory, cycles: u64) void {
-        for (self.devices.items) |mapping| {
+        self.pending_cycles += cycles;
+        if (self.pending_cycles >= self.next_change) self.syncDevices();
+    }
+
+    /// Advances every device by the pending cycles, then finds out when the next
+    /// device state change is due.
+    fn syncDevices(self: *Memory) void {
+        const cycles = self.pending_cycles;
+        self.pending_cycles = 0;
+        if (cycles != 0) for (self.devices.items) |mapping| {
             if (mapping.device.vtable.tick) |tick| tick(mapping.device.ctx, cycles);
+        };
+        self.reschedule();
+    }
+
+    fn reschedule(self: *Memory) void {
+        var next: u64 = std.math.maxInt(u64);
+        for (self.devices.items) |mapping| {
+            if (mapping.device.vtable.cycles_until_change) |until| next = @min(next, until(mapping.device.ctx));
         }
+        self.next_change = next;
+    }
+
+    /// Device accesses see every device up to date, and may change when the next
+    /// device state change is due.
+    fn deviceRead(self: *Memory, m: *const Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
+        self.syncDevices();
+        defer self.reschedule();
+        return m.device.read(offset, width);
+    }
+
+    fn deviceWrite(self: *Memory, m: *const Mapping, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        self.syncDevices();
+        m.device.write(offset, value, width);
+        self.reschedule();
     }
 
     pub fn regionAt(self: *const Memory, addr: Address) ?*const Region {
@@ -243,13 +285,13 @@ pub const Memory = struct {
 
     pub fn read16(self: *Memory, addr: Address) Error!u16 {
         try self.check(addr);
-        if (self.deviceAt(addr)) |m| return @truncate(m.device.read(addr - m.start, .w16));
+        if (self.deviceAt(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
         return self.words[addr];
     }
 
     pub fn write16(self: *Memory, addr: Address, value: u16) Error!void {
         try self.check(addr);
-        if (self.deviceAt(addr)) |m| return m.device.write(addr - m.start, value, .w16);
+        if (self.deviceAt(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
         self.words[addr] = value;
     }
 
@@ -258,14 +300,14 @@ pub const Memory = struct {
     pub fn read32(self: *Memory, addr: Address) Error!u32 {
         const lo_addr = addr & ~@as(Address, 1);
         try self.check(lo_addr);
-        if (self.deviceAt(lo_addr)) |m| return m.device.read(lo_addr - m.start, .w32);
+        if (self.deviceAt(lo_addr)) |m| return self.deviceRead(m, lo_addr - m.start, .w32);
         return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
     }
 
     pub fn write32(self: *Memory, addr: Address, value: u32) Error!void {
         const lo_addr = addr & ~@as(Address, 1);
         try self.check(lo_addr);
-        if (self.deviceAt(lo_addr)) |m| return m.device.write(lo_addr - m.start, value, .w32);
+        if (self.deviceAt(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);
     }

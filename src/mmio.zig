@@ -3,7 +3,9 @@
 //! Peripherals are emulated as devices attached to an address range of `Memory`:
 //! CPU accesses falling in that range are handed to the device instead of plain
 //! storage, and devices are advanced with CPU cycles so that hardware-driven state
-//! (status flags, counters) can change over time.
+//! (status flags, counters) can change over time. Devices report when their state
+//! next changes on its own, so that they are only advanced then, or before an
+//! access, rather than after every instruction.
 //!
 //! `RegisterFile` implements the register semantics shared by most C2000
 //! peripherals (read-only, write-1-to-clear, write-only and key-protected bits)
@@ -48,13 +50,17 @@ pub const Device = struct {
     pub const VTable = struct {
         read: *const fn (ctx: *anyopaque, offset: Offset, width: Width) u32,
         write: *const fn (ctx: *anyopaque, offset: Offset, value: u32, width: Width) void,
-        /// Advances device time by `cycles` CPU cycles, after the instruction that
-        /// spent them. Null for devices with no time-dependent state.
+        /// Advances device time by `cycles` CPU cycles. Null for devices with no
+        /// time-dependent state.
         tick: ?*const fn (ctx: *anyopaque, cycles: u64) void,
+        /// CPU cycles until the device state next changes on its own,
+        /// `maxInt(u64)` when it never does. Set along with `tick`.
+        cycles_until_change: ?*const fn (ctx: *anyopaque) u64,
     };
 
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
-    /// signatures (minus the context), and optionally `tick`, all public.
+    /// signatures (minus the context), and optionally `tick` along with
+    /// `cyclesUntilChange`, all public.
     pub fn of(comptime T: type, ptr: *T) Device {
         const gen = struct {
             fn readFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
@@ -72,10 +78,16 @@ pub const Device = struct {
                 self.tick(cycles);
             }
 
+            fn cyclesUntilChangeFn(ctx: *anyopaque) u64 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.cyclesUntilChange();
+            }
+
             const vtable: VTable = .{
                 .read = readFn,
                 .write = writeFn,
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
+                .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
             };
         };
         return .{ .ctx = ptr, .vtable = &gen.vtable };
@@ -293,6 +305,10 @@ const TestDevice = struct {
         }
         self.countdown = null;
         self.regs.set("STATUS", self.regs.get("STATUS") | status_done);
+    }
+
+    pub fn cyclesUntilChange(self: *const TestDevice) u64 {
+        return self.countdown orelse std.math.maxInt(u64);
     }
 };
 

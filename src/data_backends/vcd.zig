@@ -44,7 +44,7 @@ pub const Encoder = struct {
             try w.print("$scope module {s} $end\n", .{signal.scope});
             for (self.signals[first..], first..) |member, id| {
                 if (!std.mem.eql(u8, member.scope, signal.scope) or !self.selects(member)) continue;
-                try w.print("$var wire {d} ", .{member.width});
+                try w.print("$var {t} {d} ", .{ member.kind, member.width });
                 try writeCode(w, @intCast(id));
                 try w.print(" {s} $end\n", .{member.name});
             }
@@ -87,7 +87,10 @@ pub const Encoder = struct {
 
     fn writeValue(self: *Encoder, id: trace.SignalId, value: u64) Io.Writer.Error!void {
         const w = self.writer;
-        if (self.signals[id].width == 1) {
+        const signal = self.signals[id];
+        if (signal.kind == .real) {
+            try w.print("r{d} ", .{value});
+        } else if (signal.width == 1) {
             try w.writeByte(if (value & 1 != 0) '1' else '0');
         } else {
             try w.print("b{b} ", .{value});
@@ -199,6 +202,42 @@ test "scopes, vectors, one timestamp per distinct time, final timestamp" {
         \\#40000
         \\b1010 "
         \\#100000
+        \\
+    , writer.buffered());
+}
+
+test "real variables" {
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, 100_000_000);
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    const hz = try bus.register(testing.allocator, .{ .scope = "clocks", .name = "sysclk_hz", .width = 64, .initial = 2_500_000, .kind = .real });
+
+    var text: [512]u8 = undefined;
+    var writer: Io.Writer = .fixed(&text);
+    var buffer: [4]trace.Event = undefined;
+    var vcd: Encoder = .init(&writer, bus.signals.items, null, &buffer);
+    try bus.subscribe(testing.allocator, vcd.registration());
+    try bus.begin(testing.allocator);
+    try vcd.writeHeader("today");
+    cycles = 1;
+    bus.publish(hz, 200_000_000);
+    try vcd.finish(time.nowPs());
+
+    try testing.expectEqualStrings(
+        \\$date today $end
+        \\$version c2000_emulator $end
+        \\$timescale 1 ps $end
+        \\$scope module clocks $end
+        \\$var real 64 ! sysclk_hz $end
+        \\$upscope $end
+        \\$enddefinitions $end
+        \\#0
+        \\$dumpvars
+        \\r2500000 !
+        \\$end
+        \\#10000
+        \\r200000000 !
         \\
     , writer.buffered());
 }

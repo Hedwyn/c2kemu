@@ -100,6 +100,11 @@ pub const Dcc = struct {
         self.pending = null;
     }
 
+    pub fn cyclesUntilChange(self: *const Dcc) u64 {
+        const m = self.pending orelse return std.math.maxInt(u64);
+        return m.cycles;
+    }
+
     fn enabled(self: *const Dcc) bool {
         return self.regs.get("GCTRL") & gctrl_dccena == enable_value;
     }

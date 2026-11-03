@@ -87,9 +87,27 @@ gtkwave blink.vcd
 `--export <kind>:<target>` selects an export backend and its destination, a file
 path or `-` for stdout (the emulator's own text output then goes to stderr). It can
 be repeated; `--vcd <file>` is short for `--export vcd:<file>`. Only `vcd` exists
-for now. The VCD has one `gpio` module with the 256 pins, times in picoseconds;
-`--vcd_signals` restricts it to signals matching comma-separated globs, e.g.
-`--vcd_signals 'GPIO1?,GPIO31'` (`*` and `?`, `gpio.GPIO1*` to match the scope too).
+for now. Times are in picoseconds, one VCD module per signal scope:
+
+| Signal | |
+|---|---|
+| `gpio.GPIO0` .. `gpio.GPIO255` | pin levels |
+| `marker.<symbol>` | pulse while executing the first instruction of each `--vcd_mark` symbol |
+| `clocks.sysclk_hz` | SYSCLK frequency (real) |
+| `watchdog.WDCNTR` | watchdog counter (8 bits) |
+| `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error |
+
+Pins and markers are exported by default. `--vcd_signals` selects signals by
+comma-separated globs instead (`*` and `?`, matched against the name, or against
+scope and name when the pattern has a dot), e.g.:
+
+```
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd \
+    --vcd_mark GPIO_togglePin --vcd_signals 'GPIO12,marker.*,clocks.*,cpu.*'
+```
+
+`--vcd_mark` takes comma-separated symbols. Each marker costs a PC compare per
+instruction, for the whole run.
 
 The tests also use `examples/led_blink/led_blink.dis`, the `dis2000` listing
 produced by the example's Makefile, to cross-check the instruction decoder.

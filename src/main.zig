@@ -2,7 +2,9 @@
 //! memory, prints its sections and global symbols, then runs it from its entry
 //! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
 //! symbol is reached. GPIO pin changes can be printed as they happen, with their
-//! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file).
+//! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
+//! along with internal signals (SYSCLK, watchdog counter, run state, markers on
+//! symbols).
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -20,6 +22,10 @@ const default_max_cycles: u64 = 400_000_000;
 /// between chunks (5 ms of emulated time at 200 MHz).
 const slice_cycles: u64 = 1_000_000;
 
+/// Signals exported to VCD without `--vcd_signals`: pins, and markers, which
+/// only exist when requested.
+const default_vcd_signals = [_][]const u8{ "gpio.*", "marker.*" };
+
 const Args = struct {
     program: []const u8,
 };
@@ -31,6 +37,7 @@ const Options = struct {
     @"export": ?[]const u8 = null,
     vcd: ?[]const u8 = null,
     vcd_signals: ?[]const u8 = null,
+    vcd_mark: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -43,7 +50,8 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
     .{ .name = "export", .help = "Exports traced signals, <kind>:<file|->, repeatable (e.g. vcd:blink.vcd)" },
     .{ .name = "vcd", .help = "Shorthand for --export vcd:<file>" },
-    .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: all)" },
+    .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: gpio.*,marker.*)" },
+    .{ .name = "vcd_mark", .help = "Symbols pulsing a marker.<symbol> signal when execution reaches them, comma-separated" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -61,7 +69,8 @@ pub fn main(init: std.process.Init) !void {
     const params = if (try Parser.runStandalone(init)) |p| p else return;
     const max_cycles = params.options.max_cycles;
     const export_specs = try exportSpecs(arena, try init.minimal.args.toSlice(arena));
-    const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else null;
+    const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
+    const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
     const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
@@ -103,13 +112,25 @@ pub fn main(init: std.process.Init) !void {
         };
         stop_at = @intCast(symbol.value);
     }
+    const marks = try arena.alloc(emu.probes.Marker, mark_names.len);
+    for (marks, mark_names) |*mark, name| {
+        const symbol = elf.findSymbol(name) orelse {
+            try out.print("\nno symbol named {s}, not running\n", .{name});
+            try out.flush();
+            return;
+        };
+        mark.* = .{ .name = name, .address = @intCast(symbol.value) };
+    }
 
     try out.print("\nrun:\n", .{});
     var cpu = emu.cpu.Cpu.init(&mem, entry);
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
     var bus: emu.trace.Bus = .init(&time);
-    try periph.gpio.connect(arena, &bus);
+    // Every signal is registered before subscribers take the signal list.
+    try periph.connect(arena, &bus);
+    const run_state: emu.probes.RunState = try .connect(arena, &bus);
+    const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
     const log_pins = params.options.log_pins;
@@ -132,12 +153,25 @@ pub fn main(init: std.process.Init) !void {
     }
     try bus.begin(arena);
 
-    const run: Run = .{ .cpu = &cpu, .bus = &bus, .pin_log = if (log_pins) &pin_log else null, .backends = backends };
+    const run: Run = .{
+        .cpu = &cpu,
+        .bus = &bus,
+        .markers = if (marks.len != 0) markers else null,
+        .pin_log = if (log_pins) &pin_log else null,
+        .backends = backends,
+    };
     const event = run.slices(max_cycles, stop_at) catch |err| {
         // Keeps what was traced up to the error.
+        run_state.stop(.fault);
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         return err;
     };
+    run_state.stop(if (event == .software_breakpoint)
+        .software_breakpoint
+    else if (cpu.pc == stop_at)
+        .stop_address
+    else
+        .cycle_budget);
     for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
@@ -149,6 +183,8 @@ pub fn main(init: std.process.Init) !void {
 const Run = struct {
     cpu: *emu.cpu.Cpu,
     bus: *const emu.trace.Bus,
+    /// Set when markers are requested: the CPU then runs through them.
+    markers: ?emu.probes.Markers,
     pin_log: ?*emu.trace.LogSubscriber,
     backends: []const emu.data_backends.Backend,
 
@@ -157,7 +193,11 @@ const Run = struct {
         var event: emu.cpu.Event = .none;
         while (cpu.cycles < max_cycles) {
             const slice_end = @min(cpu.cycles + slice_cycles, max_cycles);
-            event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
+            if (self.markers) |markers| {
+                event = try markers.run(cpu, slice_end, stop_at);
+            } else {
+                event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
+            }
             if (self.pin_log) |log| try log.flush();
             for (self.backends) |backend| try backend.flush();
             if (event != .none or cpu.pc == stop_at) break;

@@ -18,14 +18,15 @@ const TimeBase = @import("timebase.zig").TimeBase;
 /// move or be freed while its `Memory` is in use.
 pub const Peripherals = struct {
     clocks: clocks.Clocks = .{},
-    watchdog: watchdog.Watchdog = .{},
     gpio: gpio.Gpio = .{},
-    // DCCs reference `clocks`, they are created by `attach`.
+    // The watchdog and DCCs reference `clocks`, they are created by `attach`.
+    watchdog: watchdog.Watchdog = undefined,
     dcc0: dcc.Dcc = undefined,
     dcc1: dcc.Dcc = undefined,
     dcc2: dcc.Dcc = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
+        self.watchdog = .{ .clocks = &self.clocks };
         self.dcc0 = .{ .clocks = &self.clocks };
         self.dcc1 = .{ .clocks = &self.clocks };
         self.dcc2 = .{ .clocks = &self.clocks };
@@ -35,6 +36,14 @@ pub const Peripherals = struct {
         try mem.attach(gpa, dcc.base_dcc1, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc1));
         try mem.attach(gpa, dcc.base_dcc2, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc2));
         try mem.attach(gpa, gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
+    }
+
+    /// Registers the signals of every device on `bus`: GPIO pins first, then
+    /// SYSCLK and the watchdog counter.
+    pub fn connect(self: *Peripherals, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
+        try self.gpio.connect(gpa, bus);
+        try self.clocks.connect(gpa, bus);
+        try self.watchdog.connect(gpa, bus);
     }
 };
 

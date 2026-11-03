@@ -4,7 +4,8 @@
 //! Firmware programs these registers at startup (driverlib's `SysCtl_setClock`),
 //! and other device models derive their timing from the resulting frequencies:
 //! the DCC compares clocks against each other, and CPU cycles are SYSCLK cycles,
-//! so SYSCLK changes are reported to the emulated time base.
+//! so SYSCLK changes are reported to the emulated time base. They are also
+//! published on the trace bus, as the `clocks.sysclk_hz` signal.
 //!
 //! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
 //! detection are not emulated. The crystal is assumed to be running, X1CNT and
@@ -16,6 +17,7 @@
 const std = @import("std");
 const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
+const trace = @import("trace.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
 
 pub const base: memory.Address = 0x05D200;
@@ -39,6 +41,12 @@ pub const Clocks = struct {
     xtal_hz: u64 = default_xtal_hz,
     /// Told the SYSCLK frequency after every register write.
     time_base: ?*TimeBase = null,
+    /// SYSCLK frequency, updated on every register write. Starts at the reset
+    /// value, INTOSC2 / 4.
+    sysclk_hz: u64 = intosc2_hz / 4,
+    /// Bus SYSCLK changes are published on, and the `sysclk_hz` signal.
+    trace: ?*trace.Bus = null,
+    sysclk_signal: trace.SignalId = 0,
 
     // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
     pub const Regs = mmio.RegisterFile(&.{
@@ -72,6 +80,18 @@ pub const Clocks = struct {
         .{ .name = "SYNCBUSY", .offset = 0x42, .width = .w32, .read_only = 0xFFFF_FFFF },
     });
 
+    /// Registers `sysclk_hz` as a signal of `bus` and publishes its changes there.
+    pub fn connect(self: *Clocks, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
+        self.sysclk_signal = try bus.register(gpa, .{
+            .scope = "clocks",
+            .name = "sysclk_hz",
+            .width = 64,
+            .initial = self.sysclk_hz,
+            .kind = .real,
+        });
+        self.trace = bus;
+    }
+
     pub fn read(self: *Clocks, offset: mmio.Offset, width: mmio.Width) u32 {
         return self.regs.read(offset, width);
     }
@@ -81,7 +101,11 @@ pub const Clocks = struct {
         // Immediate lock: LOCKS follows PLLEN.
         const pllen = self.regs.get("SYSPLLCTL1") & syspllctl1_pllen != 0;
         self.regs.set("SYSPLLSTS", if (pllen) syspllsts_locks else 0);
-        if (self.time_base) |time| time.setFrequency(self.sysclkHz());
+        const hz = self.sysclkHz();
+        if (self.time_base) |time| time.setFrequency(hz);
+        if (hz == self.sysclk_hz) return;
+        self.sysclk_hz = hz;
+        if (self.trace) |bus| bus.publish(self.sysclk_signal, hz);
     }
 
     /// OSCCLK: oscillator selected as PLL reference and bypass clock.
@@ -118,6 +142,7 @@ pub const Clocks = struct {
 test "SYSCLK at reset is INTOSC2 / 4" {
     var clk: Clocks = .{};
     try std.testing.expectEqual(2_500_000, clk.sysclkHz());
+    try std.testing.expectEqual(2_500_000, clk.sysclk_hz);
 }
 
 test "PLL configuration drives SYSCLK" {
@@ -164,6 +189,29 @@ test "SYSCLK changes open time base segments" {
     try std.testing.expectEqual(1_100, time.start_cycle);
     cycles = 1_300;
     try std.testing.expectEqual(141_000_000, time.nowPs());
+}
+
+test "SYSCLK changes are published" {
+    var clk: Clocks = .{};
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, clk.sysclkHz());
+    clk.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(std.testing.allocator);
+    try clk.connect(std.testing.allocator, &bus);
+    var buffer: [4]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(std.testing.allocator, .{ .ring = &ring });
+    try bus.begin(std.testing.allocator);
+
+    try std.testing.expectEqual(2_500_000, bus.signals.items[clk.sysclk_signal].initial);
+    cycles = 100;
+    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
+    // No change: nothing published.
+    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+    try std.testing.expectEqualSlices(trace.Event, &.{
+        .{ .cycle = 100, .time_ps = 40_000_000, .signal = clk.sysclk_signal, .value = 10_000_000 },
+    }, ring.readable());
 }
 
 test "oscillator source selection" {

@@ -1,5 +1,5 @@
 //! C2000 (C28x) emulator library: emulated memory, peripheral models, executable
-//! loading, CPU core, emulated time, trace bus, export backends.
+//! loading, CPU core, emulated time, trace bus and run probes, export backends.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -18,6 +18,7 @@ pub const elf = @import("elf.zig");
 pub const loader = @import("loader.zig");
 pub const decode = @import("decode.zig");
 pub const cpu = @import("cpu.zig");
+pub const probes = @import("probes.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

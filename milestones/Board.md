@@ -15,6 +15,7 @@ kanban-plugin: board
 - [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset) #later
 - [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0) #later
 - [ ] Watchdog counter: expiry and bad WDCHK writes reset the device #later
+- [ ] VCD string vars for enum signals (`cpu.stop_reason` as text, Surfer/GTKWave support to check) #later
 - [ ] GPIO: pull-ups, open-drain, input qualification, GPxLOCK, core select (CPU2 pins) #later
 - [ ] Simulation CAN backend for GPIO pin events #later
 - [ ] PLL lock time, XTAL power-up (X1CNT), DCC live counter registers #later
@@ -23,7 +24,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M2.4 Internal signals in VCD]] #M2
 - [ ] [[M2.5 Live VCD streaming]] #M2
 
 ## In progress
@@ -41,6 +41,7 @@ kanban-plugin: board
 - [x] [[M2.1 Trace event bus]] #M2
 - [x] [[M2.2 Emulated time base]] #M2
 - [x] [[M2.3 VCD writer]] #M2
+- [x] [[M2.4 Internal signals in VCD]] #M2
 
 %% kanban:settings
 
