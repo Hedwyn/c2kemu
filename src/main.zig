@@ -6,8 +6,9 @@
 //! (watchdog, simulated resets) restart execution from that entry point without
 //! stopping the run. GPIO pin changes can be printed as they happen, with their
 //! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
-//! along with internal signals (SYSCLK, watchdog counter, resets, run state,
-//! markers on symbols), to a file or streamed live to a viewer.
+//! along with internal signals (SYSCLK, watchdog counter, CPU timer flags,
+//! resets, run state, markers on symbols), to a file or streamed live to a
+//! viewer.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie

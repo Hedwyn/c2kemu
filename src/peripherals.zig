@@ -10,6 +10,7 @@ const memory = @import("memory.zig");
 const dcc = @import("dcc.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
+const cpu_timers = @import("cpu_timers.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
 const reset = @import("reset.zig");
@@ -24,19 +25,31 @@ pub const Peripherals = struct {
     flash_ctrl: flash.Ctrl = .{},
     flash_ecc: flash.Ecc = .{},
     reset_controller: reset.Controller = .{},
-    // The watchdog and DCCs reference `clocks`, they are created by `attach`.
+    // The watchdog, CPU timers and DCCs reference `clocks`, they are created by `attach`.
     watchdog: watchdog.Watchdog = undefined,
+    cpu_timer0: cpu_timers.CpuTimer = undefined,
+    cpu_timer1: cpu_timers.CpuTimer = undefined,
+    cpu_timer2: cpu_timers.CpuTimer = undefined,
+    timer2_clock_ctl: cpu_timers.Timer2ClockCtl = undefined,
     dcc0: dcc.Dcc = undefined,
     dcc1: dcc.Dcc = undefined,
     dcc2: dcc.Dcc = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
         self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
+        self.cpu_timer0 = .{ .clocks = &self.clocks };
+        self.cpu_timer1 = .{ .clocks = &self.clocks };
+        self.cpu_timer2 = .{ .clocks = &self.clocks, .clock_ctl = &self.timer2_clock_ctl };
+        self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timer2 };
+        self.reset_controller.timer2_clock_ctl = mmio.Device.of(cpu_timers.Timer2ClockCtl, &self.timer2_clock_ctl);
         self.dcc0 = .{ .clocks = &self.clocks };
         self.dcc1 = .{ .clocks = &self.clocks };
         self.dcc2 = .{ .clocks = &self.clocks };
         try mem.attach(gpa, clocks.base, clocks.frame_words, mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
+        try mem.attach(gpa, cpu_timers.base_timer0, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer0));
+        try mem.attach(gpa, cpu_timers.base_timer1, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer1));
+        try mem.attach(gpa, cpu_timers.base_timer2, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer2));
         try mem.attach(gpa, dcc.base_dcc0, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc0));
         try mem.attach(gpa, dcc.base_dcc1, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc1));
         try mem.attach(gpa, dcc.base_dcc2, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc2));
@@ -47,11 +60,14 @@ pub const Peripherals = struct {
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
-    /// SYSCLK, the watchdog counter and `cpu.reset`.
+    /// SYSCLK, the watchdog counter, CPU timer flags and `cpu.reset`.
     pub fn connect(self: *Peripherals, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
         try self.gpio.connect(gpa, bus);
         try self.clocks.connect(gpa, bus);
         try self.watchdog.connect(gpa, bus);
+        try self.cpu_timer0.connect(gpa, bus, "cpu_timer0");
+        try self.cpu_timer1.connect(gpa, bus, "cpu_timer1");
+        try self.cpu_timer2.connect(gpa, bus, "cpu_timer2");
         try self.reset_controller.connect(gpa, bus);
     }
 };
@@ -368,4 +384,54 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
     try t.expectEqual(1, try mem.read32(record + 2));
     try t.expectEqual(0, try mem.read32(record + 4));
     try t.expectEqual(reset.resc_por, try mem.read32(record + 6));
+}
+
+test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("timer_poll_elf"));
+    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    cpu.reset_controller = &periph.reset_controller;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    var buffer: [8]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{"GPIO12"} });
+    try bus.begin(arena);
+
+    // The first GPIO12 event is Board_initLed driving the LED off, then toggles.
+    while (ring.readable().len < 4) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
+        try t.expect(cpu.cycles < 2 * 200_000_000);
+    }
+    // Timer2: SYSCLK / 1, PRD = 199,999, 1 ms per overflow.
+    try t.expectEqual(200_000_000, periph.clocks.sysclkHz());
+    try t.expectEqual(199_999, periph.cpu_timer2.regs.get("PRD"));
+    const millis: memory.Address = @intCast(elf.findSymbol("millis").?.value);
+    // Runs stop at most 1,000,000 cycles (5 ms) after the third toggle.
+    const millis_value = try mem.read32(millis);
+    try t.expect(millis_value >= 1500 and millis_value <= 1505);
+
+    // Toggles every 500 overflows. The polling loop adds jitter, well below a
+    // timer period.
+    const half_period_ps = 500 * 1_000_000_000;
+    const events = ring.readable();
+    for (events[2..], events[1 .. events.len - 1]) |event, previous| {
+        const elapsed = event.time_ps - previous.time_ps;
+        try t.expect(elapsed > half_period_ps - 100_000 and elapsed < half_period_ps + 100_000);
+    }
+    // Period starts at the timer start, before the first toggle.
+    try t.expect(events[1].time_ps > half_period_ps and events[1].time_ps < half_period_ps + 50 * 1_000_000_000);
 }

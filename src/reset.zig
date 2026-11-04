@@ -32,6 +32,8 @@ pub const cpusys_base: memory.Address = 0x05D300;
 /// The controller is attached from SIMRESET (CPUSYS + 0x60) to RESC.
 pub const base: memory.Address = cpusys_base + 0x60;
 pub const frame_words = Controller.Regs.len;
+/// TMR2CLKCTL (CPU Timer2 clock control), inside the controller frame.
+pub const tmr2clkctl_offset: mmio.Offset = 0x12;
 
 pub const resc_por = 0x1;
 pub const resc_xrsn = 0x2;
@@ -92,6 +94,10 @@ pub const Controller = struct {
     reset_signal: trace.SignalId = 0,
     /// `cpu.reset` is high: cleared on the next device advance.
     pulse_high: bool = false,
+    /// Owner of TMR2CLKCTL, which lies in this frame but belongs to the CPU
+    /// timers: accesses to its word pair, and device resets, are forwarded
+    /// there. Without it, TMR2CLKCTL reads 0 and ignores writes.
+    timer2_clock_ctl: ?mmio.Device = null,
 
     // Offsets from SIMRESET.
     pub const Regs = mmio.RegisterFile(&.{
@@ -108,10 +114,12 @@ pub const Controller = struct {
     }
 
     pub fn read(self: *Controller, offset: mmio.Offset, width: mmio.Width) u32 {
+        if (self.forwarded(offset)) |device| return device.read(offset - tmr2clkctl_offset, width);
         return self.regs.read(offset, width);
     }
 
     pub fn write(self: *Controller, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        if (self.forwarded(offset)) |device| return device.write(offset - tmr2clkctl_offset, value, width);
         self.regs.write(offset, value, width);
         if (offset == Regs.offsetOf("RESCCLR")) {
             self.regs.set("RESC", self.regs.get("RESC") & ~self.regs.get("RESCCLR"));
@@ -140,8 +148,15 @@ pub const Controller = struct {
 
     /// Device reset hook: drops any pending request. RESC is updated by `record`.
     pub fn reset(self: *Controller, kind: mmio.ResetKind) void {
-        _ = kind;
         self.request = null;
+        if (self.timer2_clock_ctl) |device| {
+            if (device.vtable.reset) |reset_fn| reset_fn(device.ctx, kind);
+        }
+    }
+
+    fn forwarded(self: *const Controller, offset: mmio.Offset) ?mmio.Device {
+        if (offset != tmr2clkctl_offset and offset != tmr2clkctl_offset + 1) return null;
+        return self.timer2_clock_ctl;
     }
 
     /// Requests a device reset. A power-on reset request wins over a warm one.
