@@ -9,13 +9,17 @@ First target: F28P650DK, CPU1 only (no CLA)
 ## Status
 
 The emulator loads an executable into the emulated F28P65x CPU1 memory map the
-way a debugger would (sections copied to their load addresses, execution
-starting at the ELF entry point) and executes it on a C28x core model with
-per-instruction cycle counts. The core covers the instructions used by
-`examples/led_blink` (C28x and single-precision FPU). The peripherals it uses
-(watchdog, clock tree and PLL, DCC, GPIO) are modelled, so `led_blink` runs its
-main loop and its LED pin changes are reported with cycle count and emulated time. Other
-peripherals are plain memory.
+way a debugger or flash programmer would (sections copied to their load
+addresses, flash included) and executes it on a C28x core model with
+per-instruction cycle counts. Flash images start at 0x80000, as after a device
+reset in "boot to flash" mode; RAM images start at their ELF entry point. The
+core covers the instructions the compiler emits for the firmware in `examples/`
+(C28x, FPU32, TMU, FPU64 double conversions); `make -C examples audit` checks an
+image for missing ones. The peripherals `led_blink` and `flash_blink` use
+(watchdog, clock tree and PLL, DCC, GPIO, flash wrapper) are modelled, so both run
+their main loop and their LED pin changes are reported with cycle count and
+emulated time. Flash, OTP and ROM ignore CPU writes. Other peripherals are plain
+memory.
 
 ## Requirements
 
@@ -73,6 +77,50 @@ stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (none)
 ```
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.
+
+## Run from flash
+
+`examples/flash_blink` is `led_blink` built as production firmware: linked to
+flash, `-O4`, RAM functions copied at boot by the C runtime. Build it with
+`make -C examples/flash_blink` (TI tools, see `examples/flash_blink/README.md`).
+
+```
+zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --log_pins
+```
+
+The image programs flash at 0x80000, so execution starts there, as after a
+device reset with the boot pins on "boot to flash". `--boot flash|elf` forces
+the start address (default `auto`: 0x80000 when the image programs it, the
+ELF entry point otherwise).
+
+```
+entry point: 0x080000
+
+sections (words):
+  codestart        0x080000 0x000002  FLASH_BANK0
+  .cinit           0x0805b8 0x000010  FLASH_BANK0
+  .binit           0x0805c8 0x000008  FLASH_BANK0
+  .stack           0x000400 0x0003f8  RAMM1
+  .data            0x00a800 0x000008  RAMLS5
+  .TI.ramfunc      0x00c000 0x000095  RAMD0
+  .text            0x0800a0 0x000515  FLASH_BANK0
+  ...
+
+run:
+cycle         4302 0.000897880002 s: GPIO12 = 1
+cycle         4383 0.000898285002 s: GPIO12 = 0
+cycle    100004405 0.500898395002 s: GPIO12 = 1
+cycle    200004427 1.000898505002 s: GPIO12 = 0
+cycle    300004449 1.500898615002 s: GPIO12 = 1
+stopped at 0x00c091 after 400000000 cycles, 2.000876370002 s (none)
+```
+
+Sections are listed at their run address: `.TI.ramfunc` runs from RAMD0 but is
+loaded in flash (0x80008); `_c_int00` copies it through the `.binit` table
+before `main`. The first two GPIO12 changes are the LED pin set up (driven off,
+then on by the first toggle). The half period then matches `led_blink`:
+500 ms at 200 MHz. CPU writes to flash, OTP or ROM are ignored; their count is
+printed after the run when non-zero.
 
 ## Waveform export
 

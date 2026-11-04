@@ -8,8 +8,13 @@
 //! Device models (see `mmio`) can be attached to address ranges: accesses there
 //! are routed to the device, and the backing storage is left untouched. Mapped
 //! addresses without a device, including unmodelled peripheral registers, behave
-//! as plain storage. No protection is modelled (EALLOW, DCSM zones, write-ignore
-//! on flash/ROM).
+//! as plain storage.
+//!
+//! Flash, OTP and ROM are read-only for the CPU: its writes there are ignored,
+//! counted, and reported on the trace bus (`memory.ignored_writes`, with the
+//! address in `memory.ignored_write_addr`). The loader and flash programming
+//! models write them through `program16`. Other protections (EALLOW, DCSM zones)
+//! are not modelled.
 //!
 //! Devices are not advanced after every instruction: a device state only changes
 //! on its own at the time the device announced, or on an access. CPU cycles are
@@ -21,13 +26,28 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
+const trace = @import("trace.zig");
 
 /// 22-bit word address.
 pub const Address = u22;
 
 pub const address_space_words: usize = 1 << 22;
 
-pub const RegionKind = enum { ram, flash, rom, otp, peripheral };
+pub const RegionKind = enum {
+    ram,
+    flash,
+    rom,
+    otp,
+    peripheral,
+
+    /// Whether CPU writes reach the region.
+    pub fn cpuWritable(kind: RegionKind) bool {
+        return switch (kind) {
+            .ram, .peripheral => true,
+            .flash, .rom, .otp => false,
+        };
+    }
+};
 
 pub const Region = struct {
     name: []const u8,
@@ -161,6 +181,12 @@ pub const Memory = struct {
     pending_cycles: u64 = 0,
     /// CPU cycles from the last device advance until the next device state change.
     next_change: u64 = 0,
+    /// CPU writes to flash, OTP or ROM, ignored.
+    ignored_writes: u32 = 0,
+    /// Bus ignored writes are reported on, and their signals.
+    trace: ?*trace.Bus = null,
+    ignored_writes_signal: trace.SignalId = 0,
+    ignored_addr_signal: trace.SignalId = 0,
 
     /// All mapped memory starts zeroed, with no device attached.
     pub fn init(gpa: std.mem.Allocator, regions: []const Region) std.mem.Allocator.Error!Memory {
@@ -260,6 +286,14 @@ pub const Memory = struct {
         self.reschedule();
     }
 
+    /// Registers `memory.ignored_write_addr` and `memory.ignored_writes` on `bus`
+    /// and reports ignored writes there.
+    pub fn connect(self: *Memory, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
+        self.ignored_addr_signal = try bus.register(gpa, .{ .scope = "memory", .name = "ignored_write_addr", .width = @bitSizeOf(Address) });
+        self.ignored_writes_signal = try bus.register(gpa, .{ .scope = "memory", .name = "ignored_writes", .width = 32 });
+        self.trace = bus;
+    }
+
     pub fn regionAt(self: *const Memory, addr: Address) ?*const Region {
         const index = self.page_region[addr / page_words];
         if (index == no_region) return null;
@@ -283,6 +317,26 @@ pub const Memory = struct {
         if (self.page_region[addr / page_words] == no_region) return error.UnmappedAddress;
     }
 
+    /// Like `check`, for CPU writes: false when the write must be ignored.
+    fn checkWrite(self: *Memory, addr: Address) Error!bool {
+        const index = self.page_region[addr / page_words];
+        if (index == no_region) return error.UnmappedAddress;
+        if (self.regions[index].kind.cpuWritable()) return true;
+        self.ignored_writes +%= 1;
+        if (self.trace) |bus| {
+            bus.publish(self.ignored_addr_signal, addr);
+            bus.publish(self.ignored_writes_signal, self.ignored_writes);
+        }
+        return false;
+    }
+
+    /// Writes backing storage whatever the region kind, bypassing devices: how
+    /// the loader and flash programming put data into flash, OTP or ROM.
+    pub fn program16(self: *Memory, addr: Address, value: u16) Error!void {
+        try self.check(addr);
+        self.words[addr] = value;
+    }
+
     pub fn read16(self: *Memory, addr: Address) Error!u16 {
         try self.check(addr);
         if (self.deviceAt(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
@@ -290,7 +344,7 @@ pub const Memory = struct {
     }
 
     pub fn write16(self: *Memory, addr: Address, value: u16) Error!void {
-        try self.check(addr);
+        if (!try self.checkWrite(addr)) return;
         if (self.deviceAt(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
         self.words[addr] = value;
     }
@@ -306,7 +360,7 @@ pub const Memory = struct {
 
     pub fn write32(self: *Memory, addr: Address, value: u32) Error!void {
         const lo_addr = addr & ~@as(Address, 1);
-        try self.check(lo_addr);
+        if (!try self.checkWrite(lo_addr)) return;
         if (self.deviceAt(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);
@@ -337,4 +391,20 @@ test "32-bit accesses are even-aligned, low word first" {
     try std.testing.expectEqual(0xDEAD, try mem.read16(0x8001));
     try std.testing.expectEqual(0xDEADBEEF, try mem.read32(0x8000));
     try std.testing.expectEqual(0xDEADBEEF, try mem.read32(0x8001));
+}
+
+test "CPU writes to flash, OTP and ROM are ignored and counted; programming writes" {
+    var mem = try Memory.init(std.testing.allocator, &f28p65x_cpu1);
+    defer mem.deinit(std.testing.allocator);
+
+    try mem.program16(0x080000, 0x1234);
+    try mem.write16(0x080000, 0xFFFF);
+    try mem.write32(0x078000, 0xFFFF_FFFF);
+    try mem.write16(0x3FFFC0, 0xFFFF);
+    try std.testing.expectEqual(0x1234, try mem.read16(0x080000));
+    try std.testing.expectEqual(0, try mem.read32(0x078000));
+    try std.testing.expectEqual(0, try mem.read16(0x3FFFC0));
+    try std.testing.expectEqual(3, mem.ignored_writes);
+    try mem.write16(0x8000, 1);
+    try std.testing.expectEqual(3, mem.ignored_writes);
 }

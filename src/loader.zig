@@ -1,9 +1,13 @@
 //! Program load into emulated memory.
 //!
-//! Emulates what a debugger does when loading an executable (CCS, or `c2000db
-//! flash`): every loadable segment is copied to its load address, and execution
-//! starts at the ELF entry point (`code_start` for C2000Ware projects). Boot ROM
-//! and flash boot are bypassed. Uninitialized (NOBITS) memory is left untouched.
+//! Copies every loadable segment of an executable to its load address, flash
+//! included, as a debugger or flash programmer would (CCS, `c2000db flash`).
+//! Uninitialized (NOBITS) memory is left untouched.
+//!
+//! Execution then starts either at the ELF entry point, like after a debugger
+//! load (RAM images such as `led_blink`), or at the flash entry point 0x80000,
+//! where a device reset lands when the boot pins select "boot to flash". The boot
+//! ROM itself is not run: the CPU starts from its reset state.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -18,8 +22,21 @@ const Address = memory.Address;
 
 pub const Error = error{ OddSegmentSize, AddressOutOfRange } || memory.Error;
 
-/// Copies the loadable segments of `elf` into `mem` and returns the address the
-/// CPU's program counter must start from.
+/// Start of flash bank 0, branched to by the boot ROM in "boot to flash" mode.
+pub const flash_entry: Address = 0x080000;
+
+/// Where execution starts.
+pub const Boot = enum {
+    /// `flash` when the image programs the flash entry point, `elf` otherwise.
+    auto,
+    /// Device reset with "boot to flash": `flash_entry`.
+    flash,
+    /// Debugger load: the ELF entry point.
+    elf,
+};
+
+/// Copies the loadable segments of `elf` into `mem` and returns the ELF entry
+/// point (see `entryPoint` for the boot-to-flash alternative).
 pub fn load(mem: *Memory, elf: *const Elf) Error!Address {
     for (elf.segments) |segment| {
         if (segment.kind != elf_mod.pt_load or segment.data.len == 0) continue;
@@ -30,10 +47,28 @@ pub fn load(mem: *Memory, elf: *const Elf) Error!Address {
         }
         for (0..word_count) |i| {
             const word = std.mem.readInt(u16, segment.data[i * 2 ..][0..2], .little);
-            try mem.write16(@intCast(segment.paddr + i), word);
+            try mem.program16(@intCast(segment.paddr + i), word);
         }
     }
     return std.math.cast(Address, elf.entry) orelse error.AddressOutOfRange;
+}
+
+/// Address the CPU starts from for `boot`.
+pub fn entryPoint(elf: *const Elf, boot: Boot) Error!Address {
+    const elf_entry = std.math.cast(Address, elf.entry) orelse return error.AddressOutOfRange;
+    return switch (boot) {
+        .elf => elf_entry,
+        .flash => flash_entry,
+        .auto => if (programsFlashEntry(elf)) flash_entry else elf_entry,
+    };
+}
+
+fn programsFlashEntry(elf: *const Elf) bool {
+    for (elf.segments) |segment| {
+        if (segment.kind != elf_mod.pt_load or segment.data.len == 0) continue;
+        if (segment.paddr <= flash_entry and flash_entry < segment.paddr + segment.data.len / 2) return true;
+    }
+    return false;
 }
 
 test "led_blink.out loads and matches led_blink.map" {

@@ -1,6 +1,7 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
 //! memory, prints its sections and global symbols, then runs it from its entry
-//! point until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
+//! point (flash entry 0x80000 for flash images, as after a device reset, or the
+//! ELF entry point, as after a debugger load) until a cycle budget is spent, an `ESTOP0` is hit, or optionally a given
 //! symbol is reached. GPIO pin changes can be printed as they happen, with their
 //! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
 //! along with internal signals (SYSCLK, watchdog counter, run state, markers on
@@ -32,6 +33,7 @@ const Args = struct {
 
 const Options = struct {
     max_cycles: u64 = default_max_cycles,
+    boot: emu.loader.Boot = .auto,
     stop_at: ?[]const u8 = null,
     log_pins: bool = false,
     @"export": ?[]const u8 = null,
@@ -47,6 +49,7 @@ const arg_doc = [_]easycli.ArgInfo{
 
 const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles" },
+    .{ .name = "boot", .help = "Start address: flash (0x80000, device reset), elf (ELF entry point, debugger load), auto (flash when the image programs 0x80000)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
     .{ .name = "export", .help = "Exports traced signals, <kind>:<file|->, repeatable (e.g. vcd:blink.vcd)" },
@@ -90,7 +93,8 @@ pub fn main(init: std.process.Init) !void {
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
-    const entry = try emu.loader.load(&mem, &elf);
+    _ = try emu.loader.load(&mem, &elf);
+    const entry = try emu.loader.entryPoint(&elf, params.options.boot);
 
     try out.print("entry point: 0x{x:0>6}\n\nsections (words):\n", .{entry});
     for (elf.sections) |section| {
@@ -135,6 +139,7 @@ pub fn main(init: std.process.Init) !void {
     var bus: emu.trace.Bus = .init(&time);
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
+    try mem.connect(arena, &bus);
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
     var log_buffer: [256]emu.trace.Event = undefined;
@@ -186,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
     try out.print(" ({t})\n", .{event});
+    if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }
 

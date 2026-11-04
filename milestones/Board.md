@@ -26,7 +26,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M3.3 Flash boot]] #M3
 - [ ] [[M3.4 Device reset]] #M3
 - [ ] [[M3.5 Watchdog reset]] #M3
 - [ ] [[M3.6 CPU timers]] #M3
@@ -63,6 +62,7 @@ kanban-plugin: board
 - [x] [[M2.3 VCD writer]] #M2
 - [x] [[M2.4 Internal signals in VCD]] #M2
 - [x] [[M2.5 Live VCD streaming]] #M2
+- [x] [[M3.3 Flash boot]] #M3
 
 %% kanban:settings
 

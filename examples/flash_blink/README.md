@@ -55,7 +55,7 @@ debugger works in any boot mode.
    `DSS_CCXML=<path/to/target.ccxml> .venv/bin/c2000db reset`). LED4 blinks
    without the debugger.
 
-### Checking the RAM function copy
+### Checking the RAM function copy on the LaunchPad
 
 ```
 dbg> break main
@@ -66,3 +66,13 @@ dbg> mem 0xC000 8 prog
 
 The words at 0xC000 match the first words of `.TI.ramfunc` at its load
 address (see `flash_blink.map`).
+
+## Run in the emulator
+
+```
+zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --log_pins
+```
+
+The emulator starts at 0x80000 (`--boot auto` picks it since the image
+programs flash) and GPIO12 toggles every 100,000,022 cycles, 500 ms at
+200 MHz.

@@ -49,6 +49,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("led_blink_dis", .{
         .root_source_file = b.path("examples/led_blink/led_blink.dis"),
     });
+    test_mod.addAnonymousImport("flash_blink_elf", .{
+        .root_source_file = b.path("examples/flash_blink/flash_blink.out"),
+    });
     test_mod.addAnonymousImport("rts_math_elf", .{
         .root_source_file = b.path("examples/rts_math/rts_math.out"),
     });

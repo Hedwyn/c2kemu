@@ -13,6 +13,7 @@ pub const dcc = @import("dcc.zig");
 pub const trace = @import("trace.zig");
 pub const data_backends = @import("data_backends/root.zig");
 pub const gpio = @import("gpio.zig");
+pub const flash = @import("flash.zig");
 pub const peripherals = @import("peripherals.zig");
 pub const elf = @import("elf.zig");
 pub const loader = @import("loader.zig");
