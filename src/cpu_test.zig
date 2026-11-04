@@ -1,5 +1,6 @@
 //! CPU core tests: one test per supported instruction (register/memory effects
-//! and cycle count), plus `led_blink` startup from `code_start` to `main`.
+//! and cycle count), plus `led_blink` startup from `code_start` to `main` and
+//! the `rts_math` results checked against the same computations on the host.
 //!
 //! Instruction tests run small programs placed in RAMLS0 (0x8000), with the
 //! stack at its reset location (0x400, RAMM1) and data in RAMLS2 (0x9000).
@@ -15,6 +16,7 @@ const memory = @import("memory.zig");
 const elf_mod = @import("elf.zig");
 const loader = @import("loader.zig");
 const cpu_mod = @import("cpu.zig");
+const peripherals = @import("peripherals.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -94,6 +96,204 @@ test "led_blink runs from code_start to main" {
     try t.expect(cpu.stf.rndf32);
     // Two return addresses pushed: _c_int00 -> _args_main -> main.
     try t.expectEqual(0x0404, cpu.sp);
+}
+
+/// Result slots of `examples/rts_math` (enum in its `main.c`), checked below.
+const RtsSlot = enum(u16) {
+    fadd, fsub, fmul, fdiv, fneg_div, fcmp, fabs, fmin, fmax,
+    sqrtf, sinf, cosf, atan2f, fmodf, floorf,
+    tmu_div, tmu_sqrt, tmu_sin, tmu_cos, tmu_atan2, tmu_atan, tmu_quad,
+    f2i_pos, f2i_neg, f2u, i2f_pos, i2f_neg, u2f, f2i16, ll2f, f2ll_lo, f2ll_hi,
+    mul32, div32, mod32, divu32, modu32, shr32, shru32, div16, mod16,
+    mul64_lo, mul64_hi, div64_lo, div64_hi, mod64_lo, mod64_hi,
+    divu64_lo, divu64_hi, modu64_lo, modu64_hi,
+    shl64_lo, shl64_hi, shr64_lo, shr64_hi, shru64_lo, shru64_hi,
+    cmp64, add64_lo, add64_hi,
+    memcpy, memset, memmove, @"struct",
+    fnptr, @"switch",
+    crc32, popcnt, bitrev,
+    count,
+};
+
+/// Expected `rts_math` results, computed on the host from the example's
+/// inputs with C28x C semantics (16-bit `char`/`int`). Slots whose value
+/// depends on RTS or TMU approximation algorithms are left null.
+fn rtsExpected() [@intFromEnum(RtsSlot.count)]?u32 {
+    const fa: f32 = 3.75;
+    const fb: f32 = -1.25;
+    const fneg: f32 = -12345.67;
+    const ia: i32 = -1234567;
+    const ib: i32 = 89;
+    const ua: u32 = 0xDEADBEEF;
+    const sa: i16 = -3000;
+    const sb: i16 = 7;
+    const la: i64 = -0x123456789A;
+    const lb: i64 = 0x1234567;
+    const ula: u64 = 0xFEDCBA9876543210;
+    const shift: u5 = 13;
+    const selector: u16 = 5;
+
+    var r: [@intFromEnum(RtsSlot.count)]?u32 = @splat(null);
+    const set = struct {
+        fn one(res: *[@intFromEnum(RtsSlot.count)]?u32, slot: RtsSlot, v: u32) void {
+            res[@intFromEnum(slot)] = v;
+        }
+        fn two(res: *[@intFromEnum(RtsSlot.count)]?u32, slot: RtsSlot, v: u64) void {
+            res[@intFromEnum(slot)] = @truncate(v);
+            res[@intFromEnum(slot) + 1] = @truncate(v >> 32);
+        }
+    };
+    const bits = struct {
+        fn of(f: f32) u32 {
+            return @bitCast(f);
+        }
+        fn int(v: anytype) u32 {
+            return @bitCast(@as(i32, v));
+        }
+    };
+
+    set.one(&r, .fadd, bits.of(fa + fb));
+    set.one(&r, .fsub, bits.of(fa - fb));
+    set.one(&r, .fmul, bits.of(fa * fb));
+    set.one(&r, .fdiv, bits.of(fa / fb));
+    set.one(&r, .fcmp, 1);
+    set.one(&r, .fabs, bits.of(@abs(fneg)));
+    set.one(&r, .fmin, bits.of(fb));
+    set.one(&r, .fmax, bits.of(fa));
+    set.one(&r, .fmodf, bits.of(@rem(fneg, fa)));
+    set.one(&r, .floorf, bits.of(@floor(fneg)));
+    set.one(&r, .tmu_div, bits.of(fa / fb));
+    set.one(&r, .f2i_pos, bits.int(@as(i32, @intFromFloat(fa * 1000.0))));
+    set.one(&r, .f2i_neg, bits.int(@as(i32, @intFromFloat(fneg))));
+    set.one(&r, .f2u, @intFromFloat(fa * 1.0e6));
+    set.one(&r, .i2f_pos, bits.of(@floatFromInt(ib)));
+    set.one(&r, .i2f_neg, bits.of(@floatFromInt(ia)));
+    set.one(&r, .u2f, bits.of(@floatFromInt(ua)));
+    set.one(&r, .f2i16, bits.int(@as(i16, @intFromFloat(fb * 100.0))));
+    set.one(&r, .ll2f, bits.of(@floatFromInt(la)));
+    set.two(&r, .f2ll_lo, @bitCast(@as(i64, @intFromFloat(fneg * 1.0e6))));
+
+    set.one(&r, .mul32, @bitCast(ia *% ib));
+    set.one(&r, .div32, @bitCast(@divTrunc(ia, ib)));
+    set.one(&r, .mod32, @bitCast(@rem(ia, ib)));
+    set.one(&r, .divu32, ua / @as(u32, @intCast(ib)));
+    set.one(&r, .modu32, ua % @as(u32, @intCast(ib)));
+    set.one(&r, .shr32, @bitCast(ia >> shift));
+    set.one(&r, .shru32, ua >> shift);
+    set.one(&r, .div16, bits.int(@divTrunc(sa, sb)));
+    set.one(&r, .mod16, bits.int(@rem(sa, sb)));
+
+    set.two(&r, .mul64_lo, @bitCast(la *% lb));
+    set.two(&r, .div64_lo, @bitCast(@divTrunc(la, lb)));
+    set.two(&r, .mod64_lo, @bitCast(@rem(la, lb)));
+    set.two(&r, .divu64_lo, ula / @as(u64, @intCast(lb)));
+    set.two(&r, .modu64_lo, ula % @as(u64, @intCast(lb)));
+    set.two(&r, .shl64_lo, @as(u64, @bitCast(la)) << (@as(u6, shift) + 20));
+    set.two(&r, .shr64_lo, @bitCast(la >> (@as(u6, shift) + 20)));
+    set.two(&r, .shru64_lo, ula >> (@as(u6, shift) + 20));
+    const ulb: u64 = @intCast(lb);
+    set.one(&r, .cmp64, @as(u32, @intFromBool(la < lb)) | @as(u32, @intFromBool(ula > ulb)) << 1 |
+        @as(u32, @intFromBool(la == -lb)) << 2 | @as(u32, @intFromBool(ula <= @as(u64, @bitCast(la)))) << 3);
+    set.two(&r, .add64_lo, ula +% @as(u64, @bitCast(la)) -% ulb);
+
+    // Memory: sizes are in 16-bit words (C28x char).
+    var buffer: [64]u16 = undefined;
+    for (&buffer, 0..) |*w, i| w.* = @truncate(i * shift);
+    std.mem.copyBackwards(u16, buffer[3..43], buffer[0..40]);
+    std.mem.copyForwards(u16, buffer[0..30], buffer[10..40]);
+    var sum: u32 = 0;
+    for (buffer) |w| sum = sum *% 31 +% w;
+    set.one(&r, .memmove, sum);
+    set.one(&r, .memset, 64 * selector);
+    set.one(&r, .memcpy, (ua ^ (19 << 24)) + shift);
+    set.one(&r, .@"struct", (ua ^ (7 << 24)) ^ bits.of(fa) ^ (shift + 1));
+
+    var acc: i32 = ib;
+    var x: u32 = ua;
+    for (0..8) |i| {
+        const k: u16 = @intCast(i);
+        const arg = ia >> @intCast(i);
+        acc = switch ((k + selector) & 3) {
+            0 => acc +% arg,
+            1 => acc -% arg,
+            2 => acc *% arg,
+            else => acc ^ arg,
+        };
+        x = switch ((k + selector) & 7) {
+            0 => x +% 1,
+            1 => x << 3,
+            2 => x ^ 0x5A5A5A5A,
+            3 => ~x,
+            4 => x >> 5,
+            5 => x *% 7,
+            6 => x -% 0x1000,
+            else => x | 0x8000_0001,
+        };
+    }
+    set.one(&r, .fnptr, @bitCast(acc));
+    set.one(&r, .@"switch", x);
+
+    var bytes: [64]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(ua >> @intCast(i & 15));
+    set.one(&r, .crc32, std.hash.Crc32.hash(&bytes));
+    set.one(&r, .popcnt, @popCount(ua));
+    set.one(&r, .bitrev, @bitReverse(ua));
+    return r;
+}
+
+test "rts_math results match the host computations" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("rts_math_elf"));
+    var mem = try Memory.init(arena, &memory.f28p65x_cpu1);
+    var periph: peripherals.Peripherals = .{};
+    try periph.attach(&mem, arena);
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    // Results block: value[count] (32-bit), checksum, done (1 once filled).
+    const results: Address = @intCast(elf.findSymbol("rts_results").?.value);
+    const count = @intFromEnum(RtsSlot.count);
+    const done_addr = results + 2 * (count + 1);
+    while (try mem.read32(done_addr) != 1) {
+        try t.expect(cpu.cycles < 20_000_000);
+        try t.expectEqual(.none, try cpu.step());
+    }
+
+    var failures: usize = 0;
+    for (rtsExpected(), 0..) |expected, slot| {
+        const actual = try mem.read32(@intCast(results + 2 * slot));
+        const want = expected orelse continue;
+        if (actual != want) {
+            std.debug.print("rts_math slot {t}: 0x{x:0>8}, expected 0x{x:0>8}\n", .{ @as(RtsSlot, @enumFromInt(slot)), actual, want });
+            failures += 1;
+        }
+    }
+    // Library and TMU functions: within 2 ulp of the double-precision result.
+    // The RTS division (`__c28xabi_divf`) is an integer reciprocal algorithm,
+    // not always correctly rounded.
+    const approx = [_]struct { RtsSlot, f64 }{
+        .{ .fneg_div, 12345.669921875 / 3.75 },
+        .{ .sqrtf, @sqrt(3.75) },
+        .{ .sinf, @sin(@as(f64, @as(f32, 0.7))) },
+        .{ .cosf, @cos(@as(f64, @as(f32, 0.7))) },
+        .{ .atan2f, std.math.atan2(@as(f64, -1.25), 3.75) },
+        .{ .tmu_sqrt, @sqrt(3.75) },
+        .{ .tmu_sin, @sin(2.0 * std.math.pi * @as(f64, @as(f32, 0.15))) },
+        .{ .tmu_cos, @cos(2.0 * std.math.pi * @as(f64, @as(f32, 0.15))) },
+        .{ .tmu_atan2, std.math.atan2(@as(f64, -1.25), 3.75) / (2.0 * std.math.pi) },
+    };
+    for (approx) |entry| {
+        const slot, const reference = entry;
+        const actual: f32 = @bitCast(try mem.read32(@intCast(results + 2 * @as(Address, @intFromEnum(slot)))));
+        const want: f32 = @floatCast(reference);
+        const ulps = @abs(@as(i64, @as(i32, @bitCast(actual))) - @as(i32, @bitCast(want)));
+        if (ulps > 2) {
+            std.debug.print("rts_math slot {t}: {d}, expected {d} ({d} ulp)\n", .{ slot, actual, want, ulps });
+            failures += 1;
+        }
+    }
+    try t.expectEqual(0, failures);
 }
 
 // ACC arithmetic.
@@ -1214,4 +1414,612 @@ test "SETFLG FLAG,VALUE" {
     try t.expect(b.cpu.stf.rndf32);
     try b.exec(1, 2);
     try t.expect(!b.cpu.stf.rndf32 and b.cpu.stf.rndf64);
+}
+
+// ACC arithmetic and logic (extended set).
+
+test "ABS ACC / ABSTC ACC / NEGTC ACC" {
+    // ABS ACC ; ABS ACC ; ABSTC ACC ; NEGTC ACC
+    var b = try Bench.init(&.{ 0xFF56, 0xFF56, 0x565F, 0x5632 });
+    defer b.deinit();
+    b.cpu.acc = @bitCast(@as(i32, -5));
+    b.cpu.st0.c = true;
+    try b.exec(1, 1);
+    try t.expectEqual(5, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+    b.cpu.acc = 0x8000_0000;
+    b.cpu.st0.ovm = true;
+    try b.exec(1, 1);
+    try t.expectEqual(0x7FFF_FFFF, b.cpu.acc);
+    try t.expect(b.cpu.st0.v);
+    b.cpu.acc = @bitCast(@as(i32, -3));
+    try b.exec(1, 1);
+    try t.expectEqual(3, b.cpu.acc);
+    try t.expect(b.cpu.st0.tc);
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -3))), b.cpu.acc);
+    try b.expectNz(true, false);
+}
+
+test "CSB ACC" {
+    var b = try Bench.init(&.{ 0x5635, 0x5635 });
+    defer b.deinit();
+    b.cpu.acc = 0x0000_1234;
+    try b.exec(1, 1);
+    try t.expectEqual(18, b.cpu.t());
+    try t.expect(!b.cpu.st0.tc);
+    b.cpu.acc = 0xFFFF_FFF0;
+    try b.exec(1, 1);
+    try t.expectEqual(27, b.cpu.t());
+    try t.expect(b.cpu.st0.tc);
+}
+
+test "ROL ACC / ROR ACC" {
+    var b = try Bench.init(&.{ 0xFF53, 0xFF52 });
+    defer b.deinit();
+    b.cpu.acc = 0x8000_0001;
+    b.cpu.st0.c = false;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0000_0002, b.cpu.acc);
+    try t.expect(b.cpu.st0.c);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_0001, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+}
+
+test "ASRL ACC,T" {
+    var b = try Bench.init(&.{ 0x5610, 0x5610 });
+    defer b.deinit();
+    b.cpu.acc = 0x8000_0010;
+    b.cpu.xt = 5 << 16;
+    try b.exec(1, 1);
+    try t.expectEqual(0xFC00_0000, b.cpu.acc);
+    try t.expect(b.cpu.st0.c);
+    b.cpu.xt = 0;
+    try b.exec(1, 1);
+    try t.expect(!b.cpu.st0.c);
+    try b.expectNz(true, false);
+}
+
+test "ADDCL ACC,loc32 / SUBBL ACC,loc32" {
+    // ADDCL ACC,@XAR7 ; SUBBL ACC,@XAR1
+    var b = try Bench.init(&.{ 0x5640, 0x00A7, 0x5654, 0x00A1 });
+    defer b.deinit();
+    b.cpu.acc = 1;
+    b.cpu.xar[7] = 2;
+    b.cpu.st0.c = true;
+    try b.exec(1, 2);
+    try t.expectEqual(4, b.cpu.acc);
+    b.cpu.acc = 10;
+    b.cpu.xar[1] = 3;
+    b.cpu.st0.c = false;
+    try b.exec(1, 2);
+    try t.expectEqual(6, b.cpu.acc);
+    try t.expect(b.cpu.st0.c);
+}
+
+test "ADDL loc32,ACC" {
+    // ADDL *-SP[2],ACC
+    var b = try Bench.init(&.{ 0x5601, 0x0042 });
+    defer b.deinit();
+    b.cpu.sp = 0x402;
+    try b.wr32(0x400, 0xFFFF_FFFF);
+    b.cpu.acc = 3;
+    try b.exec(1, 2);
+    try t.expectEqual(2, try b.rd32(0x400));
+    try t.expect(b.cpu.st0.c);
+}
+
+test "RPT || SUBCUL ACC,loc32: 32-bit unsigned division" {
+    // RPT #31 || SUBCUL ACC,@XT
+    var b = try Bench.init(&.{ 0xF61F, 0x5617, 0x00AC });
+    defer b.deinit();
+    b.cpu.acc = 0;
+    b.cpu.p = 100;
+    b.cpu.xt = 7;
+    try b.exec(1, 1);
+    try b.exec(32, 2);
+    try t.expectEqual(14, b.cpu.p);
+    try t.expectEqual(2, b.cpu.acc);
+}
+
+test "SUB ACC,#16bit<<#0..15" {
+    // SUB ACC,#1<<12
+    var b = try Bench.init(&.{ 0xFF0C, 0x0001 });
+    defer b.deinit();
+    b.cpu.acc = 0x5000;
+    try b.exec(1, 2);
+    try t.expectEqual(0x4000, b.cpu.acc);
+}
+
+test "OR ACC,loc16 / XOR ACC,loc16" {
+    // OR ACC,@AR4 ; XOR ACC,@AR7
+    var b = try Bench.init(&.{ 0xAFA4, 0xB7A7 });
+    defer b.deinit();
+    b.cpu.acc = 0xF000_0001;
+    b.cpu.xar[4] = 0xFFFF_0102;
+    b.cpu.xar[7] = 0x0103;
+    try b.exec(1, 1);
+    try t.expectEqual(0xF000_0103, b.cpu.acc);
+    try b.exec(1, 1);
+    try t.expectEqual(0xF000_0000, b.cpu.acc);
+    try b.expectNz(true, false);
+}
+
+test "MOVL loc32,ACC,COND" {
+    // MOVL @XAR7,ACC,TC ; MOVL @XAR0,ACC,TC
+    var b = try Bench.init(&.{ 0x5648, 0x0DA7, 0x5648, 0x0DA0 });
+    defer b.deinit();
+    b.cpu.acc = 0x1234_5678;
+    b.cpu.st0.tc = true;
+    try b.exec(1, 2);
+    try t.expectEqual(0x1234_5678, b.cpu.xar[7]);
+    b.cpu.st0.tc = false;
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.xar[0]);
+}
+
+// ACC:P.
+
+test "LSL64 / LSR64 / ASR64 ACC:P,#1..16" {
+    // LSL64 ACC:P,#1 ; LSR64 ACC:P,#5 ; ASR64 ACC:P,#3
+    var b = try Bench.init(&.{ 0x56A0, 0x5694, 0x5682 });
+    defer b.deinit();
+    b.cpu.acc = 0x8000_0000;
+    b.cpu.p = 0x0000_0001;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    try t.expectEqual(2, b.cpu.p);
+    try t.expect(b.cpu.st0.c);
+    b.cpu.acc = 0x8000_0000;
+    b.cpu.p = 0x0000_0030;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0400_0000, b.cpu.acc);
+    try t.expectEqual(0x0000_0001, b.cpu.p);
+    try t.expect(b.cpu.st0.c);
+    b.cpu.acc = 0x8000_0000;
+    b.cpu.p = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(0xF000_0000, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+    try b.expectNz(true, false);
+}
+
+test "LSL64 / LSR64 / ASR64 ACC:P,T" {
+    // LSL64 ACC:P,T ; LSR64 ACC:P,T ; ASR64 ACC:P,T
+    var b = try Bench.init(&.{ 0x5652, 0x565B, 0x562C });
+    defer b.deinit();
+    b.cpu.xt = 36 << 16;
+    b.cpu.acc = 0;
+    b.cpu.p = 0x1800_0001;
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_0010, b.cpu.acc);
+    try t.expectEqual(0, b.cpu.p);
+    try t.expect(b.cpu.st0.c);
+    b.cpu.acc = 0xF000_0000;
+    b.cpu.p = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    try t.expectEqual(0x0F00_0000, b.cpu.p);
+    b.cpu.acc = 0xF000_0000;
+    b.cpu.p = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.acc);
+    try t.expectEqual(0xFF00_0000, b.cpu.p);
+}
+
+test "NEG64 ACC:P / CMP64 ACC:P / ZAPA" {
+    var b = try Bench.init(&.{ 0x5658, 0x565E, 0x565E, 0x5633 });
+    defer b.deinit();
+    b.cpu.acc = 0;
+    b.cpu.p = 1;
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.acc);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.p);
+    try t.expect(!b.cpu.st0.c);
+    // ACC overflowed to positive: CMP64 reports it negative, then clears V.
+    b.cpu.acc = 0x7FFF_FFFF;
+    b.cpu.st0.v = true;
+    try b.exec(1, 1);
+    try b.expectNz(true, false);
+    try t.expect(!b.cpu.st0.v);
+    try b.exec(1, 1);
+    try b.expectNz(false, false);
+    b.cpu.st0.ovc = 3;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    try t.expectEqual(0, b.cpu.p);
+    try t.expectEqual(0, b.cpu.st0.ovc);
+}
+
+// AX and loc16 (extended set).
+
+test "NEG AX / XORB AX,#8bit" {
+    // NEG AL ; NEG AH ; XORB AL,#1 ; XORB AH,#1
+    var b = try Bench.init(&.{ 0xFF5C, 0xFF5D, 0xF001, 0xF101 });
+    defer b.deinit();
+    b.cpu.acc = 0x8000_0005;
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_FFFB, b.cpu.acc);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_FFFB, b.cpu.acc);
+    try t.expect(b.cpu.st0.v);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_FFFA, b.cpu.acc);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8001_FFFA, b.cpu.acc);
+}
+
+test "MOV loc16,P / MOV loc16,T" {
+    // MOV *XAR7++,P ; MOV @AR5,T
+    var b = try Bench.init(&.{ 0x3F87, 0x21A5 });
+    defer b.deinit();
+    b.cpu.xar[7] = data;
+    b.cpu.p = 0x0001_2345;
+    b.cpu.st0.pm = 1;
+    try b.exec(1, 1);
+    try t.expectEqual(0x2345, try b.rd(data));
+    try t.expectEqual(data + 1, b.cpu.xar[7]);
+    b.cpu.xt = 0x1234_0000;
+    try b.exec(1, 1);
+    try t.expectEqual(0x1234, @as(u16, @truncate(b.cpu.xar[5])));
+}
+
+test "SUB loc16,AX / XOR loc16,AX" {
+    // SUB @T,AL ; XOR @AR6,AH
+    var b = try Bench.init(&.{ 0x74AC, 0xF3A6 });
+    defer b.deinit();
+    b.cpu.xt = 10 << 16;
+    b.cpu.acc = 0x00F0_0003;
+    try b.exec(1, 1);
+    try t.expectEqual(7, b.cpu.t());
+    b.cpu.xar[6] = 0x00FF;
+    try b.exec(1, 1);
+    try t.expectEqual(0x000F, @as(u16, @truncate(b.cpu.xar[6])));
+}
+
+test "PUSH loc16 / POP loc16 / PUSH P / POP P" {
+    // PUSH @AH ; POP @AL ; PUSH P ; POP P
+    var b = try Bench.init(&.{ 0x22A8, 0x2AA9, 0x761D, 0x7611 });
+    defer b.deinit();
+    b.cpu.acc = 0x8001_0000;
+    try b.exec(2, 1);
+    try t.expectEqual(0x401, b.cpu.sp);
+    try b.exec(2, 1);
+    try t.expectEqual(0x8001_8001, b.cpu.acc);
+    try b.expectNz(true, false);
+    try t.expectEqual(0x400, b.cpu.sp);
+    b.cpu.p = 0xCAFE_F00D;
+    try b.exec(1, 1);
+    try t.expectEqual(0xCAFE_F00D, try b.rd32(0x400));
+    b.cpu.p = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(0xCAFE_F00D, b.cpu.p);
+    try t.expectEqual(0x400, b.cpu.sp);
+}
+
+test "RPT || PREAD / PWRITE: XAR7 walks through a shadow copy" {
+    // RPT #2 || PREAD *XAR4++,*XAR7 ; PWRITE *XAR7,*XAR4++
+    var b = try Bench.init(&.{ 0xF602, 0x2484, 0x2684 });
+    defer b.deinit();
+    for (0..3) |k| try b.wr(data + 0x10 + @as(Address, @intCast(k)), @intCast(0xA0 + k));
+    b.cpu.xar[7] = data + 0x10;
+    b.cpu.xar[4] = data;
+    try b.exec(1, 1);
+    try b.exec(4, 1);
+    try t.expectEqual(0xA0, try b.rd(data));
+    try t.expectEqual(0xA2, try b.rd(data + 2));
+    try t.expectEqual(data + 0x10, b.cpu.xar[7]);
+    try t.expectEqual(data + 3, b.cpu.xar[4]);
+    try b.wr(data + 3, 0x55);
+    try b.exec(2, 1);
+    try t.expectEqual(0x55, try b.rd(data + 0x10));
+}
+
+test "MOVL *(0:16bit),loc32 / MOVL loc32,*(0:16bit) (VMOV32)" {
+    // VMOV32 *(0:0x9000),XAR4 ; VMOV32 ACC,*(0:0x9002)
+    var b = try Bench.init(&.{ 0xBDA4, 0x9000, 0xBFA9, 0x9002 });
+    defer b.deinit();
+    b.cpu.xar[4] = 0x0012_3456;
+    try b.wr32(data + 2, 0xDEAD_BEEF);
+    try b.exec(2, 2);
+    try t.expectEqual(0x0012_3456, try b.rd32(data));
+    try b.exec(2, 2);
+    try t.expectEqual(0xDEAD_BEEF, b.cpu.acc);
+}
+
+// P, XT and multiplications (extended set).
+
+test "MOVL XT,loc32 / MOVL loc32,XT / MOVP T,loc16" {
+    // MOVL XT,*-SP[4] ; MOVL @ACC,XT ; MOVP T,@AL
+    var b = try Bench.init(&.{ 0x8744, 0xABA9, 0x16A9 });
+    defer b.deinit();
+    try b.wr32(0x3FC, 0x8000_1234);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_1234, b.cpu.xt);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_1234, b.cpu.acc);
+    try b.expectNz(true, false);
+    b.cpu.p = 0x10;
+    b.cpu.st0.pm = 1;
+    try b.exec(1, 1);
+    try t.expectEqual(0x1234, b.cpu.t());
+    try t.expectEqual(0x10, b.cpu.acc);
+}
+
+test "ADDUL P,loc32 / SUBUL P,loc32" {
+    // ADDUL P,@XAR7 ; SUBUL P,@XAR3
+    var b = try Bench.init(&.{ 0x5657, 0x00A7, 0x565D, 0x00A3 });
+    defer b.deinit();
+    b.cpu.p = 0xFFFF_FFFF;
+    b.cpu.xar[7] = 1;
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.p);
+    try t.expect(b.cpu.st0.c and b.cpu.st0.z);
+    try t.expectEqual(1, b.cpu.st0.ovc);
+    b.cpu.xar[3] = 1;
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.p);
+    try t.expect(!b.cpu.st0.c);
+    try t.expectEqual(0, b.cpu.st0.ovc);
+}
+
+test "MPY ACC,T,loc16 / MPYB P,T,#8bit" {
+    // MPY ACC,T,@AR4 ; MPYB P,T,#200
+    var b = try Bench.init(&.{ 0x12A4, 0x31C8 });
+    defer b.deinit();
+    b.cpu.xt = @as(u32, 0xFFFD) << 16; // T = -3
+    b.cpu.xar[4] = 7;
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -21))), b.cpu.acc);
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -600))), b.cpu.p);
+}
+
+test "IMPYL / IMPYXUL / QMPYUL" {
+    // IMPYL ACC,XT,@ACC ; IMPYL P,XT,@XAR4 ; IMPYXUL P,XT,@ACC ; QMPYUL P,XT,@XAR4
+    var b = try Bench.init(&.{ 0x5644, 0x00A9, 0x5605, 0x00A4, 0x5665, 0x00A9, 0x5647, 0x00A4 });
+    defer b.deinit();
+    b.cpu.xt = @bitCast(@as(i32, -3));
+    b.cpu.acc = 100_000;
+    try b.exec(2, 2);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -300_000))), b.cpu.acc);
+    b.cpu.xar[4] = 0x4000_0000;
+    b.cpu.st0.pm = 0; // left shift by 1
+    try b.exec(1, 2);
+    try t.expectEqual(0x8000_0000, b.cpu.p); // low 32 bits of -0xC000_0000 << 1
+    b.cpu.st0.pm = 1;
+    b.cpu.acc = 0xFFFF_FFFF; // unsigned
+    try b.exec(1, 2);
+    try t.expectEqual(3, b.cpu.p); // low 32 bits of -3 * 0xFFFF_FFFF
+    b.cpu.xt = 0xFFFF_FFFF;
+    b.cpu.xar[4] = 0xFFFF_FFFF;
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFF_FFFE, b.cpu.p);
+}
+
+// Program flow (extended set).
+
+test "SBF 8bitOffset,COND" {
+    // SBF 4,EQ ; ... ; SBF -2,NTC (not taken)
+    var b = try Bench.init(&.{ 0xEC04, 0x7700, 0x7700, 0x7700, 0xEFFE });
+    defer b.deinit();
+    b.cpu.st0.z = true;
+    try b.exec(4, null);
+    try t.expectEqual(code_base + 4, b.cpu.pc);
+    b.cpu.st0.tc = true;
+    try b.exec(4, 1);
+}
+
+test "RPTB label,#16bit / RPTB label,loc16" {
+    // RPTB +2,#2 ; ADDB AL,#1 ; ADDB AH,#1 ; RPTB +1,@AR6 ; ADDB AL,#1
+    var b = try Bench.init(&.{ 0xB582, 0x0002, 0x9C01, 0x9D01, 0xB501, 0x00A6, 0x9C01, 0x7700 });
+    defer b.deinit();
+    try b.exec(1, 2);
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + 4, 100));
+    try t.expectEqual(0x0003_0003, b.cpu.acc);
+    try t.expectEqual(7, b.cpu.cycles);
+    b.cpu.xar[6] = 4;
+    try b.exec(4, 2);
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + 7, 100));
+    try t.expectEqual(0x0003_0008, b.cpu.acc);
+    try t.expectEqual(null, b.cpu.rptb);
+}
+
+// FPU (extended set).
+
+test "MOV32 RaH,RbH{,CNDF} / MOVXI RaH,#16bit" {
+    // MOV32 R0H,R5H,UNCF ; MOV32 R0H,R1H,GT ; MOVXI R0H,#0xF983
+    var b = try Bench.init(&.{ 0xE6CF, 0x0028, 0xE6C2, 0x0008, 0xE80F, 0xCC18 });
+    defer b.deinit();
+    b.cpu.rh[5] = f32Bits(-2.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-2.0), b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.nf);
+    b.cpu.rh[1] = f32Bits(1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-2.0), b.cpu.rh[0]);
+    try b.exec(1, 2);
+    try t.expectEqual(0xC000_F983, b.cpu.rh[0]);
+}
+
+test "ABSF32 / NEGF32 / CMPF32 RaH,#0.0" {
+    // ABSF32 R3H,R5H ; NEGF32 R0H,R1H,UNCF ; CMPF32 R5H,#0.0
+    var b = try Bench.init(&.{ 0xE695, 0x002B, 0xE6AF, 0x0008, 0xE5A5 });
+    defer b.deinit();
+    b.cpu.rh[5] = f32Bits(-2.5);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(2.5), b.cpu.rh[3]);
+    b.cpu.rh[1] = f32Bits(1.5);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-1.5), b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.nf and !b.cpu.stf.zf);
+    try b.exec(1, 1);
+    try t.expect(b.cpu.stf.nf and !b.cpu.stf.zf);
+}
+
+test "ADDF32 RaH,RbH,RcH / SUBF32 RaH,#16FHi,RbH" {
+    // ADDF32 R1H,R2H,R3H ; SUBF32 R2H,#1.5,R2H
+    var b = try Bench.init(&.{ 0xE710, 0x00D1, 0xE8CF, 0xF012 });
+    defer b.deinit();
+    b.cpu.rh[2] = f32Bits(0.25);
+    b.cpu.rh[3] = f32Bits(2.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(2.25), b.cpu.rh[1]);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.25), b.cpu.rh[2]);
+}
+
+test "MAXF32 / MINF32 RaH,RbH" {
+    // MAXF32 R0H,R5H ; MINF32 R0H,R5H
+    var b = try Bench.init(&.{ 0xE696, 0x0028, 0xE697, 0x0028 });
+    defer b.deinit();
+    b.cpu.rh[0] = f32Bits(1.0);
+    b.cpu.rh[5] = f32Bits(3.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(3.0), b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.nf);
+    b.cpu.rh[5] = f32Bits(-1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-1.0), b.cpu.rh[0]);
+}
+
+test "F32TOI16 / F32TOI32 / I32TOF32 / UI32TOF32" {
+    // F32TOI16 R0H,R2H ; F32TOI32 R1H,R7H ; I32TOF32 R1H,R2H ; UI32TOF32 R1H,R2H ; I32TOF32 R0H,*-SP[4]
+    var b = try Bench.init(&.{ 0xE68C, 0x0010, 0xE688, 0x0039, 0xE689, 0x0011, 0xE68B, 0x0011, 0xE288, 0x0044 });
+    defer b.deinit();
+    b.cpu.rh[2] = f32Bits(-40000.7);
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFF_8000, b.cpu.rh[0]); // saturated to -32768
+    b.cpu.rh[7] = f32Bits(-7.9);
+    try b.exec(1, 2);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -7))), b.cpu.rh[1]);
+    b.cpu.rh[2] = @bitCast(@as(i32, -12));
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-12.0), b.cpu.rh[1]);
+    try b.exec(1, 2);
+    // RNDF32 = 0 (reset): rounded toward zero.
+    try t.expectEqual(f32Bits(4294967040.0), b.cpu.rh[1]);
+    try b.wr32(0x3FC, @bitCast(@as(i32, -3)));
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-3.0), b.cpu.rh[0]);
+}
+
+test "EISQRTF32 RaH,RbH" {
+    // EISQRTF32 R1H,R0H
+    var b = try Bench.init(&.{ 0xE692, 0x0001 });
+    defer b.deinit();
+    b.cpu.rh[0] = f32Bits(4.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(0.5), b.cpu.rh[1]);
+}
+
+test "MPYF32/ADDF32/SUBF32 || MOV32: sources read before writes" {
+    // MPYF32 R5H,R0H,R4H || MOV32 R3H,*+XAR4[4]
+    // MPYF32 R5H,R0H,R4H || MOV32 *+XAR4[4],R1H
+    // ADDF32 R6H,R5H,R3H || MOV32 R2H,*+XAR4[6]
+    // SUBF32 R0H,R0H,R1H || MOV32 R7H,*+XAR5[0]
+    var b = try Bench.init(&.{ 0xE308, 0x2BE4, 0xE008, 0x29E4, 0xE317, 0x72F4, 0xE322, 0x07C5 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    b.cpu.xar[5] = data + 8;
+    try b.wr32(data + 4, f32Bits(10.0));
+    try b.wr32(data + 6, f32Bits(20.0));
+    try b.wr32(data + 8, f32Bits(30.0));
+    b.cpu.rh[0] = f32Bits(2.0);
+    b.cpu.rh[4] = f32Bits(3.0);
+    b.cpu.rh[1] = f32Bits(0.5);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(6.0), b.cpu.rh[5]);
+    try t.expectEqual(f32Bits(10.0), b.cpu.rh[3]);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(0.5), try b.rd32(data + 4));
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(16.0), b.cpu.rh[6]);
+    try t.expectEqual(f32Bits(20.0), b.cpu.rh[2]);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.5), b.cpu.rh[0]);
+    try t.expectEqual(f32Bits(30.0), b.cpu.rh[7]);
+}
+
+test "TMU: DIVF32 / SQRTF32 / SINPUF32 / COSPUF32 / ATANPUF32" {
+    // DIVF32 R0H,R4H,R5H ; SQRTF32 R7H,R4H ; SINPUF32 R2H,R3H ; COSPUF32 R0H,R1H ; ATANPUF32 R0H,R6H
+    var b = try Bench.init(&.{ 0xE274, 0x0160, 0xE277, 0x0027, 0xE278, 0x001A, 0xE279, 0x0008, 0xE27A, 0x0030 });
+    defer b.deinit();
+    b.cpu.rh[4] = f32Bits(9.0);
+    b.cpu.rh[5] = f32Bits(-4.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-2.25), b.cpu.rh[0]);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(3.0), b.cpu.rh[7]);
+    b.cpu.rh[3] = f32Bits(1.25); // a quarter turn past a full one
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.0), b.cpu.rh[2]);
+    b.cpu.rh[1] = f32Bits(0.5);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-1.0), b.cpu.rh[0]);
+    b.cpu.rh[6] = f32Bits(1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(0.125), b.cpu.rh[0]);
+}
+
+test "TMU: QUADF32 RaH,RbH,RcH,RdH" {
+    // QUADF32 R1H,R6H,R5H,R4H (R5H = Y, R4H = X), twice
+    var b = try Bench.init(&.{ 0xE27C, 0x0971, 0xE27C, 0x0971 });
+    defer b.deinit();
+    b.cpu.rh[5] = f32Bits(1.0);
+    b.cpu.rh[4] = f32Bits(-2.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(0.5), b.cpu.rh[1]);
+    try t.expectEqual(f32Bits(-0.5), b.cpu.rh[6]);
+    b.cpu.rh[5] = f32Bits(-4.0);
+    b.cpu.rh[4] = f32Bits(1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-0.25), b.cpu.rh[1]);
+    try t.expectEqual(f32Bits(0.25), b.cpu.rh[6]);
+}
+
+test "FPU64: MOV32 RaL moves" {
+    // MOV32 R7L,*--SP,UNCF ; MOV32 *SP++,R6L ; MOV32 P,R0L ; MOV32 R0L,ACC
+    var b = try Bench.init(&.{ 0xE29F, 0x07BE, 0xE202, 0x06BD, 0xBFAB, 0x0F10, 0xBDA9, 0x0F10 });
+    defer b.deinit();
+    b.cpu.sp = 0x402;
+    try b.wr32(0x400, 0x1122_3344);
+    try b.exec(1, 2);
+    try t.expectEqual(0x1122_3344, b.cpu.rl[7]);
+    try t.expectEqual(0x400, b.cpu.sp);
+    b.cpu.rl[6] = 0x5566_7788;
+    try b.exec(1, 2);
+    try t.expectEqual(0x5566_7788, try b.rd32(0x400));
+    b.cpu.rl[0] = 0xAABB_CCDD;
+    try b.exec(1, 2);
+    try t.expectEqual(0xAABB_CCDD, b.cpu.p);
+    b.cpu.acc = 0x0102_0304;
+    try b.exec(1, 2);
+    try t.expectEqual(0x0102_0304, b.cpu.rl[0]);
+}
+
+test "FPU64: F32TOF64 / F64TOF32 / F64TOI64 / I64TOF64" {
+    // F32TOF64 R2,R5H ; F64TOF32 R3H,R2 ; F64TOI64 R2,R4 ; I64TOF64 R3,R1
+    var b = try Bench.init(&.{ 0xE691, 0x002A, 0xE690, 0x0013, 0xE684, 0x8022, 0xE685, 0x800B });
+    defer b.deinit();
+    b.cpu.rh[5] = f32Bits(-1.5);
+    try b.exec(1, 2);
+    const d: u64 = @bitCast(@as(f64, -1.5));
+    try t.expectEqual(@as(u32, @truncate(d >> 32)), b.cpu.rh[2]);
+    try t.expectEqual(@as(u32, @truncate(d)), b.cpu.rl[2]);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-1.5), b.cpu.rh[3]);
+    const big: u64 = @bitCast(@as(f64, -1.0e12 - 0.5));
+    b.cpu.rh[4] = @truncate(big >> 32);
+    b.cpu.rl[4] = @truncate(big);
+    try b.exec(1, 2);
+    const i: u64 = @bitCast(@as(i64, -1_000_000_000_000));
+    try t.expectEqual(@as(u32, @truncate(i >> 32)), b.cpu.rh[2]);
+    try t.expectEqual(@as(u32, @truncate(i)), b.cpu.rl[2]);
+    b.cpu.rh[1] = 0;
+    b.cpu.rl[1] = 12345;
+    try b.exec(1, 2);
+    const r: u64 = @bitCast(@as(f64, 12345.0));
+    try t.expectEqual(@as(u32, @truncate(r >> 32)), b.cpu.rh[3]);
 }

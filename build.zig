@@ -49,9 +49,35 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("led_blink_dis", .{
         .root_source_file = b.path("examples/led_blink/led_blink.dis"),
     });
+    test_mod.addAnonymousImport("rts_math_elf", .{
+        .root_source_file = b.path("examples/rts_math/rts_math.out"),
+    });
     const mod_tests = b.addTest(.{ .root_module = test_mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    // ISA coverage audit over dis2000 listings: `zig build isa-audit -- <listing.dis>...`.
+    const decode_mod = b.createModule(.{
+        .root_source_file = b.path("src/decode.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const audit_mod = b.createModule(.{
+        .root_source_file = b.path("tools/isa_audit.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "decode", .module = decode_mod }},
+    });
+    const audit_exe = b.addExecutable(.{ .name = "isa_audit", .root_module = audit_mod });
+    const audit_step = b.step("isa-audit", "Report instructions of dis2000 listings the emulator does not support");
+    const audit_cmd = b.addRunArtifact(audit_exe);
+    audit_cmd.setCwd(b.path("."));
+    audit_cmd.addPassthruArgs();
+    audit_step.dependOn(&audit_cmd.step);
+
+    const audit_tests = b.addTest(.{ .root_module = audit_mod });
+    const run_audit_tests = b.addRunArtifact(audit_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_audit_tests.step);
 }

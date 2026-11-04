@@ -1,0 +1,69 @@
+# flash_program
+
+Programs the on-chip flash from the application with the C2000Ware flash API
+(`FAPI_F28P65x_EABI_v3.00.02.lib`), as a firmware updater or a parameter
+store would:
+
+1. Claims the flash pump semaphore and allocates bank 2 to CPU1.
+2. `Fapi_initializeAPI`, `Fapi_setActiveFlashBank(Fapi_FlashBank0)`.
+3. Erases sector 0 of bank 2 (0xC0000-0xC03FF) and blank checks it.
+4. Programs one 512-bit block (32 words at 0xC0000, `0xA500 | index`) with
+   auto-generated ECC.
+5. Verifies the block with `Fapi_doVerify`, then by reading it back.
+
+Before each erase/program command only the target sector is unprotected
+(`Fapi_setupBankSectorEnable`). Bank 2 holds no code or data of the image
+(see `examples/common/28p65x_flash_lnk_cpu1.cmd`). The flash API library and
+all application code run from RAM.
+
+Result: LED4 (GPIO12, active low) on steady = pass, blinking at 5 Hz = fail.
+Each return code and FSM status is stored in the global `flash_result`.
+
+## Prerequisites
+
+Same as [`led_blink`](../led_blink/README.md#prerequisites). The flash API
+library and headers come from C2000Ware
+(`libraries/flash_api/f28p65x/`).
+
+## Build
+
+```
+make
+# or, with non-default locations:
+make C2000WARE=/path/to/C2000Ware CGT=/path/to/ti-cgt-c2000
+```
+
+Produces `flash_program.out`, `flash_program.map` and the `dis2000` listing
+`flash_program.dis`. `make clean` removes build outputs.
+
+## Run on the LaunchPad
+
+1. Connect the XDS110 and create a CCXML target configuration as for
+   [`led_blink`](../led_blink/README.md#run-on-the-launchpad).
+2. Program the image and run it:
+
+   ```
+   .venv/bin/c2000db repl --ccxml <path/to/target.ccxml>
+   dbg> flash examples/flash_program/flash_program.out
+   dbg> run
+   ```
+
+   LED4 turns on after a few tens of milliseconds (sector erase time).
+3. Halt and check the results:
+
+   ```
+   dbg> halt
+   dbg> print flash_result.step
+   dbg> print flash_result.failed
+   dbg> mem 0xC0000 32
+   ```
+
+   Pass: `step` = 7 (`STEP_DONE`), `failed` = 0, and the 32 words at 0xC0000
+   read `0xA500` to `0xA51F`. On failure, `step` names the
+   failing operation (1 init, 2 erase, 3 blank check, 4 program, 5 verify,
+   6 read back) and the matching `flash_result` field holds the Fapi status
+   (`Fapi_Status_Success` = 0) or FSM status (3 = done).
+
+Running the program again (`restart`, `run`) erases and reprograms the same
+sector. Loading another image with `flash` leaves bank 2 untouched unless that
+image uses it.

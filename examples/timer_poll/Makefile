@@ -1,0 +1,4 @@
+NAME := timer_poll
+SRCS := main.c
+
+include ../common.mk

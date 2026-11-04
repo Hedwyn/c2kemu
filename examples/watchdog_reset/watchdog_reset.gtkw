@@ -1,0 +1,8 @@
+[*] GTKWave save file for the live view of watchdog_reset: GPIO12 and the
+[*] watchdog counter, zoomed to show about 4 s.
+*-41.000000 0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+[timestart] 0
+@28
+gpio.GPIO12
+@22
+watchdog.WDCNTR

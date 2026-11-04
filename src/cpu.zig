@@ -6,10 +6,12 @@
 //! pipeline model, so the delay slots of FPU instructions cost nothing extra
 //! (FPU instructions count 1 cycle each).
 //!
-//! Scope is the subset of C28x + FPU used by `examples/led_blink` (see
-//! `decode.zig`). Not modelled yet: interrupts, C2xLP addressing (AMODE = 1,
+//! Scope is the instruction subset of `decode.zig`. TMU results are the
+//! correctly rounded value of the function, not the hardware algorithm, and
+//! FPU64 support is limited to the moves and conversions compilers emit for
+//! doubles. Not modelled yet: interrupts, C2xLP addressing (AMODE = 1,
 //! PAGE0 = 1), C27x object mode (OBJMODE = 0, always decoded as C28x), EALLOW
-//! protection, FPU64 double-precision registers.
+//! protection, FPU64 arithmetic.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -79,6 +81,15 @@ pub const Stf = packed struct(u32) {
     shdws: bool = false,
 };
 
+/// Repeat block set up by RPTB: when execution falls through to `end`, it
+/// branches back to `start` (no cycle cost) until `count` runs out.
+pub const RepeatBlock = struct {
+    start: Address,
+    end: Address,
+    /// Repetitions left after the current pass.
+    count: u16,
+};
+
 /// Why `step` returned without error.
 pub const Event = enum {
     none,
@@ -129,10 +140,17 @@ pub const Cpu = struct {
 
     /// FPU result registers R0H..R7H, as raw IEEE-754 single-precision bits.
     rh: [8]u32 = @splat(0),
+    /// FPU64 low halves R0L..R7L: Ra = RaH:RaL holds a double or a 64-bit integer.
+    rl: [8]u32 = @splat(0),
     stf: Stf = .{},
 
     /// Remaining repeat count loaded by RPT, applied to the next instruction.
     rptc: ?u8 = null,
+    /// Index of the current execution of a repeated instruction (0 for the
+    /// first one). PREAD/PWRITE offset their program address by it.
+    rpt_index: u16 = 0,
+    /// Repeat block armed by RPTB.
+    rptb: ?RepeatBlock = null,
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
@@ -222,14 +240,15 @@ pub const Cpu = struct {
     }
 
     /// 32-bit add/subtract on ACC-like values: sets N, Z, C, V, and handles the
-    /// overflow counter or saturation depending on OVM.
+    /// overflow counter or saturation depending on OVM. `carry_in` is added by
+    /// additions and subtracted (as a borrow) by subtractions.
     fn addSub32(self: *Cpu, a: u32, b: u32, carry_in: u1, subtract: bool) u32 {
         const wide: i64 = if (subtract)
-            @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b))
+            @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b)) - carry_in
         else
             @as(i64, @as(i32, @bitCast(a))) + @as(i32, @bitCast(b)) + carry_in;
-        var result: u32 = if (subtract) a -% b else a +% b +% carry_in;
-        self.st0.c = if (subtract) a >= b else @as(u64, a) + b + carry_in > 0xFFFF_FFFF;
+        var result: u32 = if (subtract) a -% b -% carry_in else a +% b +% carry_in;
+        self.st0.c = if (subtract) a >= @as(u64, b) + carry_in else @as(u64, a) + b + carry_in > 0xFFFF_FFFF;
 
         const positive_overflow = wide > std.math.maxInt(i32);
         const negative_overflow = wide < std.math.minInt(i32);
@@ -243,6 +262,50 @@ pub const Cpu = struct {
         }
         self.setNz32(result);
         return result;
+    }
+
+    /// Unsigned 32-bit add/subtract (ADDUL, SUBUL): N, Z, C, V as for signed
+    /// operations, but the overflow counter counts carries (incremented) and
+    /// borrows (decremented) instead of signed overflows, and OVM has no effect.
+    fn addSubUnsigned32(self: *Cpu, a: u32, b: u32, subtract: bool) u32 {
+        const wide: i64 = if (subtract)
+            @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b))
+        else
+            @as(i64, @as(i32, @bitCast(a))) + @as(i32, @bitCast(b));
+        const result: u32 = if (subtract) a -% b else a +% b;
+        self.st0.c = if (subtract) a >= b else @as(u64, a) + b > 0xFFFF_FFFF;
+        if (wide > std.math.maxInt(i32) or wide < std.math.minInt(i32)) self.st0.v = true;
+        if (subtract and !self.st0.c) self.st0.ovc -%= 1;
+        if (!subtract and self.st0.c) self.st0.ovc +%= 1;
+        self.setNz32(result);
+        return result;
+    }
+
+    /// Two's complement of a 32-bit value (NEG, ABS, NEGTC): 0x8000_0000 sets V
+    /// and saturates to 0x7FFF_FFFF when OVM is set.
+    fn negate32(self: *Cpu, v: u32) u32 {
+        if (v == 0x8000_0000) {
+            self.st0.v = true;
+            return if (self.st0.ovm) 0x7FFF_FFFF else v;
+        }
+        return 0 -% v;
+    }
+
+    /// ACC:P as one 64-bit value, ACC being the high half.
+    fn accP(self: *const Cpu) u64 {
+        return @as(u64, self.acc) << 32 | self.p;
+    }
+
+    /// Writes ACC:P and sets N (bit 63) and Z (64-bit zero).
+    fn setAccP(self: *Cpu, v: u64) void {
+        self.acc = @truncate(v >> 32);
+        self.p = @truncate(v);
+        self.st0.n = v & (1 << 63) != 0;
+        self.st0.z = v == 0;
+    }
+
+    fn setT(self: *Cpu, v: u16) void {
+        self.xt = (self.xt & 0x0000_FFFF) | @as(u32, v) << 16;
     }
 
     /// 16-bit add/subtract: sets N, Z, C and V (V only set, never cleared).
@@ -269,6 +332,15 @@ pub const Cpu = struct {
     /// Sign- or zero-extends a 16-bit value depending on SXM.
     fn extend16(self: *const Cpu, v: u16) u32 {
         return if (self.st0.sxm) @bitCast(@as(i32, @as(i16, @bitCast(v)))) else v;
+    }
+
+    /// Lower bits of a 64-bit product selected by the product shift mode, as
+    /// stored into P by IMPYL/IMPYXUL: PM = 0 shifts left by 1, PM = 1 keeps
+    /// bits 31:0, PM = 2..7 keep bits (31 + PM - 1):(PM - 1).
+    fn productBits(self: *const Cpu, product: i64) u32 {
+        const pm = self.st0.pm;
+        if (pm == 0) return @truncate(@as(u64, @bitCast(product)) << 1);
+        return @truncate(@as(u64, @bitCast(product >> @intCast(pm - 1))));
     }
 
     /// P shifted by the product shift mode: PM = 0 shifts left by 1, PM = 1 is
@@ -454,13 +526,28 @@ pub const Cpu = struct {
             if (instr.op.repeatable()) {
                 // N+1 executions: the first costs the instruction's cycle count,
                 // each repetition one more cycle.
-                for (0..count) |_| _ = try self.execute(instr);
+                for (0..count) |k| {
+                    self.rpt_index = @intCast(k);
+                    _ = try self.execute(instr);
+                }
+                self.rpt_index = count;
                 extra_cycles = count;
             }
         }
         const outcome = try self.execute(instr);
+        self.rpt_index = 0;
         const spent = outcome.cycles + extra_cycles;
         self.pc = outcome.pc;
+        if (self.rptb) |*block| {
+            if (self.pc == block.end) {
+                if (block.count == 0) {
+                    self.rptb = null;
+                } else {
+                    block.count -= 1;
+                    self.pc = block.start;
+                }
+            }
+        }
         self.cycles += spent;
         self.mem.advance(spent);
         return outcome.event;
@@ -622,6 +709,246 @@ pub const Cpu = struct {
                 }
                 self.setNz32(self.acc);
                 cyc = 4;
+            },
+
+            // ACC arithmetic and logic (extended set).
+            .addcl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), @intFromBool(self.st0.c), false),
+            .addl_loc32_acc => {
+                const op = try self.resolve(i.loc, .w32);
+                try self.write32(op, self.addSub32(try self.read32(op), self.acc, 0, false));
+            },
+            .subbl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), @intFromBool(!self.st0.c), true),
+            .subcul_acc_loc32 => {
+                // Conditional subtract step of 32-bit unsigned division: ACC:P
+                // holds remainder:quotient, shifted left by one per step.
+                const den = try self.readLoc32(i.loc);
+                const shifted = @as(u64, self.acc) << 1 | self.p >> 31;
+                if (shifted >= den) {
+                    self.acc = @truncate(shifted - den);
+                    self.p = self.p << 1 | 1;
+                    self.st0.c = true;
+                } else {
+                    self.acc = @truncate(shifted);
+                    self.p <<= 1;
+                    self.st0.c = false;
+                }
+                self.setNz32(self.acc);
+            },
+            .sub_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, true),
+            .or_acc_loc16, .xor_acc_loc16 => {
+                const x: u32 = try self.readLoc16(i.loc);
+                self.acc = if (i.op == .or_acc_loc16) self.acc | x else self.acc ^ x;
+                self.setNz32(self.acc);
+            },
+            .abs_acc => {
+                if (self.acc & 0x8000_0000 != 0) self.acc = self.negate32(self.acc);
+                self.st0.c = false;
+                self.setNz32(self.acc);
+            },
+            .abstc_acc => {
+                if (self.acc & 0x8000_0000 != 0) {
+                    self.acc = self.negate32(self.acc);
+                    self.st0.tc = !self.st0.tc;
+                }
+                self.st0.c = false;
+                self.setNz32(self.acc);
+            },
+            .negtc_acc => {
+                if (self.st0.tc) {
+                    self.acc = self.negate32(self.acc);
+                    self.st0.c = self.acc == 0;
+                }
+                self.setNz32(self.acc);
+            },
+            .csb_acc => {
+                // T = number of sign bits - 1.
+                const negative = self.acc & 0x8000_0000 != 0;
+                const sign_bits: u16 = @clz(if (negative) ~self.acc else self.acc);
+                self.setT(sign_bits - 1);
+                self.st0.tc = negative;
+                self.setNz32(self.acc);
+            },
+            .rol_acc => {
+                const carry_out = self.acc & 0x8000_0000 != 0;
+                self.acc = self.acc << 1 | @intFromBool(self.st0.c);
+                self.st0.c = carry_out;
+                self.setNz32(self.acc);
+            },
+            .ror_acc => {
+                const carry_out = self.acc & 1 != 0;
+                self.acc = self.acc >> 1 | @as(u32, @intFromBool(self.st0.c)) << 31;
+                self.st0.c = carry_out;
+                self.setNz32(self.acc);
+            },
+            .asrl_acc_t => {
+                const s: u5 = @truncate(self.t());
+                self.st0.c = s != 0 and (self.acc >> (s -% 1)) & 1 != 0;
+                self.acc = @bitCast(@as(i32, @bitCast(self.acc)) >> s);
+                self.setNz32(self.acc);
+            },
+            .movl_loc32_acc_cond => {
+                // The addressing mode is applied whether the condition holds or not.
+                const op = try self.resolve(i.loc, .w32);
+                if (self.condition(i.cond)) try self.store32(op, self.acc);
+            },
+
+            // ACC:P.
+            .asr64_imm, .asr64_t, .lsl64_imm, .lsl64_t, .lsr64_imm, .lsr64_t => {
+                const s: u6 = switch (i.op) {
+                    .asr64_t, .lsl64_t, .lsr64_t => @truncate(self.t()),
+                    else => @intCast(i.shift),
+                };
+                const v = self.accP();
+                var result = v;
+                self.st0.c = false;
+                if (s != 0) switch (i.op) {
+                    .lsl64_imm, .lsl64_t => {
+                        self.st0.c = (v << (s - 1)) & (1 << 63) != 0;
+                        result = v << s;
+                    },
+                    .lsr64_imm, .lsr64_t => {
+                        self.st0.c = (v >> (s - 1)) & 1 != 0;
+                        result = v >> s;
+                    },
+                    else => {
+                        self.st0.c = (v >> (s - 1)) & 1 != 0;
+                        result = @bitCast(@as(i64, @bitCast(v)) >> s);
+                    },
+                };
+                self.setAccP(result);
+            },
+            .neg64 => {
+                const v = self.accP();
+                var result = 0 -% v;
+                if (v == 1 << 63) {
+                    self.st0.v = true;
+                    result = if (self.st0.ovm) std.math.maxInt(i64) else v;
+                }
+                self.st0.c = result == 0;
+                self.setAccP(result);
+            },
+            .cmp64 => {
+                // V marks an ACC that overflowed: its sign bit is then inverted.
+                const sign = self.acc & 0x8000_0000 != 0;
+                self.st0.n = if (self.st0.v) !sign else sign;
+                self.st0.z = self.accP() == 0;
+                self.st0.v = false;
+            },
+            .zapa => {
+                self.acc = 0;
+                self.p = 0;
+                self.st0.ovc = 0;
+                // SPRU430F lists "N set, Z cleared"; the flags here follow the
+                // zero result instead.
+                self.st0.n = false;
+                self.st0.z = true;
+            },
+
+            // AX (extended set).
+            .neg_ax => {
+                const v = self.getAx(i.reg);
+                if (v == 0x8000) self.st0.v = true;
+                const r: u16 = if (v == 0x8000) v else 0 -% v;
+                self.st0.c = r == 0;
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+            .xorb_ax_imm8 => {
+                const r = self.getAx(i.reg) ^ @as(u16, @truncate(i.imm));
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+
+            // loc16 destination (extended set).
+            .mov_loc16_p => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.productShifted())),
+            .mov_loc16_t => try self.store16(try self.resolve(i.loc, .w16), self.t()),
+            .sub_loc16_ax => {
+                const op = try self.resolve(i.loc, .w16);
+                try self.write16(op, self.addSub16(try self.read16(op), self.getAx(i.reg), true));
+            },
+            .xor_loc16_ax => {
+                const op = try self.resolve(i.loc, .w16);
+                const r = try self.read16(op) ^ self.getAx(i.reg);
+                try self.write16(op, r);
+                self.setNz16(r);
+            },
+            .push_loc16 => {
+                try self.push16(try self.readLoc16(i.loc));
+                cyc = 2;
+            },
+            .pop_loc16 => {
+                // SP is decremented first: SP-relative modes see the new SP.
+                const v = try self.pop16();
+                try self.store16(try self.resolve(i.loc, .w16), v);
+                cyc = 2;
+            },
+            .pread, .pwrite => {
+                // A repeated PREAD/PWRITE walks program memory from XAR7 through a
+                // shadow copy: XAR7 itself is left unchanged.
+                const prog: Address = @truncate(self.xar[7] +% self.rpt_index);
+                if (i.op == .pread) {
+                    const v = try self.mem.read16(prog);
+                    try self.store16(try self.resolve(i.loc, .w16), v);
+                } else {
+                    try self.mem.write16(prog, try self.readLoc16(i.loc));
+                }
+                cyc = 2;
+            },
+            // Same timing assumed as the 16-bit MOV *(0:16bit) forms (not in SPRU430F).
+            .movl_abs16_loc32 => {
+                const v = try self.readLoc32(i.loc);
+                try self.mem.write32(@truncate(i.imm), v);
+                cyc = 2;
+            },
+            .movl_loc32_abs16 => {
+                const op = try self.resolve(i.loc, .w32);
+                try self.write32(op, try self.mem.read32(@truncate(i.imm)));
+                cyc = 2;
+            },
+
+            // P, XT (extended set).
+            .movl_xt_loc32 => self.xt = try self.readLoc32(i.loc),
+            .movl_loc32_xt => try self.store32(try self.resolve(i.loc, .w32), self.xt),
+            .movp_t_loc16 => {
+                self.setT(try self.readLoc16(i.loc));
+                self.acc = self.productShifted();
+                self.setNz32(self.acc);
+            },
+            .push_p => {
+                try self.mem.write32(self.sp, self.p);
+                self.sp +%= 2;
+            },
+            .pop_p => {
+                self.sp -%= 2;
+                self.p = try self.mem.read32(self.sp);
+            },
+            .addul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32(i.loc), false),
+            .subul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32(i.loc), true),
+
+            // Multiplications.
+            .mpy_acc_t_loc16 => {
+                const x: i16 = @bitCast(try self.readLoc16(i.loc));
+                self.acc = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * x);
+                self.setNz32(self.acc);
+            },
+            .mpyb_p_t_imm8 => self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * @as(i32, @intCast(i.imm))),
+            .impyl_acc_xt_loc32 => {
+                const x: i32 = @bitCast(try self.readLoc32(i.loc));
+                self.acc = @bitCast(@as(i32, @bitCast(self.xt)) *% x);
+                self.setNz32(self.acc);
+                cyc = 2;
+            },
+            .impyl_p_xt_loc32 => {
+                const x: i32 = @bitCast(try self.readLoc32(i.loc));
+                self.p = self.productBits(@as(i64, @as(i32, @bitCast(self.xt))) * x);
+            },
+            .impyxul_p_xt_loc32 => {
+                const x = try self.readLoc32(i.loc);
+                self.p = self.productBits(@as(i64, @as(i32, @bitCast(self.xt))) * @as(i64, x));
+            },
+            .qmpyul_p_xt_loc32 => {
+                const x = try self.readLoc32(i.loc);
+                self.p = @truncate((@as(u64, self.xt) * x) >> 32);
             },
 
             // AX.
@@ -845,6 +1172,18 @@ pub const Cpu = struct {
                 self.setAr(i.reg, self.ar(i.reg) -% 1);
                 cyc = if (taken) 4 else 2;
             },
+            .sbf_cond => {
+                if (self.condition(i.cond)) new_pc = self.relative(@as(i8, @bitCast(@as(u8, @truncate(i.imm)))));
+                cyc = 4;
+            },
+            .rptb_loc16, .rptb_imm16 => {
+                // The block is executed count + 1 times. Cycle counts as given for
+                // the FPU instruction set: 1 cycle with an immediate count, 4 with
+                // a loc16 count.
+                const count: u16 = if (i.op == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16(i.loc);
+                self.rptb = .{ .start = next, .end = next +% @as(Address, @truncate(i.imm & 0x7F)), .count = count };
+                cyc = if (i.op == .rptb_imm16) 1 else 4;
+            },
             .rpt_imm8 => self.rptc = @truncate(i.imm),
             .nop => _ = try self.resolve(i.loc, .w16),
             .estop0 => {
@@ -879,6 +1218,7 @@ pub const Cpu = struct {
                     @intFromFloat(@trunc(f));
             },
             .addf32_imm => self.rh[i.reg] = self.arithF32(.add, flushDenormal(self.rh[i.reg2]), floatHi(i.imm)),
+            .subf32_imm => self.rh[i.reg] = self.arithF32(.sub, floatHi(i.imm), flushDenormal(self.rh[i.reg2])),
             .mpyf32_imm => self.rh[i.reg] = self.arithF32(.mul, flushDenormal(self.rh[i.reg2]), floatHi(i.imm)),
             .mpyf32 => self.rh[i.reg] = self.arithF32(.mul, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
             .subf32 => self.rh[i.reg] = self.arithF32(.sub, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
@@ -901,6 +1241,142 @@ pub const Cpu = struct {
                 const value: u32 = i.imm & 0xFFFF;
                 const stf: u32 = @bitCast(self.stf);
                 self.stf = @bitCast((stf & ~mask) | (value & mask));
+            },
+            .mov32_rah_rbh => if (self.fpuCondition(i.cond)) {
+                const v = self.rh[i.reg2];
+                self.rh[i.reg] = v;
+                if (i.cond == 0xF) self.setFpuMoveFlags(v);
+            },
+            .movxi => self.rh[i.reg] = (self.rh[i.reg] & 0xFFFF_0000) | (i.imm & 0xFFFF),
+            .absf32 => {
+                const v = self.rh[i.reg2] & 0x7FFF_FFFF;
+                self.rh[i.reg] = v;
+                self.stf.nf = false;
+                self.stf.zf = v & 0x7F80_0000 == 0;
+            },
+            .negf32 => if (self.fpuCondition(i.cond)) {
+                const v = self.rh[i.reg2] ^ 0x8000_0000;
+                self.rh[i.reg] = v;
+                if (i.cond == 0xF) {
+                    self.stf.zf = v & 0x7F80_0000 == 0;
+                    self.stf.nf = !self.stf.zf and v & 0x8000_0000 != 0;
+                }
+            },
+            .addf32 => self.rh[i.reg] = self.arithF32(.add, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
+            .maxf32, .minf32 => {
+                // Flags as CMPF32 RaH,RbH, then RaH takes RbH when it is beyond it.
+                const a = flushDenormal(self.rh[i.reg]);
+                const b = flushDenormal(self.rh[i.reg2]);
+                self.compareF32(a, b);
+                if ((i.op == .maxf32 and a < b) or (i.op == .minf32 and a > b)) self.rh[i.reg] = self.rh[i.reg2];
+            },
+            .cmpf32_zero => self.compareF32(flushDenormal(self.rh[i.reg]), 0),
+            .f32toi16 => {
+                const r: i16 = floatToInt(i16, flushDenormal(self.rh[i.reg2]));
+                self.rh[i.reg] = @bitCast(@as(i32, r));
+            },
+            .f32toi32 => self.rh[i.reg] = @bitCast(floatToInt(i32, flushDenormal(self.rh[i.reg2]))),
+            .i32tof32 => {
+                const v: i32 = @bitCast(self.rh[i.reg2]);
+                self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
+            },
+            .i32tof32_rah_mem32 => {
+                const v: i32 = @bitCast(try self.readLoc32(i.loc));
+                self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
+            },
+            .ui32tof32 => {
+                const v = self.rh[i.reg2];
+                self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
+            },
+            .eisqrtf32 => self.rh[i.reg] = self.estimateInvSqrt(flushDenormal(self.rh[i.reg2])),
+
+            // Parallel arithmetic: both halves read their sources before either
+            // writes, so the MOV32 sees RdH (store) or memory (load) unaffected
+            // by the arithmetic result.
+            .mpyf32_mov32_load,
+            .addf32_mov32_load,
+            .subf32_mov32_load,
+            .mpyf32_mov32_store,
+            .addf32_mov32_store,
+            .subf32_mov32_store,
+            => {
+                const b = flushDenormal(self.rh[i.reg2]);
+                const c = flushDenormal(self.rh[i.reg3]);
+                const result = switch (i.op) {
+                    .mpyf32_mov32_load, .mpyf32_mov32_store => self.arithF32(.mul, b, c),
+                    .addf32_mov32_load, .addf32_mov32_store => self.arithF32(.add, b, c),
+                    else => self.arithF32(.sub, b, c),
+                };
+                switch (i.op) {
+                    .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => self.rh[i.reg4] = try self.readLoc32(i.loc),
+                    else => try self.write32(try self.resolve(i.loc, .w32), self.rh[i.reg4]),
+                }
+                self.rh[i.reg] = result;
+            },
+
+            // TMU. Results are the correctly rounded single-precision value of the
+            // function; the hardware algorithms may differ in the last bit.
+            .divf32 => {
+                const b = flushDenormal(self.rh[i.reg2]);
+                const c = flushDenormal(self.rh[i.reg3]);
+                self.rh[i.reg] = self.finishF32(b / c, @as(f64, b) / @as(f64, c));
+            },
+            .sqrtf32 => {
+                const b: f64 = flushDenormal(self.rh[i.reg2]);
+                self.rh[i.reg] = self.finishF32(@floatCast(@sqrt(b)), @sqrt(b));
+            },
+            .sinpuf32, .cospuf32 => {
+                // Per-unit angle: 1.0 is a full turn.
+                const turns: f64 = flushDenormal(self.rh[i.reg2]);
+                const angle = 2.0 * std.math.pi * (turns - @trunc(turns));
+                const v = if (i.op == .sinpuf32) @sin(angle) else @cos(angle);
+                self.rh[i.reg] = self.finishF32(@floatCast(v), v);
+            },
+            .atanpuf32 => {
+                const v = std.math.atan(@as(f64, flushDenormal(self.rh[i.reg2]))) / (2.0 * std.math.pi);
+                self.rh[i.reg] = self.finishF32(@floatCast(v), v);
+            },
+            .quadf32 => {
+                // RcH = Y, RdH = X. RaH gets the quadrant offset (per unit) and RbH
+                // a ratio in [-1, 1] such that atan2PU(Y, X) = RaH + atanPU(RbH).
+                const y = flushDenormal(self.rh[i.reg3]);
+                const x = flushDenormal(self.rh[i.reg4]);
+                var quadrant: f32 = 0;
+                var ratio: f32 = 0;
+                if (x == 0 and y == 0) {} else if (@abs(x) >= @abs(y)) {
+                    ratio = y / x;
+                    if (x < 0) quadrant = if (y >= 0) 0.5 else -0.5;
+                } else {
+                    ratio = -x / y;
+                    quadrant = if (y >= 0) 0.25 else -0.25;
+                }
+                self.rh[i.reg] = @bitCast(quadrant);
+                self.rh[i.reg2] = @bitCast(ratio);
+            },
+
+            // FPU64.
+            .mov32_ral_mem32 => {
+                const v = try self.readLoc32(i.loc);
+                if (self.fpuCondition(i.cond)) {
+                    self.rl[i.reg] = v;
+                    if (i.cond == 0xF) self.setFpuMoveFlags(v);
+                }
+            },
+            .mov32_mem32_ral => try self.write32(try self.resolve(i.loc, .w32), self.rl[i.reg]),
+            .mov32_ral_reg => self.rl[i.reg] = try self.readLoc32(i.loc),
+            .mov32_reg_ral => try self.store32(try self.resolve(i.loc, .w32), self.rl[i.reg]),
+            .f32tof64 => self.setR64(i.reg, @bitCast(@as(f64, flushDenormal(self.rh[i.reg2])))),
+            .f64tof32 => {
+                const d: f64 = @bitCast(self.r64(i.reg2));
+                self.rh[i.reg] = self.finishF32(@floatCast(d), d);
+            },
+            .f64toi64 => {
+                const d: f64 = @bitCast(self.r64(i.reg2));
+                self.setR64(i.reg, @bitCast(floatToInt(i64, d)));
+            },
+            .i64tof64 => {
+                const v: i64 = @bitCast(self.r64(i.reg2));
+                self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(v))));
             },
         }
 
@@ -941,6 +1417,30 @@ pub const Cpu = struct {
         self.stf.zi = v == 0;
     }
 
+    /// FPU64 register Ra = RaH:RaL.
+    fn r64(self: *const Cpu, n: u3) u64 {
+        return @as(u64, self.rh[n]) << 32 | self.rl[n];
+    }
+
+    fn setR64(self: *Cpu, n: u3, v: u64) void {
+        self.rh[n] = @truncate(v >> 32);
+        self.rl[n] = @truncate(v);
+    }
+
+    /// EISQRTF32: 1/sqrt estimate meant as seed for Newton-Raphson iterations.
+    /// The hardware lookup is not documented: the exact value is truncated to 8
+    /// mantissa bits, so results after refinement may differ from the device in
+    /// the last bits. 0 gives +inf (LVF), negative inputs a quiet NaN.
+    fn estimateInvSqrt(self: *Cpu, b: f32) u32 {
+        if (b == 0) {
+            self.stf.lvf = true;
+            return 0x7F80_0000;
+        }
+        if (b < 0) return 0x7FC0_0000;
+        const exact: f32 = @floatCast(1.0 / @sqrt(@as(f64, b)));
+        return @as(u32, @bitCast(exact)) & 0xFFFF_8000;
+    }
+
     fn compareF32(self: *Cpu, a: f32, b: f32) void {
         self.stf.zf = a == b;
         self.stf.nf = a < b;
@@ -975,6 +1475,16 @@ pub const Cpu = struct {
         return bits;
     }
 };
+
+/// Float to integer conversion truncating toward zero and saturating at the
+/// type bounds; NaN converts to 0.
+fn floatToInt(comptime T: type, f: anytype) T {
+    if (std.math.isNan(f)) return 0;
+    const F = @TypeOf(f);
+    if (f >= -@as(F, std.math.minInt(T))) return std.math.maxInt(T);
+    if (f <= @as(F, std.math.minInt(T))) return std.math.minInt(T);
+    return @intFromFloat(@trunc(f));
+}
 
 fn flushDenormal(bits: u32) f32 {
     const v = if (bits & 0x7F80_0000 == 0) bits & 0x8000_0000 else bits;

@@ -6,26 +6,47 @@ kanban-plugin: board
 
 ## Backlog
 
-- [ ] Flash boot (flash controller wait states) #later
-- [ ] CPU Timers + PIE (interrupt-driven blink) #later
+- [ ] Flash wait states, prefetch and cache timing #later
+- [ ] PIE + interrupt entry/IRET (interrupt-driven blink, timer/MCAN/I2C interrupts) #later
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
 - [ ] Boot ROM emulation + other boot modes #later
 - [ ] CPU2 + IPC #later
 - [ ] CLA #later
 - [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset) #later
 - [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0) #later
-- [ ] Watchdog counter: expiry and bad WDCHK writes reset the device #later
 - [ ] VCD string vars for enum signals (`cpu.stop_reason` as text, Surfer/GTKWave support to check) #later
 - [ ] GPIO: pull-ups, open-drain, input qualification, GPxLOCK, core select (CPU2 pins) #later
 - [ ] Simulation CAN backend for GPIO pin events #later
 - [ ] PLL lock time, XTAL power-up (X1CNT), DCC live counter registers #later
+- [ ] Flash ECC (single-bit correction, uncorrectable error → NMI) #later
+- [ ] I2C target mode, SPI/SCI controllers and off-chip models #later
+- [ ] Example exercising `.switch` jump tables (`rts_math`'s dense switch is not compiled to one at -O4) #later
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
+- [ ] [[M3.3 Flash boot]] #M3
+- [ ] [[M3.4 Device reset]] #M3
+- [ ] [[M3.5 Watchdog reset]] #M3
+- [ ] [[M3.6 CPU timers]] #M3
+- [ ] [[M3.7 Throughput and long runs]] #M3
+- [ ] [[M4.1 Off-chip component interface]] #M4
+- [ ] [[M4.2 Board file]] #M4
+- [ ] [[M4.3 I2C controller]] #M4
+- [ ] [[M4.4 I2C EEPROM model]] #M4
+- [ ] [[M5.1 CAN bus model]] #M5
+- [ ] [[M5.2 MCAN controller]] #M5
+- [ ] [[M5.3 SocketCAN bridge and pacing]] #M5
+- [ ] [[M6.1 Function call interception]] #M6
+- [ ] [[M6.2 Flash API model]] #M6
+- [ ] [[M6.3 Persistent flash and multi-image loading]] #M6
+- [ ] [[M6.4 Scenario runner]] #M6
 
 ## In progress
+
+- [ ] [[M3.1 ISA coverage audit]] #M3
+- [ ] [[M3.2 ISA extension]] #M3
 
 ## Done
 
