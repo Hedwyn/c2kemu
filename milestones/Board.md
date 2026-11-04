@@ -23,12 +23,12 @@ kanban-plugin: board
 - [ ] Example exercising `.switch` jump tables (`rts_math`'s dense switch is not compiled to one at -O4) #later
 - [ ] Boot ROM reset handling: POR/XRSn moved from RESC to the boot ROM status word (0x0002), read by `SysCtl_getResetCause` #later
 - [ ] NMI watchdog (NMIWD counter, NMIWDRS reset) #later
+- [ ] Watchdog: WDINT to the PIE, 512 OSCCLK reset/interrupt pulse, check WDCHK/WDENINT semantics on the LaunchPad #later
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M3.5 Watchdog reset]] #M3
 - [ ] [[M3.6 CPU timers]] #M3
 - [ ] [[M3.7 Throughput and long runs]] #M3
 - [ ] [[M4.1 Off-chip component interface]] #M4
@@ -65,6 +65,7 @@ kanban-plugin: board
 - [x] [[M2.5 Live VCD streaming]] #M2
 - [x] [[M3.3 Flash boot]] #M3
 - [x] [[M3.4 Device reset]] #M3
+- [x] [[M3.5 Watchdog reset]] #M3
 
 %% kanban:settings
 

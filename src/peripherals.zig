@@ -323,9 +323,11 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
     const record: memory.Address = @intCast(elf.findSymbol("boot_record").?.value);
     const ctl = &periph.reset_controller;
     const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
-    // Boot n records itself, then the watchdog resets the device: boot 1 after
-    // POR, boot 2 after a watchdog reset. The window
-    // reset of even boots is not emulated: they end on expiry as well.
+    // Boot n records itself, flashes the LED n times (200 ms each), then the
+    // watchdog resets the device: odd boots on expiry (839 ms), even boots on a
+    // service 200 ms after enabling, before the window opens. Boot 1 follows
+    // POR, boot 2 a watchdog reset. Reset times, to the ms.
+    const reset_ms = [_]u64{ 1040, 1641 };
     for (1..3) |boot| {
         // Stops at the first instruction after the reset.
         while (ctl.reset_count < boot) {
@@ -333,6 +335,7 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
             try t.expectEqual(.none, try cpu.runUntil(loader.flash_entry, cpu.cycles + 10_000_000));
             try t.expect(cpu.cycles < boot * 2 * 200_000_000);
         }
+        try t.expectEqual(reset_ms[boot - 1], time.nowPs() / 1_000_000_000);
         try t.expectEqual(0x57444F47, try mem.read32(record));
         try t.expectEqual(boot, try mem.read32(record + 2));
         try t.expectEqual(boot - 1, try mem.read32(record + 4));

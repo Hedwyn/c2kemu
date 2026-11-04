@@ -21,7 +21,8 @@ their main loop and their LED pin changes are reported with cycle count and
 emulated time. Flash, OTP and ROM ignore CPU writes. Other peripherals are plain
 memory.
 
-Device resets (watchdog counter overflow, `SIMRESET` writes) restart execution
+Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
+write, `SIMRESET` writes) restart execution
 from the start address without stopping the run: devices and CPU registers go
 back to their reset state, RAM is kept (a power-on reset clears it), and `RESC`
 holds the reset causes. The number of resets is printed after the run.

@@ -92,8 +92,8 @@ halt is followed by an immediate reset; the counters stay consistent.
 
 `watchdog_reset.gtkw` shows GPIO12 and `watchdog.WDCNTR`, zoomed to about
 4 s (one cycle of the four flash counts). Watchdog resets restart the run
-from 0x80000 with RAM kept; the out-of-window service of even boots does not
-reset the device yet, they end on expiry 839 ms later:
+from 0x80000 with RAM kept. Boot periods: 1.04, 0.60, 1.44 and 1.00 s (LED
+flashes, then 839 ms expiry or 200 ms early service):
 
 ```
 zig-out/bin/c2000_emulator examples/watchdog_reset/watchdog_reset.out \

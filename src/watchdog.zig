@@ -11,12 +11,14 @@
 //! `watchdog.WDCNTR` signal, stamped at the end of the instruction during which
 //! the count happened.
 //!
-//! A counter overflow requests a watchdog reset (WDRS) from the reset controller,
-//! unless SCSR.WDENINT selects the interrupt instead (no interrupt is raised,
-//! the counter wraps around). The reset is immediate, the 512 OSCCLK cycles
-//! reset pulse is not emulated. Writing wrong WDCHK bits to WDCR does not reset
-//! the device. The window (WDWCR), WDOVERRIDE and the watchdog interrupt are
-//! storage only.
+//! The watchdog trips on a counter overflow, on a service (0x55, 0xAA) while
+//! WDCNTR is below the window minimum (WDWCR.MIN), and on a WDCR write with
+//! wrong WDCHK bits while enabled. The first service after a reset is not
+//! window-checked (WDWCR.FIRSTKEY), which lets firmware configure the window
+//! then service before enabling. A trip requests a watchdog reset (WDRS) from
+//! the reset controller, or raises the watchdog interrupt flag when
+//! SCSR.WDENINT selects interrupt mode. The reset is immediate, the 512 OSCCLK
+//! cycles reset pulse is not emulated. WDOVERRIDE is storage only.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -33,9 +35,13 @@ pub const frame_words = 0x2C;
 
 pub const wdcr_wdps = 0x7;
 pub const wdcr_wdchk = 0x38;
+/// Only valid WDCHK value: any other trips the watchdog.
+pub const wdcr_wdchk_valid = 0x28;
 pub const wdcr_wddis = 0x40;
 pub const wdcr_wdpreclkdiv = 0xF00;
 pub const scsr_wdenint = 0x2;
+pub const wdwcr_min = 0xFF;
+pub const wdwcr_firstkey = 0x100;
 pub const wdkey_enable = 0x55;
 pub const wdkey_reset = 0xAA;
 
@@ -48,8 +54,12 @@ pub const Watchdog = struct {
     phase: u64 = 0,
     /// 0x55 was written to WDKEY: the next 0xAA clears the counter.
     key_armed: bool = false,
-    /// Receives watchdog reset requests. Without it, the counter wraps around.
+    /// Receives watchdog reset requests. Without it, trips are ignored and the
+    /// counter wraps around.
     reset_controller: ?*reset_mod.Controller = null,
+    /// Watchdog interrupt (WDINT) raised by a trip in interrupt mode, to be
+    /// taken by the PIE once modelled. Cleared by a device reset.
+    interrupt_pending: bool = false,
     /// Bus counter changes are published on, and the `WDCNTR` signal.
     trace: ?*trace.Bus = null,
     counter_signal: trace.SignalId = 0,
@@ -86,15 +96,45 @@ pub const Watchdog = struct {
     }
 
     pub fn write(self: *Watchdog, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        if (width == .w32) {
+            self.write(offset, value & 0xFFFF, .w16);
+            self.write(offset + 1, value >> 16, .w16);
+            return;
+        }
+        if (offset == Regs.offsetOf("WDCR")) {
+            const was_enabled = self.enabled();
+            self.regs.write(offset, value, width);
+            if (was_enabled and value & wdcr_wdchk != wdcr_wdchk_valid) self.trip();
+            return;
+        }
         self.regs.write(offset, value, width);
         if (offset != Regs.offsetOf("WDKEY")) return;
         switch (value & 0xFF) {
             wdkey_enable => self.key_armed = true,
             wdkey_reset => if (self.key_armed) {
                 self.key_armed = false;
-                self.setCounter(0);
+                self.service();
             },
             else => {},
+        }
+    }
+
+    /// Key sequence completed: trips if the window is still closed, then clears
+    /// the counter.
+    fn service(self: *Watchdog) void {
+        const wdwcr = self.regs.get("WDWCR");
+        self.regs.set("WDWCR", wdwcr | wdwcr_firstkey);
+        const early = self.regs.get("WDCNTR") < wdwcr & wdwcr_min;
+        if (early and wdwcr & wdwcr_firstkey != 0 and self.enabled()) self.trip();
+        self.setCounter(0);
+    }
+
+    /// Watchdog output: reset request, or interrupt when SCSR.WDENINT is set.
+    fn trip(self: *Watchdog) void {
+        if (self.regs.get("SCSR") & scsr_wdenint != 0) {
+            self.interrupt_pending = true;
+        } else if (self.reset_controller) |ctl| {
+            ctl.requestReset(.wdrs);
         }
     }
 
@@ -109,19 +149,18 @@ pub const Watchdog = struct {
         self.phase %= period;
         const counter = self.regs.get("WDCNTR") + counts;
         self.setCounter(@truncate(counter));
-        if (counter > 0xFF and self.regs.get("SCSR") & scsr_wdenint == 0) {
-            if (self.reset_controller) |ctl| ctl.requestReset(.wdrs);
-        }
+        if (counter > 0xFF) self.trip();
     }
 
-    /// Device reset hook: registers back to reset values (watchdog enabled),
-    /// counter cleared.
+    /// Device reset hook: registers back to reset values (watchdog enabled, no
+    /// window), counter and interrupt cleared.
     pub fn reset(self: *Watchdog, kind: mmio.ResetKind) void {
         _ = kind;
         self.setCounter(0);
         self.regs = .init;
         self.phase = 0;
         self.key_armed = false;
+        self.interrupt_pending = false;
     }
 
     pub fn cyclesUntilChange(self: *const Watchdog) u64 {
@@ -246,5 +285,95 @@ test "counter overflow requests a watchdog reset unless WDENINT is set" {
     wd.write(Watchdog.Regs.offsetOf("SCSR"), scsr_wdenint, .w16);
     wd.tick(256 * 128);
     try testing.expectEqual(0, wd.regs.get("WDCNTR"));
+    try testing.expectEqual(null, ctl.request);
+    try testing.expect(wd.interrupt_pending);
+    wd.reset(.warm);
+    try testing.expect(!wd.interrupt_pending);
+}
+
+test "expiry time follows the predivider and prescaler" {
+    const clocks: clk.Clocks = .{ .sysclk_hz = 200_000_000 };
+    var ctl: reset_mod.Controller = .{};
+    var wd: Watchdog = .{ .clocks = &clocks, .reset_controller = &ctl };
+    const wdcr = Watchdog.Regs.offsetOf("WDCR");
+    // (WDCR, cycles to overflow at 200 MHz): 256 counts of 20 * divider cycles.
+    const cases = [_]struct { u32, u64 }{
+        .{ 0x0028, 256 * 20 * 512 },
+        // /4096 predivider, /8 prescaler: 839 ms.
+        .{ 0x0328 | 4, 256 * 20 * 4096 * 8 },
+        // /2 predivider, /1 prescaler.
+        .{ 0x0828 | 1, 256 * 20 * 2 },
+    };
+    for (cases) |case| {
+        wd.reset(.warm);
+        ctl.request = null;
+        wd.write(wdcr, case[0], .w16);
+        try testing.expectEqual(case[1], 256 * wd.cyclesUntilChange());
+        wd.tick(case[1] - 1);
+        try testing.expectEqual(null, ctl.request);
+        wd.tick(1);
+        try testing.expectEqual(.wdrs, ctl.request);
+    }
+}
+
+test "service before the window opens resets, the first one excepted" {
+    const clocks: clk.Clocks = .{};
+    var ctl: reset_mod.Controller = .{};
+    var wd: Watchdog = .{ .clocks = &clocks, .reset_controller = &ctl };
+    const wdkey = Watchdog.Regs.offsetOf("WDKEY");
+    const wdwcr = Watchdog.Regs.offsetOf("WDWCR");
+    wd.write(wdwcr, 0x10, .w16);
+    try testing.expectEqual(0x10, wd.read(wdwcr, .w16));
+    // First service: not checked, sets FIRSTKEY.
+    wd.write(wdkey, wdkey_enable, .w16);
+    wd.write(wdkey, wdkey_reset, .w16);
+    try testing.expectEqual(null, ctl.request);
+    try testing.expectEqual(wdwcr_firstkey | 0x10, wd.read(wdwcr, .w16));
+    // FIRSTKEY is read-only.
+    wd.write(wdwcr, 0x10, .w16);
+    try testing.expectEqual(wdwcr_firstkey | 0x10, wd.read(wdwcr, .w16));
+    // 128 cycles per count: in window at WDCNTR = 0x10.
+    wd.tick(0x10 * 128);
+    wd.write(wdkey, wdkey_enable, .w16);
+    wd.write(wdkey, wdkey_reset, .w16);
+    try testing.expectEqual(null, ctl.request);
+    try testing.expectEqual(0, wd.regs.get("WDCNTR"));
+    // Out of window: immediate reset.
+    wd.tick(0xF * 128);
+    wd.write(wdkey, wdkey_enable, .w16);
+    try testing.expectEqual(null, ctl.request);
+    wd.write(wdkey, wdkey_reset, .w16);
+    try testing.expectEqual(.wdrs, ctl.request);
+
+    // Window disabled by a reset.
+    ctl.request = null;
+    wd.reset(.warm);
+    try testing.expectEqual(0, wd.read(wdwcr, .w16));
+    for (0..2) |_| {
+        wd.write(wdkey, wdkey_enable, .w16);
+        wd.write(wdkey, wdkey_reset, .w16);
+    }
+    try testing.expectEqual(null, ctl.request);
+}
+
+test "wrong WDCHK resets while enabled" {
+    const clocks: clk.Clocks = .{};
+    var ctl: reset_mod.Controller = .{};
+    var wd: Watchdog = .{ .clocks = &clocks, .reset_controller = &ctl };
+    const wdcr = Watchdog.Regs.offsetOf("WDCR");
+    wd.write(wdcr, 0x28 | 2, .w16);
+    try testing.expectEqual(null, ctl.request);
+    wd.write(wdcr, 0x30 | 2, .w16);
+    try testing.expectEqual(.wdrs, ctl.request);
+
+    // Disabled: no reset.
+    ctl.request = null;
+    wd.reset(.warm);
+    wd.write(wdcr, 0x28 | wdcr_wddis, .w16);
+    wd.write(wdcr, wdcr_wddis, .w16);
+    try testing.expectEqual(null, ctl.request);
+    // Re-enabling with wrong bits: was disabled, no reset.
+    wd.write(wdcr, 0, .w16);
+    try testing.expect(wd.enabled());
     try testing.expectEqual(null, ctl.request);
 }
