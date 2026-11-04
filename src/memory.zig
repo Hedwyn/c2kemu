@@ -16,6 +16,9 @@
 //! models write them through `program16`. Other protections (EALLOW, DCSM zones)
 //! are not modelled.
 //!
+//! A device reset (`reset`) brings attached devices back to their reset state;
+//! RAM is only cleared by a power-on reset.
+//!
 //! Devices are not advanced after every instruction: a device state only changes
 //! on its own at the time the device announced, or on an access. CPU cycles are
 //! accumulated until the earliest announced change, and passed on to every device
@@ -272,6 +275,26 @@ pub const Memory = struct {
         self.next_change = next;
     }
 
+    /// Device reset: every attached device back to its reset state, storage of
+    /// peripheral frames without a device back to 0 as after `init`. A power-on
+    /// reset also zeroes RAM; flash, OTP and ROM keep their contents.
+    /// Cycles not yet passed on to devices are dropped.
+    pub fn reset(self: *Memory, kind: mmio.ResetKind) void {
+        for (self.regions) |region| {
+            const cleared = switch (region.kind) {
+                .peripheral => true,
+                .ram => kind == .power_on,
+                .flash, .rom, .otp => false,
+            };
+            if (cleared) @memset(self.words[region.start..region.end()], 0);
+        }
+        self.pending_cycles = 0;
+        for (self.devices.items) |mapping| {
+            if (mapping.device.vtable.reset) |reset_fn| reset_fn(mapping.device.ctx, kind);
+        }
+        self.reschedule();
+    }
+
     /// Device accesses see every device up to date, and may change when the next
     /// device state change is due.
     fn deviceRead(self: *Memory, m: *const Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
@@ -407,4 +430,20 @@ test "CPU writes to flash, OTP and ROM are ignored and counted; programming writ
     try std.testing.expectEqual(3, mem.ignored_writes);
     try mem.write16(0x8000, 1);
     try std.testing.expectEqual(3, mem.ignored_writes);
+}
+
+test "reset: warm keeps RAM, power-on clears it, flash kept, peripheral storage cleared" {
+    var mem = try Memory.init(std.testing.allocator, &f28p65x_cpu1);
+    defer mem.deinit(std.testing.allocator);
+
+    try mem.write16(0xB000, 0x1234);
+    try mem.program16(0x080000, 0x5678);
+    try mem.write16(0x05D300, 0x9ABC);
+    mem.reset(.warm);
+    try std.testing.expectEqual(0x1234, try mem.read16(0xB000));
+    try std.testing.expectEqual(0x5678, try mem.read16(0x080000));
+    try std.testing.expectEqual(0, try mem.read16(0x05D300));
+    mem.reset(.power_on);
+    try std.testing.expectEqual(0, try mem.read16(0xB000));
+    try std.testing.expectEqual(0x5678, try mem.read16(0x080000));
 }

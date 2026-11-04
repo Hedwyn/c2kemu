@@ -52,11 +52,16 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("flash_blink_elf", .{
         .root_source_file = b.path("examples/flash_blink/flash_blink.out"),
     });
+    test_mod.addAnonymousImport("watchdog_reset_elf", .{
+        .root_source_file = b.path("examples/watchdog_reset/watchdog_reset.out"),
+    });
     test_mod.addAnonymousImport("rts_math_elf", .{
         .root_source_file = b.path("examples/rts_math/rts_math.out"),
     });
     const mod_tests = b.addTest(.{ .root_module = test_mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // Always rerun: `zig build test` reports results instead of "cached".
+    run_mod_tests.has_side_effects = true;
 
     // ISA coverage audit over dis2000 listings: `zig build isa-audit -- <listing.dis>...`.
     const decode_mod = b.createModule(.{
@@ -79,6 +84,7 @@ pub fn build(b: *std.Build) void {
 
     const audit_tests = b.addTest(.{ .root_module = audit_mod });
     const run_audit_tests = b.addRunArtifact(audit_tests);
+    run_audit_tests.has_side_effects = true;
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);

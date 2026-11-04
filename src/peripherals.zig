@@ -12,6 +12,7 @@ const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
+const reset = @import("reset.zig");
 const trace = @import("trace.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
 
@@ -22,6 +23,7 @@ pub const Peripherals = struct {
     gpio: gpio.Gpio = .{},
     flash_ctrl: flash.Ctrl = .{},
     flash_ecc: flash.Ecc = .{},
+    reset_controller: reset.Controller = .{},
     // The watchdog and DCCs reference `clocks`, they are created by `attach`.
     watchdog: watchdog.Watchdog = undefined,
     dcc0: dcc.Dcc = undefined,
@@ -29,7 +31,7 @@ pub const Peripherals = struct {
     dcc2: dcc.Dcc = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
-        self.watchdog = .{ .clocks = &self.clocks };
+        self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
         self.dcc0 = .{ .clocks = &self.clocks };
         self.dcc1 = .{ .clocks = &self.clocks };
         self.dcc2 = .{ .clocks = &self.clocks };
@@ -41,14 +43,16 @@ pub const Peripherals = struct {
         try mem.attach(gpa, gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
         try mem.attach(gpa, flash.ctrl_base, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
         try mem.attach(gpa, flash.ecc_base, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
+        try mem.attach(gpa, reset.base, reset.frame_words, mmio.Device.of(reset.Controller, &self.reset_controller));
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
-    /// SYSCLK and the watchdog counter.
+    /// SYSCLK, the watchdog counter and `cpu.reset`.
     pub fn connect(self: *Peripherals, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
         try self.gpio.connect(gpa, bus);
         try self.clocks.connect(gpa, bus);
         try self.watchdog.connect(gpa, bus);
+        try self.reset_controller.connect(gpa, bus);
     }
 };
 
@@ -246,4 +250,119 @@ test "flash_blink: boots from flash, copies its RAM functions, blinks like led_b
     try t.expectEqual(5 * half_period_counts + 22, events[2].cycle - events[1].cycle);
     // No CPU write hit flash.
     try t.expectEqual(0, mem.ignored_writes);
+}
+
+test "device reset: RAM kept by a warm reset, cleared by POR, RESC shows the cause" {
+    const t = std.testing;
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    defer mem.deinit(t.allocator);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, t.allocator);
+    const ram: memory.Address = 0xB000;
+    const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
+    var cpu = Cpu.init(&mem, 0x8000);
+    cpu.reset_controller = &periph.reset_controller;
+    try t.expectEqual(reset.resc_por | reset.resc_xrsn_pin_status, try mem.read32(resc));
+
+    for (0..4) |i| try mem.write16(ram + @as(memory.Address, @intCast(i)), 0xA5A5);
+    try mem.write16(clocks.base + clocks.Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0);
+    try mem.write16(watchdog.base + watchdog.Watchdog.Regs.offsetOf("WDCR"), 0x28 | watchdog.wdcr_wddis);
+    try mem.write32(reset.base + reset.Controller.Regs.offsetOf("RESCCLR"), reset.resc_por);
+    cpu.acc = 0x1234;
+    cpu.pc = 0x8100;
+    try mem.write16(cpu.pc, 0x7700); // NOP
+
+    // SIMRESET.CPU1RSn: applied at the end of the next instruction.
+    try mem.write32(reset.base, reset.simreset_key.value | reset.simreset_cpu1rsn);
+    _ = try cpu.step();
+    try t.expectEqual(0x8000, cpu.pc);
+    try t.expectEqual(0, cpu.acc);
+    try t.expectEqual(0xA5A5, try mem.read16(ram + 3));
+    try t.expectEqual(reset.resc_simreset_cpu1rsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
+    try t.expect(periph.watchdog.enabled());
+    try t.expectEqual(2_500_000, periph.clocks.sysclkHz());
+
+    cpu.reset(.wdrs);
+    try t.expectEqual(0xA5A5, try mem.read16(ram));
+    try t.expectEqual(reset.resc_simreset_cpu1rsn | reset.resc_wdrsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
+
+    cpu.reset(.por);
+    try t.expectEqual(0, try mem.read16(ram));
+    try t.expectEqual(reset.resc_por | reset.resc_xrsn_pin_status, try mem.read32(resc));
+    try t.expectEqual(3, periph.reset_controller.reset_count);
+}
+
+test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("watchdog_reset_elf"));
+    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    cpu.reset_controller = &periph.reset_controller;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    var buffer: [16]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{"cpu.reset"} });
+    try bus.begin(arena);
+
+    // BootRecord: magic, boot_count, wd_reset_count, reset_cause, resc (32-bit), reset_mode.
+    const record: memory.Address = @intCast(elf.findSymbol("boot_record").?.value);
+    const ctl = &periph.reset_controller;
+    const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
+    // Boot n records itself, then the watchdog resets the device: boot 1 after
+    // POR, boot 2 after a watchdog reset. The window
+    // reset of even boots is not emulated: they end on expiry as well.
+    for (1..3) |boot| {
+        // Stops at the first instruction after the reset.
+        while (ctl.reset_count < boot) {
+            _ = try cpu.step();
+            try t.expectEqual(.none, try cpu.runUntil(loader.flash_entry, cpu.cycles + 10_000_000));
+            try t.expect(cpu.cycles < boot * 2 * 200_000_000);
+        }
+        try t.expectEqual(0x57444F47, try mem.read32(record));
+        try t.expectEqual(boot, try mem.read32(record + 2));
+        try t.expectEqual(boot - 1, try mem.read32(record + 4));
+        const cause: u32 = if (boot == 1) reset.resc_por else reset.resc_wdrsn;
+        try t.expectEqual(cause, try mem.read32(record + 6));
+        try t.expectEqual(cause | reset.resc_xrsn_pin_status, try mem.read32(record + 8));
+        // Cleared by the firmware, then set by this reset.
+        try t.expectEqual(reset.resc_wdrsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
+        try t.expectEqual(loader.flash_entry, cpu.pc);
+    }
+    // Pulses: WDRS code during the first instruction after each reset, the last
+    // one still high.
+    const events = ring.readable();
+    try t.expectEqual(3, events.len);
+    for (events, 0..) |event, i| {
+        try t.expectEqual(if (i % 2 == 0) @intFromEnum(reset.Cause.wdrs) else 0, event.value);
+    }
+
+    // POR: the record is cleared with RAM, then restarts from 1, written before
+    // the first LED flash delay.
+    cpu.reset(.por);
+    try t.expectEqual(0, try mem.read32(record + 2));
+    const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
+    const por_cycles = cpu.cycles;
+    while (try mem.read32(record + 2) == 0) {
+        _ = try cpu.step();
+        try t.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 10_000_000));
+        try t.expect(cpu.cycles - por_cycles < 200_000_000);
+    }
+    try t.expectEqual(1, try mem.read32(record + 2));
+    try t.expectEqual(0, try mem.read32(record + 4));
+    try t.expectEqual(reset.resc_por, try mem.read32(record + 6));
 }

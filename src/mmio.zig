@@ -12,6 +12,9 @@
 //! from a static register table, so device models only add the behaviour that is
 //! specific to their peripheral.
 //!
+//! A device reset brings devices back to their reset state: register files to
+//! their reset values, internal state (counters, running measurements) cleared.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
@@ -19,6 +22,10 @@ const std = @import("std");
 
 /// Word offset from the base address of a device.
 pub const Offset = u22;
+
+/// Device reset kinds. Both bring devices back to their reset state; they differ
+/// in what happens to RAM, which only a power-on reset clears.
+pub const ResetKind = enum { power_on, warm };
 
 pub const Width = enum {
     w16,
@@ -56,11 +63,14 @@ pub const Device = struct {
         /// CPU cycles until the device state next changes on its own,
         /// `maxInt(u64)` when it never does. Set along with `tick`.
         cycles_until_change: ?*const fn (ctx: *anyopaque) u64,
+        /// Brings the device back to its reset state. Null for devices without
+        /// state (plain storage behaviour).
+        reset: ?*const fn (ctx: *anyopaque, kind: ResetKind) void,
     };
 
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
-    /// signatures (minus the context), and optionally `tick` along with
-    /// `cyclesUntilChange`, all public.
+    /// signatures (minus the context), optionally `tick` along with
+    /// `cyclesUntilChange`, and `reset`, all public.
     pub fn of(comptime T: type, ptr: *T) Device {
         const gen = struct {
             fn readFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
@@ -83,11 +93,17 @@ pub const Device = struct {
                 return self.cyclesUntilChange();
             }
 
+            fn resetFn(ctx: *anyopaque, kind: ResetKind) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.reset(kind);
+            }
+
             const vtable: VTable = .{
                 .read = readFn,
                 .write = writeFn,
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
                 .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
+                .reset = if (@hasDecl(T, "reset")) resetFn else null,
             };
         };
         return .{ .ctx = ptr, .vtable = &gen.vtable };

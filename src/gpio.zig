@@ -100,6 +100,15 @@ pub const Gpio = struct {
         }
     }
 
+    /// Device reset hook: every pin back to an undriven input, level changes
+    /// reported.
+    pub fn reset(self: *Gpio, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.ctrl = @splat(0);
+        self.latch = @splat(0);
+        for (0..port_count) |port| self.update(port);
+    }
+
     /// Level of GPIO `pin`.
     pub fn pinLevel(self: *const Gpio, pin: u8) bool {
         return self.level[pin / 32] >> @intCast(pin % 32) & 1 != 0;

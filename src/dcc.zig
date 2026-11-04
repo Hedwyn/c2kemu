@@ -86,6 +86,13 @@ pub const Dcc = struct {
         }
     }
 
+    /// Device reset hook: module disabled, measurement dropped.
+    pub fn reset(self: *Dcc, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.regs = .init;
+        self.pending = null;
+    }
+
     pub fn tick(self: *Dcc, cycles: u64) void {
         const m = &(self.pending orelse return);
         if (cycles < m.cycles) {

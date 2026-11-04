@@ -98,6 +98,18 @@ pub const Clocks = struct {
 
     pub fn write(self: *Clocks, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         self.regs.write(offset, value, width);
+        self.update();
+    }
+
+    /// Device reset hook: back to INTOSC2 / 4.
+    pub fn reset(self: *Clocks, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.regs = .init;
+        self.update();
+    }
+
+    /// Derives PLL status and SYSCLK from the registers, reports SYSCLK.
+    fn update(self: *Clocks) void {
         // Immediate lock: LOCKS follows PLLEN.
         const pllen = self.regs.get("SYSPLLCTL1") & syspllctl1_pllen != 0;
         self.regs.set("SYSPLLSTS", if (pllen) syspllsts_locks else 0);

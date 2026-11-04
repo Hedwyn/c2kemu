@@ -9,9 +9,14 @@
 //! prescaler, while the watchdog is enabled; writing 0x55 then 0xAA to WDKEY
 //! clears it. Its changes are published on the trace bus as the 8-bit
 //! `watchdog.WDCNTR` signal, stamped at the end of the instruction during which
-//! the count happened. The watchdog never expires: the counter wraps around, and
-//! writing wrong WDCHK bits to WDCR does not reset the device either. The window
-//! (WDWCR), WDOVERRIDE and the watchdog interrupt are storage only.
+//! the count happened.
+//!
+//! A counter overflow requests a watchdog reset (WDRS) from the reset controller,
+//! unless SCSR.WDENINT selects the interrupt instead (no interrupt is raised,
+//! the counter wraps around). The reset is immediate, the 512 OSCCLK cycles
+//! reset pulse is not emulated. Writing wrong WDCHK bits to WDCR does not reset
+//! the device. The window (WDWCR), WDOVERRIDE and the watchdog interrupt are
+//! storage only.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -21,6 +26,7 @@ const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
 const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
+const reset_mod = @import("reset.zig");
 
 pub const base: memory.Address = 0x007000;
 pub const frame_words = 0x2C;
@@ -29,6 +35,7 @@ pub const wdcr_wdps = 0x7;
 pub const wdcr_wdchk = 0x38;
 pub const wdcr_wddis = 0x40;
 pub const wdcr_wdpreclkdiv = 0xF00;
+pub const scsr_wdenint = 0x2;
 pub const wdkey_enable = 0x55;
 pub const wdkey_reset = 0xAA;
 
@@ -41,6 +48,8 @@ pub const Watchdog = struct {
     phase: u64 = 0,
     /// 0x55 was written to WDKEY: the next 0xAA clears the counter.
     key_armed: bool = false,
+    /// Receives watchdog reset requests. Without it, the counter wraps around.
+    reset_controller: ?*reset_mod.Controller = null,
     /// Bus counter changes are published on, and the `WDCNTR` signal.
     trace: ?*trace.Bus = null,
     counter_signal: trace.SignalId = 0,
@@ -98,7 +107,21 @@ pub const Watchdog = struct {
         if (self.phase < period) return;
         const counts = self.phase / period;
         self.phase %= period;
-        self.setCounter(@truncate(self.regs.get("WDCNTR") +% counts));
+        const counter = self.regs.get("WDCNTR") + counts;
+        self.setCounter(@truncate(counter));
+        if (counter > 0xFF and self.regs.get("SCSR") & scsr_wdenint == 0) {
+            if (self.reset_controller) |ctl| ctl.requestReset(.wdrs);
+        }
+    }
+
+    /// Device reset hook: registers back to reset values (watchdog enabled),
+    /// counter cleared.
+    pub fn reset(self: *Watchdog, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.setCounter(0);
+        self.regs = .init;
+        self.phase = 0;
+        self.key_armed = false;
     }
 
     pub fn cyclesUntilChange(self: *const Watchdog) u64 {
@@ -189,7 +212,7 @@ test "counter runs on WDCLK, is cleared by the key sequence, stops when disabled
     wd.write(wdkey, wdkey_enable, .w16);
     wd.write(wdkey, wdkey_reset, .w16);
     try testing.expectEqual(0, wd.read(wdcntr, .w16));
-    // Wraps around instead of resetting the device.
+    // No reset controller: wraps around.
     wd.tick(257 * 128);
     try testing.expectEqual(1, wd.read(wdcntr, .w16));
     wd.write(Watchdog.Regs.offsetOf("WDCR"), 0x28 | wdcr_wddis, .w16);
@@ -203,4 +226,25 @@ test "counter runs on WDCLK, is cleared by the key sequence, stops when disabled
         try testing.expectEqual(wd.counter_signal, event.signal);
         try testing.expectEqual(value, event.value);
     }
+}
+
+test "counter overflow requests a watchdog reset unless WDENINT is set" {
+    const clocks: clk.Clocks = .{};
+    var ctl: reset_mod.Controller = .{};
+    var wd: Watchdog = .{ .clocks = &clocks, .reset_controller = &ctl };
+    // 128 cycles per count at reset.
+    wd.tick(255 * 128);
+    try testing.expectEqual(255, wd.regs.get("WDCNTR"));
+    try testing.expectEqual(null, ctl.request);
+    wd.tick(128);
+    try testing.expectEqual(.wdrs, ctl.request);
+
+    ctl.request = null;
+    wd.reset(.warm);
+    try testing.expectEqual(0, wd.regs.get("WDCNTR"));
+    try testing.expect(wd.enabled());
+    wd.write(Watchdog.Regs.offsetOf("SCSR"), scsr_wdenint, .w16);
+    wd.tick(256 * 128);
+    try testing.expectEqual(0, wd.regs.get("WDCNTR"));
+    try testing.expectEqual(null, ctl.request);
 }

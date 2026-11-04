@@ -21,6 +21,11 @@ their main loop and their LED pin changes are reported with cycle count and
 emulated time. Flash, OTP and ROM ignore CPU writes. Other peripherals are plain
 memory.
 
+Device resets (watchdog counter overflow, `SIMRESET` writes) restart execution
+from the start address without stopping the run: devices and CPU registers go
+back to their reset state, RAM is kept (a power-on reset clears it), and `RESC`
+holds the reset causes. The number of resets is printed after the run.
+
 ## Requirements
 
 * Zig 0.17.0
@@ -143,6 +148,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `marker.<symbol>` | pulse while executing the first instruction of each `--vcd_mark` symbol |
 | `clocks.sysclk_hz` | SYSCLK frequency (real) |
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
+| `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
 | `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error |
 
 Pins and markers are exported by default. `--vcd_signals` selects signals by

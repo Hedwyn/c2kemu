@@ -45,6 +45,11 @@ pub const Ctrl = struct {
         self.regs.write(offset, value, width);
     }
 
+    pub fn reset(self: *Ctrl, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.regs = .init;
+    }
+
     pub fn waitStates(self: *const Ctrl) u4 {
         return @truncate((self.regs.get("FRDCNTL") & frdcntl_rwait) >> 8);
     }
@@ -74,6 +79,11 @@ pub const Ecc = struct {
 
     pub fn write(self: *Ecc, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         self.regs.write(offset, value, width);
+    }
+
+    pub fn reset(self: *Ecc, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.regs = .init;
     }
 
     /// ECC is enabled while ENABLE holds the key; any other value disables it.

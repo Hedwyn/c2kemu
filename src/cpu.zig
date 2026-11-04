@@ -19,6 +19,7 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 const decode_mod = @import("decode.zig");
+const reset_mod = @import("reset.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -122,6 +123,11 @@ const Width = enum { w16, w32 };
 
 pub const Cpu = struct {
     mem: *Memory,
+    /// Where execution starts after a device reset.
+    entry: Address,
+    /// Source of device reset requests, polled after every instruction. Without
+    /// it, resets only happen through `reset`.
+    reset_controller: ?*reset_mod.Controller = null,
 
     acc: u32 = 0,
     p: u32 = 0,
@@ -158,7 +164,25 @@ pub const Cpu = struct {
     /// CPU in its reset state (register values from the C28x reference), about
     /// to execute from `entry`.
     pub fn init(mem: *Memory, entry: Address) Cpu {
-        return .{ .mem = mem, .pc = entry };
+        return .{ .mem = mem, .entry = entry, .pc = entry };
+    }
+
+    /// Device reset: memory and devices reset for the kind of `cause` (see
+    /// `Memory.reset`), the cause recorded by the reset controller, CPU
+    /// registers back to their reset state and execution restarting from
+    /// `entry`. The cycle count goes on.
+    pub fn reset(self: *Cpu, cause: reset_mod.Cause) void {
+        // Recorded first: the controller's `cpu.reset` pulse is scheduled by
+        // the memory reset.
+        if (self.reset_controller) |ctl| ctl.record(cause);
+        self.mem.reset(cause.kind());
+        self.* = .{
+            .mem = self.mem,
+            .entry = self.entry,
+            .reset_controller = self.reset_controller,
+            .pc = self.entry,
+            .cycles = self.cycles,
+        };
     }
 
     // Register halves.
@@ -550,6 +574,7 @@ pub const Cpu = struct {
         }
         self.cycles += spent;
         self.mem.advance(spent);
+        if (self.reset_controller) |ctl| if (ctl.request) |cause| self.reset(cause);
         return outcome.event;
     }
 
