@@ -36,7 +36,14 @@ holds the reset causes. The number of resets is printed after the run.
 ```
 zig build          # produces zig-out/bin/c2000_emulator
 zig build test
+zig build bench    # throughput on the example images, release build
 ```
+
+`zig build bench` runs each example for 2 s of emulated time and reports
+executed instructions, emulated MIPS and speed relative to real time
+(`zig build bench -- [--cycles <n>] <image.out>...` for other images). On a
+recent x86-64 desktop, busy-wait and FPU code runs at about 80 MIPS (real
+time at 200 MHz), firmware polling a peripheral register at about 50 MIPS.
 
 ## Run the example
 
@@ -51,8 +58,12 @@ zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
 ```
 
 The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
-at 200 MHz) or on an `ESTOP0`. `--stop_at <symbol>` stops it when execution
-reaches that symbol instead, e.g. `--stop_at main`. `--log_pins` prints GPIO
+at 200 MHz; 0 for no limit), after an emulated time (`--max_time`, e.g. `10s`,
+`250ms`; no cycle budget then unless given), on an `ESTOP0`, or on Ctrl-C,
+which finalizes exports before exiting (a second Ctrl-C kills the process).
+`--stop_at <symbol>` stops it when execution reaches that symbol, e.g.
+`--stop_at main`. `--stats` prints the executed instructions and the emulation
+speed at the end. `--log_pins` prints GPIO
 pin changes as they happen, with the cycle count and the emulated time. Time
 follows SYSCLK as firmware reconfigures it (2.5 MHz out of reset, 200 MHz for
 `led_blink` once the PLL is set up), in picoseconds.
@@ -79,7 +90,7 @@ cycle         4398 0.000630230002 s: GPIO12 = 1
 cycle    100004444 0.500630460002 s: GPIO12 = 0
 cycle    200004490 1.000630690002 s: GPIO12 = 1
 cycle    300004536 1.500630920002 s: GPIO12 = 0
-stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (none)
+stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
 ```
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.
@@ -118,7 +129,7 @@ cycle         4383 0.000898285002 s: GPIO12 = 0
 cycle    100004405 0.500898395002 s: GPIO12 = 1
 cycle    200004427 1.000898505002 s: GPIO12 = 0
 cycle    300004449 1.500898615002 s: GPIO12 = 1
-stopped at 0x00c091 after 400000000 cycles, 2.000876370002 s (none)
+stopped at 0x00c091 after 400000000 cycles, 2.000876370002 s (cycle_budget)
 ```
 
 Sections are listed at their run address: `.TI.ramfunc` runs from RAMD0 but is
@@ -150,7 +161,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `clocks.sysclk_hz` | SYSCLK frequency (real) |
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
 | `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
-| `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error |
+| `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error, 5 = `--max_time`, 6 = Ctrl-C |
 
 Pins and markers are exported by default. `--vcd_signals` selects signals by
 comma-separated globs instead (`*` and `?`, matched against the name, or against
@@ -179,13 +190,13 @@ debug build runs too slowly to follow:
 
 ```
 zig build -Doptimize=ReleaseFast
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_cycles 4000000000 \
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
     --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
     --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
 ```
 
-`--max_cycles 4000000000` is 20 s of emulated time at 200 MHz, about 25 s of
-wall-clock time; the default budget (2 s) ends before GTKWave is up. The
+`--max_time 20s` takes about 25 s of wall-clock time; the default budget (2 s)
+ends before GTKWave is up. The
 emulator's own text output goes to stderr since the VCD takes stdout.
 
 `examples/led_blink/led_blink.gtkw` is a GTKWave save file that adds GPIO12 and
@@ -199,7 +210,7 @@ The same with a named pipe, emulator and viewer in separate terminals:
 ```
 mkfifo /tmp/blink.fifo
 shmidcat /tmp/blink.fifo | gtkwave -v -I examples/led_blink/led_blink.gtkw
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_cycles 4000000000 \
+zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
     --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin --export vcd:/tmp/blink.fifo
 ```
 

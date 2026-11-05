@@ -82,6 +82,15 @@ pub const CpuTimer = struct {
         return self.regs.read(offset, width);
     }
 
+    /// TIM and the prescale counter are computed from elapsed time; TCR and PRD
+    /// only change on writes and when TIF sets.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        return switch (offset) {
+            Regs.offsetOf("TIM"), Regs.offsetOf("TIM") + 1, Regs.offsetOf("TPR"), Regs.offsetOf("TPRH") => true,
+            else => false,
+        };
+    }
+
     pub fn write(self: *CpuTimer, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         if (width == .w32 and offset == Regs.offsetOf("TCR")) {
             self.write(offset, value & 0xFFFF, .w16);
@@ -100,10 +109,19 @@ pub const CpuTimer = struct {
 
     pub fn tick(self: *CpuTimer, cycles: u64) void {
         const rate = self.clockRate() orelse return;
-        self.phase += @as(u128, cycles) * rate.num;
-        const timer_clocks = self.phase / rate.den;
-        self.phase %= rate.den;
-        if (timer_clocks != 0) self.countDown(@intCast(timer_clocks));
+        var timer_clocks: u64 = undefined;
+        if (rate.num == 1) {
+            // SYSCLK source, the common case: `den` is a power of two, no
+            // division.
+            const total = @as(u64, @intCast(self.phase)) + cycles;
+            timer_clocks = total >> @intCast(@ctz(rate.den));
+            self.phase = total & (rate.den - 1);
+        } else {
+            self.phase += @as(u128, cycles) * rate.num;
+            timer_clocks = @intCast(self.phase / rate.den);
+            self.phase %= rate.den;
+        }
+        if (timer_clocks != 0) self.countDown(timer_clocks);
     }
 
     /// Cycles until TIF sets. Once set, nothing changes on its own: TIM is only
@@ -113,6 +131,10 @@ pub const CpuTimer = struct {
         const rate = self.clockRate() orelse return std.math.maxInt(u64);
         const steps: u128 = self.stepsToZero();
         const timer_clocks = @as(u128, self.prescaleCounter()) + 1 + (steps - 1) * (@as(u128, self.divideDown()) + 1);
+        if (rate.num == 1) {
+            // SYSCLK source: at most 2^52 cycles, no 128-bit arithmetic.
+            return @as(u64, @intCast(timer_clocks)) * rate.den - @as(u64, @intCast(self.phase));
+        }
         const cycles = std.math.divCeil(u128, timer_clocks * rate.den - self.phase, rate.num) catch unreachable;
         return std.math.cast(u64, cycles) orelse std.math.maxInt(u64);
     }
@@ -166,6 +188,12 @@ pub const CpuTimer = struct {
         }
         const divider = @as(u64, self.divideDown()) + 1;
         const after_first = timer_clocks - psc - 1;
+        if (divider == 1) {
+            // No prescaling, the common case: no division.
+            if (psc != 0) self.setPrescaleCounter(0);
+            self.decrement(1 + after_first);
+            return;
+        }
         self.setPrescaleCounter(@intCast(divider - 1 - after_first % divider));
         self.decrement(1 + after_first / divider);
     }

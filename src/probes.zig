@@ -27,6 +27,10 @@ pub const StopReason = enum(u3) {
     stop_address = 3,
     /// Emulation error (unknown opcode, unmapped access).
     fault = 4,
+    /// Emulated time limit reached.
+    time_limit = 5,
+    /// Stopped by the user (Ctrl-C).
+    interrupted = 6,
 };
 
 pub const RunState = struct {

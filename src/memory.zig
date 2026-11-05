@@ -162,6 +162,11 @@ pub const Mapping = struct {
     /// Length in 16-bit words.
     len: u23,
     device: mmio.Device,
+    /// `Memory.elapsed` when the device was last advanced.
+    synced_at: u64 = 0,
+    /// `Memory.elapsed` at the device's next state change, `maxInt(u64)` when
+    /// none is expected.
+    due_at: u64 = std.math.maxInt(u64),
 
     pub fn contains(self: Mapping, addr: Address) bool {
         return addr >= self.start and addr - self.start < self.len;
@@ -180,10 +185,10 @@ pub const Memory = struct {
     devices: std.ArrayList(Mapping),
     /// Device index for each page, `no_device` or `multi_device`.
     page_device: *[page_count]u8,
-    /// CPU cycles elapsed since devices were last advanced.
-    pending_cycles: u64 = 0,
-    /// CPU cycles from the last device advance until the next device state change.
-    next_change: u64 = 0,
+    /// CPU cycles accounted for by `advance` since `init`.
+    elapsed: u64 = 0,
+    /// Earliest `Mapping.due_at`: when devices must next be advanced.
+    next_change_at: u64 = 0,
     /// CPU writes to flash, OTP or ROM, ignored.
     ignored_writes: u32 = 0,
     /// Bus ignored writes are reported on, and their signals.
@@ -233,7 +238,7 @@ pub const Memory = struct {
         std.debug.assert(start % 2 == 0 and len % 2 == 0 and len > 0);
         const region = self.regionAt(start) orelse return error.UnmappedAddress;
         if (@as(u23, start) + len > region.end()) return error.UnmappedAddress;
-        const mapping: Mapping = .{ .start = start, .len = len, .device = device };
+        const mapping: Mapping = .{ .start = start, .len = len, .device = device, .synced_at = self.elapsed };
         for (self.devices.items) |other| {
             if (start < @as(u23, other.start) + other.len and other.start < @as(u23, start) + len)
                 return error.DeviceOverlap;
@@ -252,27 +257,37 @@ pub const Memory = struct {
     /// Accounts for `cycles` CPU cycles, spent by the last instruction. Devices
     /// are advanced once a device state change is due.
     pub fn advance(self: *Memory, cycles: u64) void {
-        self.pending_cycles += cycles;
-        if (self.pending_cycles >= self.next_change) self.syncDevices();
+        self.elapsed += cycles;
+        if (self.elapsed >= self.next_change_at) self.syncDevices();
     }
 
-    /// Advances every device by the pending cycles, then finds out when the next
+    /// Advances every device up to `elapsed`, then finds out when the next
     /// device state change is due.
     fn syncDevices(self: *Memory) void {
-        const cycles = self.pending_cycles;
-        self.pending_cycles = 0;
-        if (cycles != 0) for (self.devices.items) |mapping| {
-            if (mapping.device.vtable.tick) |tick| tick(mapping.device.ctx, cycles);
-        };
-        self.reschedule();
+        @branchHint(.cold);
+        for (self.devices.items) |*mapping| self.syncDevice(mapping);
+        for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
+        self.updateNextChange();
     }
 
-    fn reschedule(self: *Memory) void {
+    /// Advances one device up to `elapsed`. Devices are advanced separately:
+    /// those not due yet do not change state, so they can be left behind.
+    fn syncDevice(self: *Memory, mapping: *Mapping) void {
+        const cycles = self.elapsed - mapping.synced_at;
+        mapping.synced_at = self.elapsed;
+        if (cycles == 0) return;
+        if (mapping.device.vtable.tick) |tick| tick(mapping.device.ctx, cycles);
+    }
+
+    fn scheduleDevice(mapping: *Mapping, now: u64) void {
+        const until = mapping.device.vtable.cycles_until_change orelse return;
+        mapping.due_at = now +| until(mapping.device.ctx);
+    }
+
+    fn updateNextChange(self: *Memory) void {
         var next: u64 = std.math.maxInt(u64);
-        for (self.devices.items) |mapping| {
-            if (mapping.device.vtable.cycles_until_change) |until| next = @min(next, until(mapping.device.ctx));
-        }
-        self.next_change = next;
+        for (self.devices.items) |mapping| next = @min(next, mapping.due_at);
+        self.next_change_at = next;
     }
 
     /// Device reset: every attached device back to its reset state, storage of
@@ -288,25 +303,39 @@ pub const Memory = struct {
             };
             if (cleared) @memset(self.words[region.start..region.end()], 0);
         }
-        self.pending_cycles = 0;
-        for (self.devices.items) |mapping| {
+        for (self.devices.items) |*mapping| {
+            mapping.synced_at = self.elapsed;
             if (mapping.device.vtable.reset) |reset_fn| reset_fn(mapping.device.ctx, kind);
         }
-        self.reschedule();
+        for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
+        self.updateNextChange();
     }
 
-    /// Device accesses see every device up to date, and may change when the next
-    /// device state change is due.
-    fn deviceRead(self: *Memory, m: *const Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
-        self.syncDevices();
-        defer self.reschedule();
+    /// Reads see the device up to date, unless the device reports the register
+    /// read does not need it. They only affect the device read, which is
+    /// rescheduled alone: the hot path of firmware polling a status register.
+    fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
+        @branchHint(.cold);
+        if (m.device.vtable.read_needs_sync) |needs_sync| {
+            if (!needs_sync(offset)) return m.device.read(offset, width);
+        }
+        self.syncDevice(m);
+        defer {
+            scheduleDevice(m, self.elapsed);
+            self.updateNextChange();
+        }
         return m.device.read(offset, width);
     }
 
+    /// Writes see every device up to date: a write may reconfigure other
+    /// devices (e.g. clock settings, registers forwarded to another device), so
+    /// all of them are rescheduled.
     fn deviceWrite(self: *Memory, m: *const Mapping, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        @branchHint(.cold);
         self.syncDevices();
         m.device.write(offset, value, width);
-        self.reschedule();
+        for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
+        self.updateNextChange();
     }
 
     /// Registers `memory.ignored_write_addr` and `memory.ignored_writes` on `bus`
@@ -323,7 +352,7 @@ pub const Memory = struct {
         return &self.regions[index];
     }
 
-    pub fn deviceAt(self: *const Memory, addr: Address) ?*const Mapping {
+    pub fn deviceAt(self: *const Memory, addr: Address) ?*Mapping {
         const index = self.page_device[addr / page_words];
         if (index == no_device) return null;
         if (index != multi_device) {
@@ -358,6 +387,17 @@ pub const Memory = struct {
     pub fn program16(self: *Memory, addr: Address, value: u16) Error!void {
         try self.check(addr);
         self.words[addr] = value;
+    }
+
+    /// Instruction fetch: the word at `addr` and the next one, read as by
+    /// `read16`, the next one 0 when unmapped (one-word instructions may end a
+    /// region). Code in plain memory skips the device lookup.
+    pub fn fetch(self: *Memory, addr: Address) Error![2]u16 {
+        const page = addr / page_words;
+        const next = addr +% 1;
+        if (self.page_device[page] == no_device and self.page_region[page] != no_region and next / page_words == page)
+            return .{ self.words[addr], self.words[next] };
+        return .{ try self.read16(addr), self.read16(next) catch 0 };
     }
 
     pub fn read16(self: *Memory, addr: Address) Error!u16 {

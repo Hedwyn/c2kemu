@@ -85,6 +85,28 @@ pub fn build(b: *std.Build) void {
     audit_cmd.addPassthruArgs();
     audit_step.dependOn(&audit_cmd.step);
 
+    // Throughput benchmark, always optimized: `zig build bench [-- [--cycles <n>] <image.out>...]`.
+    const bench_lib = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const bench_exe = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "c2000_emulator", .module = bench_lib }},
+        }),
+    });
+    const bench_step = b.step("bench", "Report emulator throughput (MIPS) on the example images");
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_cmd.setCwd(b.path("."));
+    bench_cmd.has_side_effects = true;
+    bench_cmd.addPassthruArgs();
+    bench_step.dependOn(&bench_cmd.step);
+
     const audit_tests = b.addTest(.{ .root_module = audit_mod });
     const run_audit_tests = b.addRunArtifact(audit_tests);
     run_audit_tests.has_side_effects = true;

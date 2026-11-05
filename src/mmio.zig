@@ -63,6 +63,13 @@ pub const Device = struct {
         /// CPU cycles until the device state next changes on its own,
         /// `maxInt(u64)` when it never does. Set along with `tick`.
         cycles_until_change: ?*const fn (ctx: *anyopaque) u64,
+        /// Whether a read at `offset` must see the device advanced first. Null
+        /// when every read does. Registers only changing at the times reported
+        /// by `cycles_until_change` (e.g. flags), as opposed to values computed
+        /// from elapsed time (e.g. counters), can be read without advancing the
+        /// device, which keeps status polling cheap. Reads skipping the advance
+        /// must not change the device state.
+        read_needs_sync: ?*const fn (offset: Offset) bool,
         /// Brings the device back to its reset state. Null for devices without
         /// state (plain storage behaviour).
         reset: ?*const fn (ctx: *anyopaque, kind: ResetKind) void,
@@ -70,7 +77,8 @@ pub const Device = struct {
 
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
     /// signatures (minus the context), optionally `tick` along with
-    /// `cyclesUntilChange`, and `reset`, all public.
+    /// `cyclesUntilChange` and `readNeedsSync` (`fn (Offset) bool`), and `reset`,
+    /// all public.
     pub fn of(comptime T: type, ptr: *T) Device {
         const gen = struct {
             fn readFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
@@ -103,6 +111,7 @@ pub const Device = struct {
                 .write = writeFn,
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
                 .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
+                .read_needs_sync = if (@hasDecl(T, "readNeedsSync")) T.readNeedsSync else null,
                 .reset = if (@hasDecl(T, "reset")) resetFn else null,
             };
         };
@@ -435,6 +444,62 @@ test "devices advance with CPU cycles" {
     try b.mem.write16(test_base + 2, TestDevice.cmd_start);
     b.mem.advance(TestDevice.delay - 1);
     try testing.expectEqual(0, try b.mem.read16(test_base + 1) & TestDevice.status_done);
+    b.mem.advance(1);
+    try testing.expectEqual(TestDevice.status_done, try b.mem.read16(test_base + 1) & TestDevice.status_done);
+}
+
+/// Elapsed-cycle counter (offset 0, computed on advance) and a flag (offset 1)
+/// set after `flag_at` cycles: only the counter needs the device advanced.
+const LazyDevice = struct {
+    count: u32 = 0,
+    flag: bool = false,
+    tick_count: u32 = 0,
+
+    const flag_at = 50;
+
+    pub fn read(self: *LazyDevice, offset: Offset, width: Width) u32 {
+        _ = width;
+        return if (offset == 0) self.count else @intFromBool(self.flag);
+    }
+
+    pub fn write(self: *LazyDevice, offset: Offset, value: u32, width: Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    pub fn tick(self: *LazyDevice, cycles: u64) void {
+        self.tick_count += 1;
+        self.count += @intCast(cycles);
+        if (self.count >= flag_at) self.flag = true;
+    }
+
+    pub fn cyclesUntilChange(self: *const LazyDevice) u64 {
+        return if (self.flag) std.math.maxInt(u64) else flag_at - self.count;
+    }
+
+    pub fn readNeedsSync(offset: Offset) bool {
+        return offset == 0;
+    }
+};
+
+test "reads advance the device only when it needs it, flags still set on time" {
+    var b: TestBench = undefined;
+    try b.init();
+    defer b.deinit();
+    var lazy: LazyDevice = .{};
+    try b.mem.attach(testing.allocator, test_base + 8, 2, Device.of(LazyDevice, &lazy));
+    try b.mem.write16(test_base + 2, TestDevice.cmd_start);
+    const ticks = lazy.tick_count;
+
+    b.mem.advance(10);
+    try testing.expectEqual(0, try b.mem.read16(test_base + 9));
+    try testing.expectEqual(ticks, lazy.tick_count);
+    try testing.expectEqual(10, try b.mem.read16(test_base + 8));
+    try testing.expectEqual(ticks + 1, lazy.tick_count);
+    // Advancing one device leaves the other one's schedule as it was.
+    b.mem.advance(TestDevice.delay - 10 - 1);
+    try testing.expectEqual(0, try b.mem.read16(test_base + 1) & TestDevice.status_done);
+    try testing.expectEqual(1, try b.mem.read16(test_base + 9));
+    try testing.expectEqual(TestDevice.delay - 1, try b.mem.read16(test_base + 8));
     b.mem.advance(1);
     try testing.expectEqual(TestDevice.status_done, try b.mem.read16(test_base + 1) & TestDevice.status_done);
 }

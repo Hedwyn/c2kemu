@@ -42,6 +42,17 @@ pub const TimeBase = struct {
         return self.start_ps + @as(u64, @intCast(elapsed));
     }
 
+    /// First cycle count at or after time `ps`, assuming SYSCLK keeps its
+    /// current frequency; the current cycle count when `ps` is already past,
+    /// `maxInt(u64)` while SYSCLK is stopped.
+    pub fn cycleAt(self: *const TimeBase, ps: u64) u64 {
+        const now = self.cycles.*;
+        if (ps <= self.psAt(now)) return now;
+        if (self.hz == 0) return std.math.maxInt(u64);
+        const elapsed = std.math.divCeil(u128, @as(u128, ps - self.start_ps) * self.hz, ps_per_s) catch unreachable;
+        return std.math.cast(u64, self.start_cycle + elapsed) orelse std.math.maxInt(u64);
+    }
+
     /// Current time.
     pub fn nowPs(self: *const TimeBase) u64 {
         return self.psAt(self.cycles.*);
@@ -62,6 +73,36 @@ pub const TimeBase = struct {
 /// Formats a time in picoseconds as seconds with picosecond digits.
 pub fn formatSeconds(ps: u64, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print("{d}.{d:0>12} s", .{ ps / ps_per_s, ps % ps_per_s });
+}
+
+/// Parses a duration with a unit, `s`, `ms`, `us` or `ns` (e.g. `10s`,
+/// `2.5ms`), into picoseconds.
+pub fn parseDuration(text: []const u8) error{InvalidDuration}!u64 {
+    const units = [_]struct { suffix: []const u8, ps: u64 }{
+        .{ .suffix = "ms", .ps = 1_000_000_000 },
+        .{ .suffix = "us", .ps = 1_000_000 },
+        .{ .suffix = "ns", .ps = 1_000 },
+        .{ .suffix = "s", .ps = ps_per_s },
+    };
+    for (units) |unit| {
+        if (!std.mem.endsWith(u8, text, unit.suffix)) continue;
+        const number = text[0 .. text.len - unit.suffix.len];
+        const dot = std.mem.indexOfScalar(u8, number, '.') orelse number.len;
+        if (dot == 0) return error.InvalidDuration;
+        const whole = std.fmt.parseUnsigned(u64, number[0..dot], 10) catch return error.InvalidDuration;
+        var ps = std.math.mul(u64, whole, unit.ps) catch return error.InvalidDuration;
+        if (dot == number.len) return ps;
+        var digit_ps = unit.ps;
+        for (number[dot + 1 ..]) |char| {
+            // Below the picosecond.
+            if (digit_ps % 10 != 0) return error.InvalidDuration;
+            digit_ps /= 10;
+            const digit = std.fmt.charToDigit(char, 10) catch return error.InvalidDuration;
+            ps = std.math.add(u64, ps, digit * digit_ps) catch return error.InvalidDuration;
+        }
+        return ps;
+    }
+    return error.InvalidDuration;
 }
 
 const testing = std.testing;
@@ -98,4 +139,33 @@ test "seconds format" {
     var writer: std.Io.Writer = .fixed(&text);
     try formatSeconds(500_000_230_000, &writer);
     try testing.expectEqualStrings("0.500000230000 s", writer.buffered());
+}
+
+test "cycle at a given time" {
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, 10_000_000);
+    cycles = 1_000;
+    time.setFrequency(200_000_000);
+    // 100 us at 10 MHz, then 5 ns per cycle.
+    try testing.expectEqual(1_000, time.cycleAt(0));
+    try testing.expectEqual(1_000, time.cycleAt(100_000_000));
+    try testing.expectEqual(1_001, time.cycleAt(100_005_000));
+    try testing.expectEqual(1_002, time.cycleAt(100_005_001));
+    try testing.expectEqual(1_000 + 200_000_000, time.cycleAt(ps_per_s + 100_000_000));
+    time.setFrequency(0);
+    try testing.expectEqual(std.math.maxInt(u64), time.cycleAt(ps_per_s));
+}
+
+test "duration parsing" {
+    try testing.expectEqual(10 * ps_per_s, try parseDuration("10s"));
+    try testing.expectEqual(2_500_000_000, try parseDuration("2.5ms"));
+    try testing.expectEqual(100_000_000, try parseDuration("100us"));
+    try testing.expectEqual(20_000, try parseDuration("20ns"));
+    try testing.expectEqual(1, try parseDuration("0.001ns"));
+    try testing.expectError(error.InvalidDuration, parseDuration("0.0001ns"));
+    try testing.expectError(error.InvalidDuration, parseDuration("10"));
+    try testing.expectError(error.InvalidDuration, parseDuration("s"));
+    try testing.expectError(error.InvalidDuration, parseDuration(".5s"));
+    try testing.expectError(error.InvalidDuration, parseDuration("1.x s"));
+    try testing.expectError(error.InvalidDuration, parseDuration("99999999999s"));
 }

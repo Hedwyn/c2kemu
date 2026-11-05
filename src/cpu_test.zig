@@ -298,6 +298,19 @@ test "rts_math results match the host computations" {
 
 // ACC arithmetic.
 
+test "code rewritten at the same address runs the new instruction" {
+    // ADDB ACC,#1, then rewritten as SUBB ACC,#1: the decode cache must miss.
+    var b = try Bench.init(&.{0x0901});
+    defer b.deinit();
+    try b.exec(1, 1);
+    try t.expectEqual(1, b.cpu.acc);
+    try b.mem.write16(code_base, 0x1901);
+    b.cpu.pc = code_base;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    try t.expectEqual(2, b.cpu.instructions);
+}
+
 test "ADD ACC,#16bit<<#0..15" {
     // ADD ACC,#3<<10 ; ADD ACC,#0xFFFF<<8
     var b = try Bench.init(&.{ 0xFF1A, 0x0003, 0xFF18, 0xFFFF });

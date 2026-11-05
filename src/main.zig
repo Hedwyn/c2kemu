@@ -1,8 +1,9 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
 //! memory, prints its sections and global symbols, then runs it from its entry
 //! point (flash entry 0x80000 for flash images, as after a device reset, or the
-//! ELF entry point, as after a debugger load) until a cycle budget is spent, an
-//! `ESTOP0` is hit, or optionally a given symbol is reached. Device resets
+//! ELF entry point, as after a debugger load) until a cycle budget or emulated
+//! time limit is spent, an `ESTOP0` is hit, optionally a given symbol is
+//! reached, or Ctrl-C is pressed (exports are then finalized). Device resets
 //! (watchdog, simulated resets) restart execution from that entry point without
 //! stopping the run. GPIO pin changes can be printed as they happen, with their
 //! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
@@ -14,12 +15,14 @@
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const easycli = @import("parser");
 const emu = @import("c2000_emulator");
 
-/// Default cycle budget for the run: 2 s of emulated time at 200 MHz.
+/// Cycle budget for the run without `--max_cycles` nor `--max_time`: 2 s of
+/// emulated time at 200 MHz.
 const default_max_cycles: u64 = 400_000_000;
 
 /// The run is split in chunks of this many cycles; trace output is written
@@ -35,7 +38,8 @@ const Args = struct {
 };
 
 const Options = struct {
-    max_cycles: u64 = default_max_cycles,
+    max_cycles: ?u64 = null,
+    max_time: ?[]const u8 = null,
     boot: emu.loader.Boot = .auto,
     stop_at: ?[]const u8 = null,
     log_pins: bool = false,
@@ -44,6 +48,7 @@ const Options = struct {
     vcd_signals: ?[]const u8 = null,
     vcd_mark: ?[]const u8 = null,
     flush_ms: u32 = 50,
+    stats: bool = false,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -51,7 +56,8 @@ const arg_doc = [_]easycli.ArgInfo{
 };
 
 const opt_doc = [_]easycli.OptionInfo{
-    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles" },
+    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time)" },
+    .{ .name = "max_time", .help = "Stops the run after this much emulated time, e.g. 10s, 250ms, 50us" },
     .{ .name = "boot", .help = "Start address: flash (0x80000, device reset), elf (ELF entry point, debugger load), auto (flash when the image programs 0x80000)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
@@ -60,6 +66,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: gpio.*,marker.*)" },
     .{ .name = "vcd_mark", .help = "Symbols pulsing a marker.<symbol> signal when execution reaches them, comma-separated" },
     .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
+    .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -87,7 +94,14 @@ pub fn main(init: std.process.Init) !void {
     const parsed = try Parser.runStandaloneWithOptions(io, &arg_it, if (exports_to_stdout) out else null);
     try out.flush();
     const params = parsed orelse return;
-    const max_cycles = params.options.max_cycles;
+    const max_time_ps = if (params.options.max_time) |text| emu.timebase.parseDuration(text) catch {
+        try out.print("invalid --max_time {s}: expected a number with a unit, s, ms, us or ns (e.g. 10s)\n", .{text});
+        try out.flush();
+        return;
+    } else null;
+    const max_cycles: ?u64 = if (params.options.max_cycles) |count|
+        (if (count == 0) null else count)
+    else if (max_time_ps == null) default_max_cycles else null;
     const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
@@ -179,22 +193,30 @@ pub fn main(init: std.process.Init) !void {
         .backends = backends,
         .export_specs = export_specs,
     };
-    const event = run.slices(max_cycles, stop_at) catch |err| {
+    catchInterrupt();
+    const wall_start = Io.Clock.awake.now(io);
+    const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         return err;
     };
-    run_state.stop(if (event == .software_breakpoint)
-        .software_breakpoint
-    else if (cpu.pc == stop_at)
-        .stop_address
-    else
-        .cycle_budget);
+    const wall_ns = wall_start.untilNow(io, .awake).toNanoseconds();
+    run_state.stop(reason);
     for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
-    try out.print(" ({t})\n", .{event});
+    try out.print(" ({t})\n", .{reason});
+    if (params.options.stats) {
+        const wall_s = @as(f64, @floatFromInt(@max(wall_ns, 1))) / 1e9;
+        const emulated_s = @as(f64, @floatFromInt(time.nowPs())) / 1e12;
+        try out.print("{d} instructions in {d:.3} s: {d:.1} MIPS, {d:.2}x real time\n", .{
+            cpu.instructions,
+            wall_s,
+            @as(f64, @floatFromInt(cpu.instructions)) / wall_s / 1e6,
+            emulated_s / wall_s,
+        });
+    }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
@@ -214,22 +236,41 @@ const Run = struct {
     /// Spec of each backend, for notices.
     export_specs: []const emu.data_backends.Spec,
 
-    fn slices(self: Run, max_cycles: u64, stop_at: ?emu.memory.Address) !emu.cpu.Event {
+    /// When the run stops. Null limits are unlimited.
+    const Limits = struct {
+        cycles: ?u64,
+        /// Emulated time, in picoseconds.
+        time_ps: ?u64,
+        stop_at: ?emu.memory.Address,
+    };
+
+    /// Runs until a limit is reached, the CPU stops on its own or the user
+    /// interrupts the run. Limits are checked between instructions, Ctrl-C
+    /// between slices.
+    fn slices(self: Run, limits: Limits) !emu.probes.StopReason {
         const cpu = self.cpu;
-        var event: emu.cpu.Event = .none;
-        while (cpu.cycles < max_cycles) {
-            const slice_end = @min(cpu.cycles + slice_cycles, max_cycles);
-            if (self.markers) |markers| {
-                event = try markers.run(cpu, slice_end, stop_at);
-            } else {
-                event = if (stop_at) |target| try cpu.runUntil(target, slice_end) else try cpu.run(slice_end);
-            }
+        const reason: emu.probes.StopReason = while (true) {
+            if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
+            if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
+            if (interrupt_requested.load(.monotonic)) break .interrupted;
+            var slice_end = cpu.cycles +| slice_cycles;
+            if (limits.cycles) |max| slice_end = @min(slice_end, max);
+            // Exact unless SYSCLK changes within the slice: the time limit is
+            // then checked again after it.
+            if (limits.time_ps) |max| slice_end = @min(slice_end, self.time.cycleAt(max));
+            const event = if (self.markers) |markers|
+                try markers.run(cpu, slice_end, limits.stop_at)
+            else if (limits.stop_at) |target|
+                try cpu.runUntil(target, slice_end)
+            else
+                try cpu.run(slice_end);
             if (self.pin_log) |log| try log.flush();
             try self.flushBackends();
-            if (event != .none or cpu.pc == stop_at) break;
-        }
+            if (event == .software_breakpoint) break .software_breakpoint;
+            if (limits.stop_at) |target| if (cpu.pc == target) break .stop_address;
+        };
         if (self.bus.firstError()) |err| return err;
-        return event;
+        return reason;
     }
 
     fn flushBackends(self: Run) !void {
@@ -247,6 +288,26 @@ const Run = struct {
         };
     }
 };
+
+/// Set on Ctrl-C: the run stops after the current slice, exports are finalized.
+var interrupt_requested: std.atomic.Value(bool) = .init(false);
+
+fn handleInterrupt(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    interrupt_requested.store(true, .monotonic);
+}
+
+/// Routes the first Ctrl-C to `interrupt_requested`. The default action is
+/// restored at once, so that a second Ctrl-C terminates the process.
+fn catchInterrupt() void {
+    if (builtin.os.tag == .windows) return;
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleInterrupt },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    std.posix.sigaction(.INT, &action, null);
+}
 
 /// Every `--export` spec and `--vcd` shorthand of the command line, in order.
 /// Scanned from the raw arguments since the option parser keeps only the last

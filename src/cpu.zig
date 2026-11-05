@@ -121,6 +121,19 @@ const Operand = union(enum) {
 
 const Width = enum { w16, w32 };
 
+/// Entry of the decode cache: the instruction decoded from `words` at `pc`.
+const DecodedEntry = struct {
+    /// `invalid_pc` while empty.
+    pc: u32 = invalid_pc,
+    words: [2]u16 = .{ 0, 0 },
+    instr: Instruction = .{ .op = .nop },
+
+    const invalid_pc = std.math.maxInt(u32);
+};
+
+/// Decode cache size, in entries (direct-mapped on the PC low bits).
+const decode_cache_len = 4096;
+
 pub const Cpu = struct {
     mem: *Memory,
     /// Where execution starts after a device reset.
@@ -160,6 +173,13 @@ pub const Cpu = struct {
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
+    /// Recently decoded instructions. An entry is only used when the words
+    /// fetched at PC are still those it was decoded from, so self-modifying
+    /// code, code copied to RAM and flash programming need no invalidation.
+    decode_cache: [decode_cache_len]DecodedEntry = @splat(.{}),
+    /// Executed instructions, each repetition of an RPT-repeated instruction
+    /// included. Kept across device resets, as `cycles`.
+    instructions: u64 = 0,
 
     /// CPU in its reset state (register values from the C28x reference), about
     /// to execute from `entry`.
@@ -182,6 +202,7 @@ pub const Cpu = struct {
             .reset_controller = self.reset_controller,
             .pc = self.entry,
             .cycles = self.cycles,
+            .instructions = self.instructions,
         };
     }
 
@@ -539,10 +560,17 @@ pub const Cpu = struct {
     /// Fetches, decodes and executes one instruction. An instruction following
     /// RPT runs all its repetitions in a single step.
     pub fn step(self: *Cpu) Error!Event {
-        const w0 = try self.mem.read16(self.pc);
-        // The second word may legitimately be unmapped for one-word instructions.
-        const w1 = self.mem.read16(self.pc +% 1) catch 0;
-        const instr = decode_mod.decode(w0, w1) orelse return error.UnknownOpcode;
+        const words = try self.mem.fetch(self.pc);
+        self.instructions += 1;
+        const entry = &self.decode_cache[self.pc % decode_cache_len];
+        if (entry.pc != self.pc or entry.words[0] != words[0] or entry.words[1] != words[1]) {
+            entry.* = .{
+                .pc = self.pc,
+                .words = words,
+                .instr = decode_mod.decode(words[0], words[1]) orelse return error.UnknownOpcode,
+            };
+        }
+        const instr = entry.instr;
 
         var extra_cycles: u64 = 0;
         if (self.rptc) |count| {
@@ -556,6 +584,7 @@ pub const Cpu = struct {
                 }
                 self.rpt_index = count;
                 extra_cycles = count;
+                self.instructions += count;
             }
         }
         const outcome = try self.execute(instr);
