@@ -9,7 +9,8 @@
 //! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
 //! along with internal signals (SYSCLK, watchdog counter, CPU timer flags,
 //! resets, run state, markers on symbols), to a file or streamed live to a
-//! viewer.
+//! viewer. A board file (`--board`) describes the hardware around the device:
+//! crystal frequency, external resets, parts on the virtual buses.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -49,6 +50,7 @@ const Options = struct {
     vcd_mark: ?[]const u8 = null,
     flush_ms: u32 = 50,
     stats: bool = false,
+    board: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -67,6 +69,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "vcd_mark", .help = "Symbols pulsing a marker.<symbol> signal when execution reaches them, comma-separated" },
     .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
+    .{ .name = "board", .help = "Board file (TOML): crystal frequency, external resets, parts on the virtual buses" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -105,11 +108,27 @@ pub fn main(init: std.process.Init) !void {
     const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
+    var board: ?*emu.board.Board = null;
+    defer if (board) |b| b.destroy();
+    if (params.options.board) |path| {
+        const source = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+        var diag: emu.board.Diagnostic = .{};
+        board = emu.board.Board.load(arena, source, emu.board.models.default, &diag) catch |err| switch (err) {
+            error.InvalidInput => {
+                try out.print("board file {s}: {f}\n", .{ path, diag });
+                try out.flush();
+                return;
+            },
+            else => return err,
+        };
+    }
+
     const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
+    if (board) |b| periph.clocks.xtal_hz = b.xtal_hz;
     _ = try emu.loader.load(&mem, &elf);
     const entry = try emu.loader.entryPoint(&elf, params.options.boot);
 
@@ -149,6 +168,13 @@ pub fn main(init: std.process.Init) !void {
         mark.* = .{ .name = name, .address = @intCast(symbol.value) };
     }
 
+    if (board) |b| try out.print("\nboard: {s}, crystal {d} Hz, {d} participants, {d} scheduled resets\n", .{
+        params.options.board.?,
+        b.xtal_hz,
+        b.participant_count,
+        b.resets.len,
+    });
+
     try out.print("\nrun:\n", .{});
     var cpu = emu.cpu.Cpu.init(&mem, entry);
     cpu.reset_controller = &periph.reset_controller;
@@ -183,6 +209,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try bus.begin(arena);
 
+    var resets: emu.board.ResetSchedule = if (board) |b| b.resetSchedule() else .{ .stimuli = &.{} };
     const run: Run = .{
         .cpu = &cpu,
         .time = &time,
@@ -192,6 +219,8 @@ pub fn main(init: std.process.Init) !void {
         .pin_log = if (log_pins) &pin_log else null,
         .backends = backends,
         .export_specs = export_specs,
+        .resets = &resets,
+        .reset_controller = &periph.reset_controller,
     };
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
@@ -218,6 +247,7 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
+    if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }
@@ -235,6 +265,9 @@ const Run = struct {
     backends: []const emu.data_backends.Backend,
     /// Spec of each backend, for notices.
     export_specs: []const emu.data_backends.Spec,
+    /// External resets of the board file.
+    resets: *emu.board.ResetSchedule,
+    reset_controller: *emu.reset.Controller,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -253,11 +286,14 @@ const Run = struct {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
             if (interrupt_requested.load(.monotonic)) break .interrupted;
+            // Applied by the CPU at the end of the next instruction.
+            self.resets.apply(self.time.nowPs(), self.reset_controller);
             var slice_end = cpu.cycles +| slice_cycles;
             if (limits.cycles) |max| slice_end = @min(slice_end, max);
             // Exact unless SYSCLK changes within the slice: the time limit is
             // then checked again after it.
             if (limits.time_ps) |max| slice_end = @min(slice_end, self.time.cycleAt(max));
+            if (self.resets.nextPs()) |reset_ps| slice_end = @min(slice_end, self.time.cycleAt(reset_ps));
             const event = if (self.markers) |markers|
                 try markers.run(cpu, slice_end, limits.stop_at)
             else if (limits.stop_at) |target|

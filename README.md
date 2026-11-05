@@ -139,6 +139,34 @@ then on by the first toggle). The half period then matches `led_blink`:
 500 ms at 200 MHz. CPU writes to flash, OTP or ROM are ignored; their count is
 printed after the run when non-zero.
 
+## Board file
+
+`--board <file>` describes the hardware around the device, in TOML: crystal
+frequency, external resets, parts on the virtual buses. Without it, the
+emulator assumes the LAUNCHXL-F28P65X crystal (25 MHz) and no external parts.
+
+```toml
+preset = "LAUNCHXL-F28P65X"      # defaults, overridden by the file
+
+[clock]
+xtal_hz = 20_000_000             # 0 for no crystal
+
+[[reset]]
+at = "250ms"                     # emulated time
+source = "xrs"                   # xrs (XRSn pin, default) or por (power cycle)
+
+[[participant]]
+bus = "i2c.I2CA"                 # i2c.I2CA, i2c.I2CB
+role = "target"                  # target (default) or tap
+address = 0x50                   # targets only
+model = "<model>"
+fault = "none"                   # none, absent, nack, stuck_busy
+params = { }                     # model parameters
+```
+
+Unknown keys, buses, models and model parameters are rejected with the
+offending line. No model is available yet.
+
 ## Waveform export
 
 Traced signals (GPIO pin levels) can be exported as a VCD file, for waveform

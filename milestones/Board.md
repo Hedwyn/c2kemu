@@ -26,12 +26,13 @@ kanban-plugin: board
 - [ ] Watchdog: WDINT to the PIE, 512 OSCCLK reset/interrupt pulse, check WDCHK/WDENINT semantics on the LaunchPad #later
 - [ ] CPU timers: Timer2 AUXPLLCLK source (needs an AUXPLL model), PCLKCR0 clock gating, FREE/SOFT emulation modes once a debugger halt exists #later
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` #later
+- [ ] Board: off-chip parts reset on power-on resets (board `por` stimulus → `Bus.reset(.power_on)`), routed through the I2C adapter #M4
+- [ ] Board presets as `--board <preset name>` without a file #later
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M4.2 Board file]] #M4
 - [ ] [[M4.3 Virtual I2C bus]] #M4
 - [ ] [[M4.4 I2C EEPROM model]] #M4
 - [ ] [[M4.5 Plugins]] #M4
@@ -70,6 +71,7 @@ kanban-plugin: board
 - [x] [[M3.6 CPU timers]] #M3
 - [x] [[M3.7 Throughput and long runs]] #M3
 - [x] [[M4.1 Virtual bus framework]] #M4
+- [x] [[M4.2 Board file]] #M4
 
 %% kanban:settings
 

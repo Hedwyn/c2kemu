@@ -1,0 +1,479 @@
+//! Board file: the off-chip hardware around the emulated device, loaded with
+//! `--board <file>`.
+//!
+//! Firmware runs against a board, not a bare chip: the crystal sets its clocks,
+//! external parts sit on its buses, the reset pin can be pulled at any time.
+//! The board file describes that hardware. On-chip configuration (pin muxing,
+//! peripheral setup) is not part of it: firmware applies it itself through
+//! register writes.
+//!
+//! ```toml
+//! preset = "LAUNCHXL-F28P65X"      # defaults, overridden by the file
+//!
+//! [clock]
+//! xtal_hz = 20_000_000             # crystal on X1/X2, 0 for none
+//!
+//! [[reset]]                        # external reset stimulus
+//! at = "250ms"                     # emulated time
+//! source = "xrs"                   # xrs (XRSn pin, default) or por (power cycle)
+//!
+//! [[participant]]                  # one per bus participant
+//! bus = "i2c.I2CA"
+//! role = "target"                  # target (default) or tap
+//! address = 0x50                   # targets only, 7-bit
+//! model = "eeprom_24xx"            # native model or compiled-in plugin
+//! fault = "none"                   # none, absent, nack, stuck_busy
+//! params = { part = "24AA256UID", file = "eeprom.bin" }
+//! ```
+//!
+//! Unknown keys, buses, models and model parameters are rejected. The same model
+//! can be instantiated any number of times. The board owns the virtual buses and
+//! the model instances; pin aliases are meant to be added as a `[pins]` table.
+//!
+//! @date: 05.11.2026
+//! @author: Baptiste Pestourie
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const clocks = @import("../clocks.zig");
+const reset = @import("../reset.zig");
+const timebase = @import("../timebase.zig");
+const i2c = @import("../vbus/i2c/bus.zig");
+
+pub const toml = @import("toml.zig");
+pub const models = @import("models.zig");
+
+pub const Diagnostic = toml.Diagnostic;
+
+/// Board defaults selected by `preset`.
+pub const Preset = struct {
+    name: []const u8,
+    xtal_hz: u64,
+};
+
+pub const presets = [_]Preset{
+    .{ .name = "LAUNCHXL-F28P65X", .xtal_hz = clocks.default_xtal_hz },
+};
+
+/// I2C buses of the device, by board file name (`i2c.<name>`).
+pub const i2c_bus_names = [_][]const u8{ "I2CA", "I2CB" };
+
+/// Buses of the device that participants cannot be placed on yet.
+const unsupported_buses = [_][]const u8{"can.MCANA"};
+
+/// Reset applied by the board at a given emulated time.
+pub const ResetStimulus = struct {
+    at_ps: u64,
+    /// `.xrs` (reset pin pulled) or `.por` (power cycle).
+    cause: reset.Cause,
+};
+
+pub const Board = struct {
+    /// Owns the board, its model instances and its tables.
+    arena: std.heap.ArenaAllocator,
+    xtal_hz: u64,
+    /// By time.
+    resets: []const ResetStimulus,
+    i2c_buses: [i2c_bus_names.len]i2c.Bus,
+    participant_count: usize = 0,
+
+    /// Loads the board file `source`, instantiating its participants from
+    /// `registry`. Rejected boards are described in `diag`
+    /// (`error.InvalidInput`).
+    pub fn load(gpa: Allocator, source: []const u8, registry: models.Registry, diag: *Diagnostic) !*Board {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        const self = arena_state.allocator().create(Board) catch |err| {
+            arena_state.deinit();
+            return err;
+        };
+        // The arena lives in the board from here on.
+        self.* = .{
+            .arena = arena_state,
+            .xtal_hz = 0,
+            .resets = &.{},
+            .i2c_buses = undefined,
+        };
+        errdefer self.destroy();
+        for (&self.i2c_buses, i2c_bus_names) |*bus, name| bus.* = .init(name);
+        try self.build(source, registry, diag);
+        return self;
+    }
+
+    pub fn destroy(self: *Board) void {
+        var arena_state = self.arena;
+        arena_state.deinit();
+    }
+
+    /// I2C bus by name (`I2CA`).
+    pub fn i2cBus(self: *Board, name: []const u8) ?*i2c.Bus {
+        for (&self.i2c_buses, i2c_bus_names) |*bus, bus_name| {
+            if (std.mem.eql(u8, bus_name, name)) return bus;
+        }
+        return null;
+    }
+
+    /// Saves the state of every participant; returns the first error once all
+    /// have been tried.
+    pub fn persist(self: *const Board) anyerror!void {
+        var first_err: ?anyerror = null;
+        for (&self.i2c_buses) |*bus| bus.persist() catch |err| {
+            first_err = first_err orelse err;
+        };
+        if (first_err) |err| return err;
+    }
+
+    pub fn resetSchedule(self: *const Board) ResetSchedule {
+        return .{ .stimuli = self.resets };
+    }
+
+    fn build(self: *Board, source: []const u8, registry: models.Registry, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "board" };
+
+        var xtal_hz: ?u64 = null;
+        if (try root.string("preset")) |name| {
+            const preset = for (&presets) |*preset| {
+                if (std.mem.eql(u8, preset.name, name)) break preset;
+            } else return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
+            xtal_hz = preset.xtal_hz;
+        }
+        if (try root.subTable("clock")) |table| {
+            const clock: toml.Fields = .{ .table = table, .diag = diag, .context = "clock" };
+            if (try clock.integer("xtal_hz")) |hz| {
+                xtal_hz = std.math.cast(u64, hz) orelse return diag.fail(table.find("xtal_hz").?.line, "clock.xtal_hz: negative frequency", .{});
+            }
+            try clock.finish();
+        }
+        self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
+
+        const reset_tables = try root.tables("reset");
+        const participant_tables = try root.tables("participant");
+        try root.finish();
+
+        const resets = try arena.alloc(ResetStimulus, reset_tables.len);
+        for (resets, reset_tables) |*stimulus, value| {
+            const fields: toml.Fields = .{ .table = value.table, .diag = diag, .context = "reset" };
+            const at = try fields.string("at") orelse return diag.fail(value.table.line, "reset: missing 'at'", .{});
+            const at_ps = timebase.parseDuration(at) catch
+                return diag.fail(value.table.find("at").?.line, "reset.at: invalid duration '{s}' (e.g. 10s, 250ms, 50us)", .{at});
+            const source_name = try fields.string("source") orelse "xrs";
+            const cause: reset.Cause = if (std.mem.eql(u8, source_name, "xrs"))
+                .xrs
+            else if (std.mem.eql(u8, source_name, "por"))
+                .por
+            else
+                return diag.fail(value.table.find("source").?.line, "reset.source: unknown source '{s}' (xrs, por)", .{source_name});
+            try fields.finish();
+            stimulus.* = .{ .at_ps = at_ps, .cause = cause };
+        }
+        std.mem.sort(ResetStimulus, resets, {}, earlier);
+        self.resets = resets;
+
+        for (participant_tables) |value| try self.addParticipant(value.table, registry, diag);
+    }
+
+    fn addParticipant(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "participant" };
+        const bus_name = try fields.string("bus") orelse return diag.fail(table.line, "participant: missing 'bus'", .{});
+        const model_name = try fields.string("model") orelse return diag.fail(table.line, "participant: missing 'model'", .{});
+        const role_name = try fields.string("role") orelse "target";
+        const address = try fields.integer("address");
+        const fault_name = try fields.string("fault");
+        const params_table = try fields.subTable("params") orelse empty: {
+            const empty = try arena.create(toml.Table);
+            empty.* = .{ .line = table.line, .origin = .inline_table };
+            break :empty empty;
+        };
+        try fields.finish();
+
+        const bus_line = table.find("bus").?.line;
+        const bus = if (std.mem.startsWith(u8, bus_name, "i2c.")) self.i2cBus(bus_name["i2c.".len..]) else null;
+        const i2c_bus = bus orelse {
+            for (unsupported_buses) |name| {
+                if (std.mem.eql(u8, name, bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
+            }
+            return diag.fail(bus_line, "unknown bus '{s}' (buses: {f})", .{ bus_name, BusList{} });
+        };
+
+        const model = registry.find(model_name) orelse return diag.fail(
+            table.find("model").?.line,
+            "unknown model '{s}' (native models: {f}; compiled-in plugins: {f})",
+            .{ model_name, models.NameList{ .models = registry.native }, models.NameList{ .models = registry.plugins } },
+        );
+        const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
+
+        if (std.mem.eql(u8, role_name, "target")) {
+            const raw_address = address orelse return diag.fail(table.line, "participant: missing 'address' for an I2C target", .{});
+            const target_address = std.math.cast(i2c.Address, raw_address) orelse
+                return diag.fail(table.find("address").?.line, "participant.address: 0x{x} is not a 7-bit I2C address", .{raw_address});
+            var fault: i2c.Fault = .none;
+            if (fault_name) |name| fault = std.meta.stringToEnum(i2c.Fault, name) orelse
+                return diag.fail(table.find("fault").?.line, "participant.fault: unknown fault '{s}' (none, absent, nack, stuck_busy)", .{name});
+            const build_fn = model.i2c_target orelse return diag.fail(table.line, "model '{s}' cannot be an I2C target", .{model_name});
+            const target = try self.instantiate(i2c.Target, build_fn, params, table.line);
+            i2c_bus.attach(target_address, target) catch
+                return diag.fail(table.line, "address 0x{x:0>2} of {s} already taken", .{ target_address, bus_name });
+            i2c_bus.setFault(target_address, fault);
+        } else if (std.mem.eql(u8, role_name, "tap")) {
+            if (address != null) return diag.fail(table.find("address").?.line, "participant.address: taps have no address", .{});
+            if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: taps have no fault", .{});
+            const build_fn = model.i2c_tap orelse return diag.fail(table.line, "model '{s}' cannot be an I2C tap", .{model_name});
+            const tap = try self.instantiate(i2c.Tap, build_fn, params, table.line);
+            try i2c_bus.attachTap(arena, tap);
+        } else {
+            return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for an I2C bus (target, tap)", .{role_name});
+        }
+        self.participant_count += 1;
+    }
+
+    /// Builds a model instance; its parameters must all be read.
+    fn instantiate(
+        self: *Board,
+        comptime T: type,
+        build_fn: *const fn (Allocator, models.Params) models.BuildError!T,
+        params: models.Params,
+        line: u32,
+    ) !T {
+        const instance = build_fn(self.arena.allocator(), params) catch |err| switch (err) {
+            error.InvalidInput, error.OutOfMemory => |e| return e,
+            else => return params.diag.fail(line, "{s}: {t}", .{ params.context, err }),
+        };
+        try params.finish();
+        return instance;
+    }
+};
+
+/// Requests the board's resets as emulated time reaches them.
+pub const ResetSchedule = struct {
+    stimuli: []const ResetStimulus,
+    next_index: usize = 0,
+
+    /// Time of the next reset, null when none is left.
+    pub fn nextPs(self: *const ResetSchedule) ?u64 {
+        return if (self.next_index < self.stimuli.len) self.stimuli[self.next_index].at_ps else null;
+    }
+
+    /// Requests every reset due at `now_ps` from `controller`.
+    pub fn apply(self: *ResetSchedule, now_ps: u64, controller: *reset.Controller) void {
+        while (self.nextPs()) |at_ps| {
+            if (at_ps > now_ps) return;
+            controller.requestReset(self.stimuli[self.next_index].cause);
+            self.next_index += 1;
+        }
+    }
+};
+
+fn earlier(_: void, a: ResetStimulus, b: ResetStimulus) bool {
+    return a.at_ps < b.at_ps;
+}
+
+const PresetList = struct {
+    pub fn format(_: PresetList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (presets, 0..) |preset, i| {
+            if (i != 0) try writer.writeAll(", ");
+            try writer.writeAll(preset.name);
+        }
+    }
+};
+
+const BusList = struct {
+    pub fn format(_: BusList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (i2c_bus_names, 0..) |name, i| {
+            if (i != 0) try writer.writeAll(", ");
+            try writer.print("i2c.{s}", .{name});
+        }
+    }
+};
+
+const testing = std.testing;
+
+/// Register file: `size` bytes, the first byte written after a start sets the
+/// pointer.
+const TestRegisters = struct {
+    data: []u8,
+    pointer: usize = 0,
+    pointer_set: bool = false,
+
+    fn create(arena: Allocator, params: models.Params) models.BuildError!i2c.Target {
+        const size = try params.integer("size") orelse 16;
+        if (size <= 0 or size > 256) return params.diag.fail(params.table.find("size").?.line, "size out of range", .{});
+        const fill = try params.integer("fill") orelse 0;
+        if (try params.boolean("broken") orelse false) return error.DeviceBroken;
+        const self = try arena.create(TestRegisters);
+        self.* = .{ .data = try arena.alloc(u8, @intCast(size)) };
+        @memset(self.data, @truncate(@as(u64, @bitCast(fill))));
+        return .of(TestRegisters, self);
+    }
+
+    pub fn onStart(self: *TestRegisters, _: i2c.Time, _: i2c.Direction) bool {
+        self.pointer_set = false;
+        return true;
+    }
+
+    pub fn onWrite(self: *TestRegisters, _: i2c.Time, value: u8) bool {
+        if (self.pointer_set) {
+            self.data[self.pointer % self.data.len] = value;
+            self.pointer += 1;
+        } else {
+            self.pointer = value;
+            self.pointer_set = true;
+        }
+        return true;
+    }
+
+    pub fn onRead(self: *TestRegisters, _: i2c.Time, _: bool) u8 {
+        defer self.pointer += 1;
+        return self.data[self.pointer % self.data.len];
+    }
+};
+
+const TestCounter = struct {
+    events: u32 = 0,
+
+    fn create(arena: Allocator, params: models.Params) models.BuildError!i2c.Tap {
+        _ = params;
+        const self = try arena.create(TestCounter);
+        self.* = .{};
+        return .of(TestCounter, self);
+    }
+
+    pub fn onEvent(self: *TestCounter, _: i2c.Time, _: *const i2c.Event) void {
+        self.events += 1;
+    }
+};
+
+const test_registry: models.Registry = .{
+    .native = &.{.{ .name = "registers", .i2c_target = TestRegisters.create }},
+    .plugins = &.{.{ .name = "counter", .i2c_tap = TestCounter.create }},
+};
+
+fn timeAt(ps: u64) i2c.Time {
+    return .{ .cycle = ps / 1000, .ps = ps };
+}
+
+fn expectRejected(source: []const u8, line: u32, message: []const u8) !void {
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidInput, Board.load(testing.allocator, source, test_registry, &diag));
+    try testing.expectEqualStrings(message, diag.message);
+    try testing.expectEqual(line, diag.line);
+}
+
+test "crystal, resets and participants on the I2C buses" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[clock]
+        \\xtal_hz = 20_000_000
+        \\
+        \\[[reset]]
+        \\at = "250ms"
+        \\source = "por"
+        \\[[reset]]
+        \\at = "10ms"
+        \\
+        \\[[participant]]
+        \\bus = "i2c.I2CA"
+        \\address = 0x50
+        \\model = "registers"
+        \\params = { size = 32, fill = 0xAA }
+        \\
+        \\[[participant]]
+        \\bus = "i2c.I2CA"
+        \\address = 0x51
+        \\model = "registers"
+        \\fault = "nack"
+        \\
+        \\[[participant]]
+        \\bus = "i2c.I2CA"
+        \\role = "tap"
+        \\model = "counter"
+        \\
+        \\[[participant]]
+        \\bus = "i2c.I2CB"
+        \\address = 0x50
+        \\model = "registers"
+    , test_registry, &diag);
+    defer board.destroy();
+
+    try testing.expectEqual(20_000_000, board.xtal_hz);
+    try testing.expectEqual(4, board.participant_count);
+    try testing.expectEqualSlices(ResetStimulus, &.{
+        .{ .at_ps = 10 * 1_000_000_000, .cause = .xrs },
+        .{ .at_ps = 250 * 1_000_000_000, .cause = .por },
+    }, board.resets);
+
+    const bus_a = board.i2cBus("I2CA").?;
+    try testing.expectEqual(.ack, bus_a.start(timeAt(0), 0x50, .write));
+    try testing.expectEqual(.ack, bus_a.writeByte(timeAt(1), 0x04));
+    try testing.expectEqual(.ack, bus_a.start(timeAt(2), 0x50, .read));
+    try testing.expectEqual(0xAA, bus_a.readByte(timeAt(3), false));
+    bus_a.stop(timeAt(4));
+    try testing.expectEqual(.nack, bus_a.start(timeAt(5), 0x51, .write));
+    bus_a.stop(timeAt(6));
+    const counter: *TestCounter = @ptrCast(@alignCast(bus_a.taps.items[0].ctx));
+    try testing.expectEqual(7, counter.events);
+
+    // A separate instance of the same model on I2CB.
+    const bus_b = board.i2cBus("I2CB").?;
+    try testing.expectEqual(.ack, bus_b.start(timeAt(7), 0x50, .read));
+    try testing.expectEqual(0x00, bus_b.readByte(timeAt(8), false));
+    try board.persist();
+}
+
+test "preset alone" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F28P65X'\n", models.default, &diag);
+    defer board.destroy();
+    try testing.expectEqual(clocks.default_xtal_hz, board.xtal_hz);
+    try testing.expectEqual(0, board.participant_count);
+}
+
+test "rejected boards" {
+    try expectRejected("[clock]\n", 0, "no crystal frequency: set clock.xtal_hz or a preset");
+    try expectRejected("preset = 'X'\n", 1, "unknown preset 'X' (presets: LAUNCHXL-F28P65X)");
+    try expectRejected("[clock]\nxtal_hz = 1\nxtal = 2\n", 3, "clock: unknown key 'xtal'");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[participants]]\n", 2, "board: unknown key 'participants'");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[reset]]\nat = '10'\n", 3, "reset.at: invalid duration '10' (e.g. 10s, 250ms, 50us)");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[reset]]\nat = '1s'\nsource = 'nmi'\n", 4, "reset.source: unknown source 'nmi' (xrs, por)");
+
+    const head = "preset = 'LAUNCHXL-F28P65X'\n[[participant]]\n";
+    try expectRejected(head ++ "bus = 'i2c.I2CC'\nmodel = 'registers'\n", 3, "unknown bus 'i2c.I2CC' (buses: i2c.I2CA, i2c.I2CB)");
+    try expectRejected(head ++ "bus = 'can.MCANA'\nmodel = 'registers'\n", 3, "bus 'can.MCANA' is not emulated yet");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers; compiled-in plugins: counter)");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nspeed = 1\n", 6, "participant: unknown key 'speed'");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\n", 2, "participant: missing 'address' for an I2C target");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x80\n", 5, "participant.address: 0x80 is not a 7-bit I2C address");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nfault = 'x'\n", 6, "participant.fault: unknown fault 'x' (none, absent, nack, stuck_busy)");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'counter'\naddress = 0x50\n", 2, "model 'counter' cannot be an I2C target");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'counter'\nrole = 'tap'\naddress = 0x50\n", 6, "participant.address: taps have no address");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'counter'\nrole = 'node'\n", 5, "participant.role: unknown role 'node' for an I2C bus (target, tap)");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nparams = { size = 8, mode = 1 }\n", 6, "registers: unknown key 'mode'");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nparams = { size = 'big' }\n", 6, "registers.size: expected an integer, got a string");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nparams = { broken = true }\n", 2, "registers: DeviceBroken");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\n" ++
+        "[[participant]]\nbus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\n", 6, "address 0x50 of i2c.I2CA already taken");
+}
+
+test "reset schedule" {
+    var ctl: reset.Controller = .{};
+    var schedule: ResetSchedule = .{ .stimuli = &.{
+        .{ .at_ps = 100, .cause = .xrs },
+        .{ .at_ps = 100, .cause = .por },
+        .{ .at_ps = 500, .cause = .xrs },
+    } };
+    schedule.apply(99, &ctl);
+    try testing.expectEqual(null, ctl.request);
+    try testing.expectEqual(100, schedule.nextPs());
+    schedule.apply(100, &ctl);
+    try testing.expectEqual(.por, ctl.request);
+    try testing.expectEqual(500, schedule.nextPs());
+    ctl.reset(.power_on);
+    schedule.apply(1000, &ctl);
+    try testing.expectEqual(.xrs, ctl.request);
+    try testing.expectEqual(null, schedule.nextPs());
+}
+
+test {
+    testing.refAllDecls(@This());
+}
