@@ -1,4 +1,4 @@
-//! Virtual buses: how on-chip communication peripherals (I2C, later CAN, SPI,
+//! Virtual buses: how on-chip communication peripherals (I2C, CAN, later SPI,
 //! SCI) reach what lies off-chip (memories, other ECUs, host tools).
 //!
 //! Each protocol has its own bus, with its own interface, carrying its traffic at
@@ -19,6 +19,11 @@ const std = @import("std");
 pub const i2c = @import("i2c/bus.zig");
 pub const i2c_controller = @import("i2c/controller.zig");
 pub const i2c_taps = @import("i2c/taps.zig");
+pub const can = @import("can/bus.zig");
+pub const can_frame = @import("can/frame.zig");
+pub const can_candump = @import("can/candump.zig");
+pub const can_scripted = @import("can/scripted.zig");
+pub const can_taps = @import("can/taps.zig");
 
 test {
     std.testing.refAllDecls(@This());
