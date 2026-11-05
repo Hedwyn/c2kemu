@@ -25,6 +25,8 @@ pub const can_frame = @import("can/frame.zig");
 pub const can_candump = @import("can/candump.zig");
 pub const can_scripted = @import("can/scripted.zig");
 pub const can_taps = @import("can/taps.zig");
+pub const can_bridge = @import("can/bridge.zig");
+pub const can_socketcan = @import("can/socketcan.zig");
 
 test {
     std.testing.refAllDecls(@This());

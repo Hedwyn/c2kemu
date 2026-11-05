@@ -261,6 +261,13 @@ pub const Memory = struct {
         if (self.elapsed >= self.next_change_at) self.syncDevices();
     }
 
+    /// Devices are advanced, and their next state change found again, at the
+    /// next `advance`: for device inputs coming from outside the emulation
+    /// (e.g. frames received from a host CAN interface between two runs).
+    pub fn requestSync(self: *Memory) void {
+        self.next_change_at = self.elapsed;
+    }
+
     /// Advances every device up to `elapsed`, then finds out when the next
     /// device state change is due.
     fn syncDevices(self: *Memory) void {

@@ -21,7 +21,7 @@ their main loop and their LED pin changes are reported with cycle count and
 emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
 virtual I2C buses, where the board file places off-chip parts (see below). The
 MCAN modules (MCANA, MCANB, classic CAN) are modelled against a virtual CAN bus,
-not yet reachable from the command line or the board file. Flash,
+which can be bridged to a host CAN interface (see below). Flash,
 OTP and ROM ignore CPU writes. Other peripherals are plain memory.
 
 Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
@@ -185,6 +185,29 @@ cycle      3463400 0.019762310002 s: i2c.I2CA: S 0x50 W A 0x01 A 0x00 A P
 `N` acknowledge (by the target on writes, by the controller on reads), `stuck`
 when a target holds the bus, `P` stop. Bus activity is also traced for waveform
 exports (`i2c.*` signals, below).
+
+## Host CAN interfaces
+
+`--can <module>:<interface>` (comma-separated for several) bridges an MCAN
+module to a Linux SocketCAN interface, virtual (`vcan0`) or a real adapter, so
+that firmware exchanges frames with host tools and ECUs:
+
+```
+sudo ip link add dev vcan0 type vcan && sudo ip link set vcan0 up
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/c2000_emulator examples/mcan_echo/mcan_echo.out --can MCANA:vcan0
+cansend vcan0 12345678#DEADBEEF     # candump vcan0 shows the echo, 12345679#DEADBEEF
+```
+
+The virtual bus runs at 500 kbit/s. Host frames enter the virtual bus at the
+emulated time they are picked up, and are polled every 100 us of emulated time.
+Classic frames only: FD frames of the virtual bus are not forwarded.
+
+Host traffic runs on wall-clock time, so the run is paced to real time: emulated
+time never gets ahead of the wall clock. When the emulator is slower than real
+time, emulated time falls behind; the drift and the number of late slices are
+printed after the run. Without `--max_cycles` / `--max_time`, the run lasts
+until Ctrl-C.
 
 ## Plugins
 

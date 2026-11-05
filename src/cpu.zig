@@ -13,6 +13,9 @@
 //! PAGE0 = 1), C27x object mode (OBJMODE = 0, always decoded as C28x), EALLOW
 //! protection, FPU64 arithmetic.
 //!
+//! Hooked functions (`hooks.zig`) are not executed: their handler runs when PC
+//! reaches their entry point.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
@@ -20,6 +23,7 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const decode_mod = @import("decode.zig");
 const reset_mod = @import("reset.zig");
+const hooks_mod = @import("hooks.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -31,6 +35,8 @@ pub const Error = error{
     /// Addressing modes outside the C28x indirect/direct set (C2xLP modes, or
     /// AMODE/PAGE0 set), or a register mode invalid for the operand size.
     UnsupportedAddressingMode,
+    /// The handler of a hooked function failed, see `hooks.Table.failure`.
+    HookFailed,
 } || memory.Error;
 
 /// Status register 0: flags and arithmetic modes.
@@ -127,6 +133,9 @@ const DecodedEntry = struct {
     pc: u32 = invalid_pc,
     words: [2]u16 = .{ 0, 0 },
     instr: Instruction = .{ .op = .nop },
+    /// Index in `Cpu.hooks` when `pc` is a hooked function entry. The
+    /// instruction there is then not decoded.
+    hook: ?u16 = null,
 
     const invalid_pc = std.math.maxInt(u32);
 };
@@ -141,6 +150,8 @@ pub const Cpu = struct {
     /// Source of device reset requests, polled after every instruction. Without
     /// it, resets only happen through `reset`.
     reset_controller: ?*reset_mod.Controller = null,
+    /// Functions run by handlers instead of their code, see `attachHooks`.
+    hooks: ?*hooks_mod.Table = null,
 
     acc: u32 = 0,
     p: u32 = 0,
@@ -200,10 +211,20 @@ pub const Cpu = struct {
             .mem = self.mem,
             .entry = self.entry,
             .reset_controller = self.reset_controller,
+            .hooks = self.hooks,
             .pc = self.entry,
             .cycles = self.cycles,
             .instructions = self.instructions,
         };
+    }
+
+    /// Runs the handlers of `table` instead of the functions it hooks. The
+    /// table must be complete: hooks added later are ignored at addresses
+    /// already executed.
+    pub fn attachHooks(self: *Cpu, table: *hooks_mod.Table) void {
+        self.hooks = table;
+        // Entries record whether their PC is hooked.
+        self.decode_cache = @splat(.{});
     }
 
     // Register halves.
@@ -564,12 +585,15 @@ pub const Cpu = struct {
         self.instructions += 1;
         const entry = &self.decode_cache[self.pc % decode_cache_len];
         if (entry.pc != self.pc or entry.words[0] != words[0] or entry.words[1] != words[1]) {
+            const hook = if (self.hooks) |table| table.find(self.pc) else null;
             entry.* = .{
                 .pc = self.pc,
                 .words = words,
-                .instr = decode_mod.decode(words[0], words[1]) orelse return error.UnknownOpcode,
+                .hook = hook,
+                .instr = if (hook != null) .{ .op = .nop } else decode_mod.decode(words[0], words[1]) orelse return error.UnknownOpcode,
             };
         }
+        if (entry.hook) |index| return self.finish(try self.callHook(index), 0);
         const instr = entry.instr;
 
         var extra_cycles: u64 = 0;
@@ -589,6 +613,12 @@ pub const Cpu = struct {
         }
         const outcome = try self.execute(instr);
         self.rpt_index = 0;
+        return self.finish(outcome, extra_cycles);
+    }
+
+    /// Ends an instruction: PC moved to `outcome.pc` (through the RPTB loop),
+    /// cycles spent, pending device reset applied.
+    inline fn finish(self: *Cpu, outcome: Outcome, extra_cycles: u64) Event {
         const spent = outcome.cycles + extra_cycles;
         self.pc = outcome.pc;
         if (self.rptb) |*block| {
@@ -629,6 +659,17 @@ pub const Cpu = struct {
     }
 
     const Outcome = struct { pc: Address, cycles: u64, event: Event = .none };
+
+    /// Runs the handler of hook `index`, at the entry of the function it
+    /// replaces, then returns to the caller as LRETR.
+    fn callHook(self: *Cpu, index: u16) Error!Outcome {
+        const cycles = try self.hooks.?.call(self, index);
+        const return_pc = self.rpc;
+        const high = try self.pop16();
+        const low = try self.pop16();
+        self.rpc = @truncate(@as(u32, high) << 16 | low);
+        return .{ .pc = return_pc, .cycles = cycles };
+    }
 
     /// Executes a decoded instruction located at PC. Leaves PC and the cycle
     /// counter untouched: returns the next PC and the cycles spent instead.

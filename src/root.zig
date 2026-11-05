@@ -1,6 +1,7 @@
 //! C2000 (C28x) emulator library: emulated memory, peripheral models, device
-//! reset, executable loading, CPU core, emulated time, trace bus and run probes, export backends,
-//! virtual buses to off-chip devices, board files describing those devices.
+//! reset, executable loading, CPU core, function call interception, emulated
+//! time, trace bus and run probes, export backends, virtual buses to off-chip
+//! devices, board files describing those devices.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -22,7 +23,9 @@ pub const elf = @import("elf.zig");
 pub const loader = @import("loader.zig");
 pub const decode = @import("decode.zig");
 pub const cpu = @import("cpu.zig");
+pub const hooks = @import("hooks.zig");
 pub const probes = @import("probes.zig");
+pub const pacing = @import("pacing.zig");
 pub const vbus = @import("vbus/root.zig");
 pub const board = @import("board/root.zig");
 

@@ -6,6 +6,10 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] X1CNT: saturating counter (max 0x7FF on F28P65x) cleared by X1CNT.CLR, so crystal-clocked firmware gets past `SysCtl_pollX1Counter` (split from the PLL lock time / XTAL power-up item) #M3
+- [ ] ISA: VCU-II CRC subset used by CRC-32 helpers (`VCRCCLR`, `VCRC32L_1`, `VCRC32H_1`, `VMOV32 VCRC, loc` / `loc, VCRC`) #M3
+- [ ] ISA: forms used by production firmware beyond the examples: `PUSH/POP ST0/ST1`, `AND IER/IFR, #imm`, `MOV IER`, `DEC`, `NOT`, `CMP ARn/AH/AL, #imm`, shifts by T, `FFC`, `LB *XARn`, ISR context save (`PUSH/POP RB`, `MOV32 STF`, `NASP`, `IRET`) #M3
+- [ ] `UnknownOpcode` exit: print PC and opcode words #later
 - [ ] Flash wait states, prefetch and cache timing #later
 - [ ] PIE + interrupt entry/IRET (interrupt-driven blink, timer/MCAN/I2C interrupts) #later
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
@@ -36,13 +40,16 @@ kanban-plugin: board
 - [ ] MCAN: CAN FD operation (data phase bit timing, TDC, FD frames received with FDOE = 0 as format errors), test and loopback modes, external timestamp counter (TSCC.TSS = 2), message RAM watchdog, ECC aggregator #later
 - [ ] MCAN: check on the LaunchPad the C28x mapping of 16-bit accesses to MCAN registers / message RAM (modelled as byte addresses, half at +2) and the CREL value #later
 - [ ] Plugins: CAN node / CAN tap roles in the plugin ABI (reserved descriptor fields) once the CAN bus exists #M5
+- [ ] Throughput: `mcan_echo` at ~40 MIPS (0.26x real time) vs 71 MIPS for `led_blink`: MCAN register polling, falls behind real time when bridged to a host interface #later
+- [ ] CAN bridge: canzig `pcan` backend (PEAK adapters, Windows) behind `HostBridge`; bit rate option for `--can` buses #later
+- [ ] canzig: switch the `../canzig` path dependency to a pinned URL + hash #M5
+- [ ] Hooks: CLI access (hook a symbol to a built-in stub, e.g. return a constant) and plugin ABI role for hook handlers #later
+- [ ] Hooks: functions called with `LC`/`FFC` (return through `LRET`/XAR7), `double` arguments in R0..R3 under FPU64 #later
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M5.3 SocketCAN bridge and pacing]] #M5 (host side via ../canzig)
-- [ ] [[M6.1 Function call interception]] #M6
 - [ ] [[M6.2 Flash API model]] #M6
 - [ ] [[M6.3 Persistent flash and multi-image loading]] #M6
 - [ ] [[M6.4 Scenario runner]] #M6
@@ -80,6 +87,8 @@ kanban-plugin: board
 - [x] [[M4.6 Bus observation]] #M4
 - [x] [[M5.1 CAN bus model]] #M5
 - [x] [[M5.2 MCAN controller]] #M5
+- [x] [[M5.3 SocketCAN bridge and pacing]] #M5
+- [x] [[M6.1 Function call interception]] #M6
 
 %% kanban:settings
 

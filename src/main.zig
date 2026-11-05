@@ -13,7 +13,9 @@
 //! crystal frequency, external resets, parts on the virtual buses, native
 //! models or plugins compiled into the executable (`--list_plugins`). Virtual
 //! bus traffic can be printed as a transaction log (`--log_bus`); bus activity
-//! signals are exported along with the other signals.
+//! signals are exported along with the other signals. MCAN modules can be
+//! bridged to host CAN interfaces (`--can MCANA:vcan0`); the run is then paced
+//! to real time.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -26,13 +28,21 @@ const easycli = @import("parser");
 const emu = @import("c2000_emulator");
 const plugin_registry = @import("plugin_registry");
 
-/// Cycle budget for the run without `--max_cycles` nor `--max_time`: 2 s of
-/// emulated time at 200 MHz.
+// Keeps the debug messages of dependencies (host CAN interfaces) out of the
+// text output of debug builds.
+pub const std_options: std.Options = .{ .log_level = .info };
+
+/// Cycle budget for the run without `--max_cycles` nor `--max_time`, nor host
+/// CAN interface: 2 s of emulated time at 200 MHz.
 const default_max_cycles: u64 = 400_000_000;
 
 /// The run is split in chunks of this many cycles; trace output is written
 /// between chunks (5 ms of emulated time at 200 MHz).
 const slice_cycles: u64 = 1_000_000;
+
+/// Slices of runs paced to real time, between host CAN interface polls
+/// (100 us of emulated time at 200 MHz).
+const paced_slice_cycles: u64 = 20_000;
 
 /// Signals exported to VCD without `--vcd_signals`: pins, and markers, which
 /// only exist when requested.
@@ -57,6 +67,7 @@ const Options = struct {
     stats: bool = false,
     board: ?[]const u8 = null,
     list_plugins: bool = false,
+    can: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -64,7 +75,7 @@ const arg_doc = [_]easycli.ArgInfo{
 };
 
 const opt_doc = [_]easycli.OptionInfo{
-    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time)" },
+    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time nor --can)" },
     .{ .name = "max_time", .help = "Stops the run after this much emulated time, e.g. 10s, 250ms, 50us" },
     .{ .name = "boot", .help = "Start address: flash (0x80000, device reset), elf (ELF entry point, debugger load), auto (flash when the image programs 0x80000)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
@@ -78,6 +89,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
     .{ .name = "board", .help = "Board file (TOML): crystal frequency, external resets, parts on the virtual buses" },
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
+    .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -117,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
     } else null;
     const max_cycles: ?u64 = if (params.options.max_cycles) |count|
         (if (count == 0) null else count)
-    else if (max_time_ps == null) default_max_cycles else null;
+    else if (max_time_ps == null and params.options.can == null) default_max_cycles else null;
     const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
@@ -154,6 +166,26 @@ pub fn main(init: std.process.Init) !void {
         periph.clocks.xtal_hz = b.xtal_hz;
         periph.i2ca.bus = b.i2cBus("I2CA");
         periph.i2cb.bus = b.i2cBus("I2CB");
+    }
+    var bridges: std.ArrayList(*CanBridge) = .empty;
+    defer for (bridges.items) |bridge| bridge.socket.close();
+    if (params.options.can) |text| {
+        const specs = try emu.data_backends.parsePatterns(arena, text);
+        for (specs) |spec| {
+            const bridge = openCanBridge(arena, &periph, spec) catch |err| {
+                try out.print("--can {s}: {s}\n", .{ spec, switch (err) {
+                    error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
+                    error.UnknownModule => "unknown module, expected MCANA or MCANB",
+                    error.ModuleInUse => "module already bridged",
+                    error.InterfaceNotFound => "no such interface",
+                    error.InterfaceDown => "interface down (ip link set <interface> up)",
+                    else => @errorName(err),
+                } });
+                try out.flush();
+                return;
+            };
+            try bridges.append(arena, bridge);
+        }
     }
     _ = try emu.loader.load(&mem, &elf);
     const entry = try emu.loader.entryPoint(&elf, params.options.boot);
@@ -223,6 +255,7 @@ pub fn main(init: std.process.Init) !void {
     cpu.reset_controller = &periph.reset_controller;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
+    for (bridges.items) |bridge| bridge.bus.time_base = &time;
     var bus: emu.trace.Bus = .init(&time);
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
@@ -259,6 +292,7 @@ pub fn main(init: std.process.Init) !void {
     try bus.begin(arena);
 
     var resets: emu.board.ResetSchedule = if (board) |b| b.resetSchedule() else .{ .stimuli = &.{} };
+    var pacer: emu.pacing.Pacer = undefined;
     const run: Run = .{
         .cpu = &cpu,
         .time = &time,
@@ -271,9 +305,13 @@ pub fn main(init: std.process.Init) !void {
         .export_specs = export_specs,
         .resets = &resets,
         .reset_controller = &periph.reset_controller,
+        .mem = &mem,
+        .can_bridges = bridges.items,
+        .pacer = if (bridges.items.len != 0) &pacer else null,
     };
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
+    pacer = .start(io, time.nowPs());
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
@@ -297,6 +335,19 @@ pub fn main(init: std.process.Init) !void {
             @as(f64, @floatFromInt(cpu.instructions)) / wall_s / 1e6,
             emulated_s / wall_s,
         });
+    }
+    for (bridges.items) |bridge| try bridge.writeReport(out);
+    if (run.pacer) |p| {
+        try out.print("real time: ", .{});
+        try p.writeReport(time.nowPs(), out);
+        try out.print("\n", .{});
+        if (p.late_slices != 0) {
+            try out.print("{d} slices behind real time by more than ", .{p.late_slices});
+            try emu.timebase.formatSeconds(p.tolerance_ps, out);
+            try out.print(" (max ", .{});
+            try emu.timebase.formatSeconds(p.max_lag_ps, out);
+            try out.print(")\n", .{});
+        }
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
@@ -322,6 +373,11 @@ const Run = struct {
     /// External resets of the board file.
     resets: *emu.board.ResetSchedule,
     reset_controller: *emu.reset.Controller,
+    /// Told when host CAN frames are queued between slices.
+    mem: *emu.memory.Memory,
+    can_bridges: []const *CanBridge,
+    /// Set when the run is paced to real time.
+    pacer: ?*emu.pacing.Pacer,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -336,13 +392,15 @@ const Run = struct {
     /// between slices.
     fn slices(self: Run, limits: Limits) !emu.probes.StopReason {
         const cpu = self.cpu;
+        const cycles_per_slice = if (self.pacer != null) paced_slice_cycles else slice_cycles;
+        var fd_warned = false;
         const reason: emu.probes.StopReason = while (true) {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
             if (interrupt_requested.load(.monotonic)) break .interrupted;
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
-            var slice_end = cpu.cycles +| slice_cycles;
+            var slice_end = cpu.cycles +| cycles_per_slice;
             if (limits.cycles) |max| slice_end = @min(slice_end, max);
             // Exact unless SYSCLK changes within the slice: the time limit is
             // then checked again after it.
@@ -354,6 +412,15 @@ const Run = struct {
                 try cpu.runUntil(target, slice_end)
             else
                 try cpu.run(slice_end);
+            if (self.pacer) |pacer| try pacer.pace(self.time.nowPs());
+            for (self.can_bridges) |bridge| {
+                if (try bridge.node.poll(self.time.nowPs()) != 0) self.mem.requestSync();
+                if (bridge.node.err) |err| return err;
+                if (bridge.node.stats.fd_dropped != 0 and !fd_warned) {
+                    fd_warned = true;
+                    try self.out.print("can {s}: FD frames are not forwarded to {s}\n", .{ bridge.bus.name, bridge.interface });
+                }
+            }
             if (self.pin_log) |log| try log.flush();
             for (self.bus_logs) |log| try log.flush();
             try self.flushBackends();
@@ -379,6 +446,55 @@ const Run = struct {
         };
     }
 };
+
+/// MCAN module bridged to a host SocketCAN interface: the module and the
+/// bridge are the nodes of a virtual CAN bus.
+const CanBridge = struct {
+    bus: emu.vbus.can.Bus,
+    interface: []const u8,
+    socket: emu.vbus.can_socketcan.SocketCan,
+    node: emu.vbus.can_bridge.HostBridge,
+
+    fn writeReport(self: *const CanBridge, out: *Io.Writer) !void {
+        const stats = self.node.stats;
+        try out.print("can {s} <-> {s}: {d} frames to host, {d} from host", .{
+            self.bus.name,
+            self.interface,
+            stats.to_host,
+            stats.from_host,
+        });
+        if (stats.unacked != 0) try out.print(", {d} unacknowledged", .{stats.unacked});
+        if (stats.fd_dropped != 0) try out.print(", {d} FD frames not forwarded", .{stats.fd_dropped});
+        if (stats.overflows != 0) try out.print(", {d} host frames lost (queue full)", .{stats.overflows});
+        try out.print("\n", .{});
+    }
+};
+
+/// Opens the bridge of `spec`, `<module>:<interface>`.
+fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8) !*CanBridge {
+    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
+    const module = spec[0..colon];
+    const interface = spec[colon + 1 ..];
+    if (interface.len == 0) return error.InvalidSpec;
+    const controller = if (std.ascii.eqlIgnoreCase(module, "MCANA"))
+        &periph.mcana
+    else if (std.ascii.eqlIgnoreCase(module, "MCANB"))
+        &periph.mcanb
+    else
+        return error.UnknownModule;
+    if (controller.bus != null) return error.ModuleInUse;
+    const bridge = try arena.create(CanBridge);
+    bridge.* = .{
+        .bus = .init(if (controller.instance == .a) "MCANA" else "MCANB", .{}),
+        .interface = interface,
+        .socket = try .open(interface),
+        .node = undefined,
+    };
+    bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));
+    try controller.attachBus(arena, &bridge.bus);
+    _ = try bridge.bus.attach(arena, .of(emu.vbus.can_bridge.HostBridge, &bridge.node));
+    return bridge;
+}
 
 /// Set on Ctrl-C: the run stops after the current slice, exports are finalized.
 var interrupt_requested: std.atomic.Value(bool) = .init(false);
