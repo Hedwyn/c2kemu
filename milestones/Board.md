@@ -31,10 +31,11 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M4.1 Off-chip component interface]] #M4
 - [ ] [[M4.2 Board file]] #M4
-- [ ] [[M4.3 I2C controller]] #M4
+- [ ] [[M4.3 Virtual I2C bus]] #M4
 - [ ] [[M4.4 I2C EEPROM model]] #M4
+- [ ] [[M4.5 Plugins]] #M4
+- [ ] [[M4.6 Bus observation]] #M4
 - [ ] [[M5.1 CAN bus model]] #M5
 - [ ] [[M5.2 MCAN controller]] #M5
 - [ ] [[M5.3 SocketCAN bridge and pacing]] #M5
@@ -68,6 +69,7 @@ kanban-plugin: board
 - [x] [[M3.5 Watchdog reset]] #M3
 - [x] [[M3.6 CPU timers]] #M3
 - [x] [[M3.7 Throughput and long runs]] #M3
+- [x] [[M4.1 Virtual bus framework]] #M4
 
 %% kanban:settings
 
