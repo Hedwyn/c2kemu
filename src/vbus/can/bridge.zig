@@ -1,0 +1,230 @@
+//! Host CAN bridge: a virtual CAN bus node standing for a CAN interface of the
+//! host (SocketCAN `vcan0`, a USB adapter), so that firmware talks to real
+//! tools and ECUs.
+//!
+//! Frames from the virtual bus are sent to the host at the end of their
+//! transmission. Host frames are picked up by `poll`, called by the run loop
+//! between CPU slices, and queued on the virtual bus at the emulated time of the
+//! poll: host traffic runs on wall-clock time, so the run must be paced to real
+//! time for both sides to agree on timing.
+//!
+//! Host frames were already acknowledged on the host bus: each one is sent once
+//! on the virtual bus, acknowledged or not. The host interface carries classic
+//! frames only; FD frames of the virtual bus are not forwarded.
+//!
+//! @date: 05.11.2026
+//! @author: Baptiste Pestourie
+
+const std = @import("std");
+const can = @import("bus.zig");
+
+const Frame = can.Frame;
+
+/// Type-erased host CAN interface.
+pub const Host = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Sends a classic frame on the host interface.
+        send_handler: *const fn (ctx: *anyopaque, frame: *const Frame) anyerror!void,
+        /// Next frame received by the host interface, null when none is
+        /// waiting. Never blocks.
+        receive_handler: *const fn (ctx: *anyopaque) anyerror!?Frame,
+    };
+
+    /// Wraps `ptr`, whose type provides public `send(*T, *const Frame) !void`
+    /// and `receive(*T) !?Frame`.
+    pub fn of(comptime T: type, ptr: *T) Host {
+        const gen = struct {
+            fn sendFn(ctx: *anyopaque, frame: *const Frame) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.send(frame);
+            }
+
+            fn receiveFn(ctx: *anyopaque) anyerror!?Frame {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.receive();
+            }
+
+            const vtable: VTable = .{ .send_handler = sendFn, .receive_handler = receiveFn };
+        };
+        return .{ .ctx = ptr, .vtable = &gen.vtable };
+    }
+};
+
+pub const HostBridge = struct {
+    host: Host,
+    /// Host frames waiting for the virtual bus, oldest first.
+    queue: [queue_capacity]Queued = undefined,
+    queue_start: usize = 0,
+    queue_len: usize = 0,
+    stats: Stats = .{},
+    /// First host send error. Frames are no longer forwarded afterwards.
+    err: ?anyerror = null,
+
+    pub const queue_capacity = 256;
+
+    const Queued = struct {
+        frame: Frame,
+        ready_ps: u64,
+    };
+
+    pub const Stats = struct {
+        /// Virtual bus frames sent to the host.
+        to_host: u64 = 0,
+        /// Host frames sent on the virtual bus.
+        from_host: u64 = 0,
+        /// FD frames of the virtual bus, not forwarded.
+        fd_dropped: u64 = 0,
+        /// Host frames lost to a full queue (virtual bus busy for long).
+        overflows: u64 = 0,
+        /// Host frames nobody acknowledged on the virtual bus.
+        unacked: u64 = 0,
+    };
+
+    pub fn init(host: Host) HostBridge {
+        return .{ .host = host };
+    }
+
+    /// Queues every frame the host received since the last poll, ready at
+    /// `now_ps`. Returns the number of frames queued: when non-zero, devices
+    /// on the bus must be told that a frame is pending.
+    pub fn poll(self: *HostBridge, now_ps: u64) !usize {
+        var count: usize = 0;
+        while (try self.host.vtable.receive_handler(self.host.ctx)) |frame| {
+            if (self.queue_len == queue_capacity) {
+                self.stats.overflows += 1;
+                continue;
+            }
+            self.queue[(self.queue_start + self.queue_len) % queue_capacity] = .{ .frame = frame, .ready_ps = now_ps };
+            self.queue_len += 1;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn nextTx(self: *HostBridge) ?can.TxRequest {
+        if (self.queue_len == 0) return null;
+        const head = &self.queue[self.queue_start];
+        return .{ .frame = &head.frame, .ready_ps = head.ready_ps };
+    }
+
+    pub fn onTxDone(self: *HostBridge, _: can.Time, _: *const Frame, acked: bool) void {
+        self.queue_start = (self.queue_start + 1) % queue_capacity;
+        self.queue_len -= 1;
+        self.stats.from_host += 1;
+        if (!acked) self.stats.unacked += 1;
+    }
+
+    pub fn onRx(self: *HostBridge, _: can.Time, frame: *const Frame) void {
+        if (frame.fd) {
+            self.stats.fd_dropped += 1;
+            return;
+        }
+        if (self.err != null) return;
+        self.host.vtable.send_handler(self.host.ctx, frame) catch |err| {
+            self.err = err;
+            return;
+        };
+        self.stats.to_host += 1;
+    }
+};
+
+const testing = std.testing;
+
+/// Host interface recording what it is sent and receiving from a list.
+const TestHost = struct {
+    incoming: []const Frame = &.{},
+    sent: [8]Frame = undefined,
+    sent_len: usize = 0,
+
+    pub fn send(self: *TestHost, frame: *const Frame) !void {
+        self.sent[self.sent_len] = frame.*;
+        self.sent_len += 1;
+    }
+
+    pub fn receive(self: *TestHost) !?Frame {
+        if (self.incoming.len == 0) return null;
+        defer self.incoming = self.incoming[1..];
+        return self.incoming[0];
+    }
+};
+
+/// Acknowledges everything and echoes each frame with its identifier + 1.
+const EchoNode = struct {
+    pending: ?Frame = null,
+    ready_ps: u64 = 0,
+    received_ps: [8]u64 = undefined,
+    received_len: usize = 0,
+
+    pub fn nextTx(self: *EchoNode) ?can.TxRequest {
+        const frame = &(self.pending orelse return null);
+        return .{ .frame = frame, .ready_ps = self.ready_ps };
+    }
+
+    pub fn onTxDone(self: *EchoNode, _: can.Time, _: *const Frame, acked: bool) void {
+        if (acked) self.pending = null;
+    }
+
+    pub fn onRx(self: *EchoNode, now: can.Time, frame: *const Frame) void {
+        self.received_ps[self.received_len] = now.ps;
+        self.received_len += 1;
+        if (frame.fd) return;
+        var echo = frame.*;
+        echo.id += 1;
+        self.pending = echo;
+        self.ready_ps = now.ps;
+    }
+};
+
+test "host frames queued at the poll time, bus frames forwarded to the host" {
+    var bus: can.Bus = .init("MCANA", .{});
+    defer bus.deinit(testing.allocator);
+    const incoming = [_]Frame{ .classic(0x100, false, &.{1}), .classic(0x12345678, true, &.{ 2, 3 }) };
+    var host: TestHost = .{ .incoming = &incoming };
+    var bridge: HostBridge = .init(.of(TestHost, &host));
+    var echo: EchoNode = .{};
+    _ = try bus.attach(testing.allocator, .of(HostBridge, &bridge));
+    _ = try bus.attach(testing.allocator, .of(EchoNode, &echo));
+
+    try testing.expectEqual(2, try bridge.poll(1_000_000));
+    try testing.expectEqual(0, try bridge.poll(2_000_000));
+    bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+
+    // Both host frames from the poll time, each echo winning arbitration
+    // against the next host frame.
+    try testing.expectEqual(2, echo.received_len);
+    try testing.expectEqual(1_000_000 + bus.frameDurationPs(&incoming[0]), echo.received_ps[0]);
+    try testing.expectEqual(2, bridge.stats.from_host);
+    try testing.expectEqual(2, host.sent_len);
+    try testing.expectEqual(0x101, host.sent[0].id);
+    try testing.expectEqual(0x12345679, host.sent[1].id);
+    try testing.expect(host.sent[1].extended);
+    try testing.expectEqualSlices(u8, &.{ 2, 3 }, host.sent[1].payload());
+    try testing.expectEqual(2, bridge.stats.to_host);
+}
+
+test "FD frames not forwarded, unacknowledged host frames sent once" {
+    var bus: can.Bus = .init("MCANA", .{});
+    defer bus.deinit(testing.allocator);
+    const incoming = [_]Frame{.classic(0x100, false, &.{1})};
+    var host: TestHost = .{ .incoming = &incoming };
+    var bridge: HostBridge = .init(.of(TestHost, &host));
+    var echo: EchoNode = .{};
+    _ = try bus.attach(testing.allocator, .of(HostBridge, &bridge));
+    const echo_id = try bus.attach(testing.allocator, .of(EchoNode, &echo));
+
+    bus.setFault(echo_id, .no_ack);
+    _ = try bridge.poll(0);
+    bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+    try testing.expectEqual(1, bridge.stats.unacked);
+    try testing.expectEqual(null, bridge.nextTx());
+
+    bus.setFault(echo_id, .none);
+    echo.pending = .{ .id = 0x300, .fd = true, .dlc = 9 };
+    echo.ready_ps = 2_000_000_000;
+    bus.advance(.{ .cycle = 0, .ps = 3_000_000_000 });
+    try testing.expectEqual(1, bridge.stats.fd_dropped);
+    try testing.expectEqual(0, host.sent_len);
+}
