@@ -16,6 +16,7 @@ const flash = @import("flash.zig");
 const reset = @import("reset.zig");
 const i2c_controller = @import("vbus/i2c/controller.zig");
 const can_controller = @import("vbus/can/controller.zig");
+const dcan = @import("dcan.zig");
 const trace = @import("trace.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
 
@@ -43,6 +44,8 @@ pub const Peripherals = struct {
     /// Not connected to any bus until `attachBus`.
     mcana: can_controller.Controller = undefined,
     mcanb: can_controller.Controller = undefined,
+    /// Initialization stub only, never on a bus.
+    cana: dcan.Dcan = .{},
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
         self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
@@ -75,6 +78,7 @@ pub const Peripherals = struct {
         try mem.attach(gpa, i2c_controller.base_i2cb, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2cb));
         try mem.attach(gpa, can_controller.base_mcana, can_controller.frame_words, mmio.Device.of(can_controller.Controller, &self.mcana));
         try mem.attach(gpa, can_controller.base_mcanb, can_controller.frame_words, mmio.Device.of(can_controller.Controller, &self.mcanb));
+        try mem.attach(gpa, dcan.base_cana, dcan.frame_words, mmio.Device.of(dcan.Dcan, &self.cana));
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then

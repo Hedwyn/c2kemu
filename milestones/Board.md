@@ -6,12 +6,12 @@ kanban-plugin: board
 
 ## Backlog
 
-- [ ] X1CNT: saturating counter (max 0x7FF on F28P65x) cleared by X1CNT.CLR, so crystal-clocked firmware gets past `SysCtl_pollX1Counter` (split from the PLL lock time / XTAL power-up item) #M3
-- [ ] ISA: VCU-II CRC subset used by CRC-32 helpers (`VCRCCLR`, `VCRC32L_1`, `VCRC32H_1`, `VMOV32 VCRC, loc` / `loc, VCRC`) #M3
-- [ ] ISA: forms used by production firmware beyond the examples: `PUSH/POP ST0/ST1`, `AND IER/IFR, #imm`, `MOV IER`, `DEC`, `NOT`, `CMP ARn/AH/AL, #imm`, shifts by T, `FFC`, `LB *XARn`, ISR context save (`PUSH/POP RB`, `MOV32 STF`, `NASP`, `IRET`) #M3
-- [ ] `UnknownOpcode` exit: print PC and opcode words #later
 - [ ] Flash wait states, prefetch and cache timing #later
 - [ ] PIE + interrupt entry/IRET (interrupt-driven blink, timer/MCAN/I2C interrupts) #later
+- [ ] ISA: ISR / fault-only forms left after the bootloader pass: `IRET`, `NASP`, `PUSH/POP RB`, `ITRAP0`, `ABORTI` (fault handlers of production firmware; needed with the PIE item) #later
+- [ ] DCAN (CANA) controller model on the CAN bus model: today a stub that only completes `CAN_initModule`, for firmware talking on DCAN #later
+- [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
+- [ ] Production bootloader acceptance run: EEPROM plugin with hardware info records so the firmware reports a real module identity, then flash an application over CAN and check it persists (`--flash_image`) #M6
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
 - [ ] Boot ROM emulation + other boot modes #later
 - [ ] CPU2 + IPC #later
@@ -34,7 +34,6 @@ kanban-plugin: board
 - [ ] Watchdog: WDINT to the PIE, 512 OSCCLK reset/interrupt pulse, check WDCHK/WDENINT semantics on the LaunchPad #later
 - [ ] CPU timers: Timer2 AUXPLLCLK source (needs an AUXPLL model), PCLKCR0 clock gating, FREE/SOFT emulation modes once a debugger halt exists #later
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` / `--load` #later
-- [ ] Flash: fresh device flash reads 0xFFFF (erased), memory starts zeroed; a new `--flash_image` file starts from zeros #later
 - [ ] Program images: TI-TXT / Motorola S-record / hex2000 boot table formats, `--flash_image` region check when the memory map changes (other devices) #later
 - [ ] Board presets as `--board <preset name>` without a file #later
 - [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN controller #M5
@@ -64,6 +63,8 @@ kanban-plugin: board
 ## Done
 
 **Complete**
+
+- [x] Production dual-bank bootloader (sealed hex) runs primary loader -> slot A -> live on vcan0: X1CNT counter, VCU CRC-32 subset, production ISA forms (`PUSH/POP ST0/ST1`, IER/IFR masks and moves, `DEC`, `NOT AX`, `ASR AX`, shifts by T, `CMP loc16,#imm`, `MIN/MAX`, `FFC`, `LB *XAR7`, `MOV32 STF`, `PUSH/POP AR1H:AR0H`), erased flash/OTP at start, DCAN init stub, fault exit prints PC and opcode words #M3
 
 - [x] [[M1.1 ELF loader and memory map]] #M1
 - [x] [[M1.2 C28x core subset]] #M1

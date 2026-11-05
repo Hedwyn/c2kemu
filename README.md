@@ -184,7 +184,8 @@ zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --flash_image fl
 ```
 
 Program images loaded in the run are written into the file too. RAM is not
-kept. The file holds every flash and OTP region of the memory map
+kept. Without a file (or with a new one), flash and OTP start erased (0xFFFF),
+as on a fresh device. The file holds every flash and OTP region of the memory map
 (`C2KFLASH`, then per region its start address and length in words, then the
 words, little-endian).
 

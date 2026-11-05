@@ -173,6 +173,8 @@ pub const Cpu = struct {
     /// FPU64 low halves R0L..R7L: Ra = RaH:RaL holds a double or a 64-bit integer.
     rl: [8]u32 = @splat(0),
     stf: Stf = .{},
+    /// VCU CRC result register.
+    vcrc: u32 = 0,
 
     /// Remaining repeat count loaded by RPT, applied to the next instruction.
     rptc: ?u8 = null,
@@ -1473,9 +1475,138 @@ pub const Cpu = struct {
                 const v: i64 = @bitCast(self.r64(i.reg2));
                 self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(v))));
             },
+
+            // ACC (production firmware set).
+            .add_acc_loc16_shift => {
+                const x = self.extend16(try self.readLoc16(i.loc)) << i.shift;
+                const c = self.st0.c;
+                self.acc = self.addSub32(self.acc, x, 0, false);
+                // With a 16-bit shift, a carry sets C but no carry leaves it unchanged.
+                if (i.shift == 16) self.st0.c = self.st0.c or c;
+            },
+            .and_acc_loc16 => {
+                self.acc &= try self.readLoc16(i.loc);
+                self.setNz32(self.acc);
+            },
+
+            // AX (production firmware set).
+            .asr_ax_imm, .asr_ax_t, .lsl_ax_t, .lsr_ax_t => {
+                const v = self.getAx(i.reg);
+                const s: u5 = if (i.op == .asr_ax_imm) i.shift else @truncate(self.t() & 0xF);
+                var r = v;
+                if (s == 0) {
+                    // Shift by T with T(3:0) = 0: value unchanged, C cleared.
+                    self.st0.c = false;
+                } else if (i.op == .lsl_ax_t) {
+                    const shifted = @as(u32, v) << s;
+                    self.st0.c = shifted & 0x1_0000 != 0;
+                    r = @truncate(shifted);
+                } else {
+                    self.st0.c = (v >> @intCast(s - 1)) & 1 != 0;
+                    r = if (i.op == .lsr_ax_t)
+                        @truncate(@as(u32, v) >> s)
+                    else
+                        @bitCast(@as(i16, @truncate(@as(i32, @as(i16, @bitCast(v))) >> s)));
+                }
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+            .not_ax => {
+                const r = ~self.getAx(i.reg);
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+            .min_ax_loc16, .max_ax_loc16 => {
+                const x = try self.readLoc16(i.loc);
+                const v = self.getAx(i.reg);
+                const a: i16 = @bitCast(v);
+                const b: i16 = @bitCast(x);
+                // Flags from AX - loc16.
+                _ = self.addSub16(v, x, true);
+                if ((i.op == .min_ax_loc16 and a > b) or (i.op == .max_ax_loc16 and a < b)) self.setAx(i.reg, x);
+            },
+
+            // loc16 (production firmware set).
+            .dec_loc16 => {
+                const op = try self.resolve(i.loc, .w16);
+                try self.write16(op, self.addSub16(try self.read16(op), 1, true));
+            },
+            .cmp_loc16_imm16s => {
+                const x = try self.readLoc16(i.loc);
+                const imm: u16 = @truncate(i.imm);
+                self.compare(@as(i16, @bitCast(x)), @as(i16, @bitCast(imm)), x, imm);
+            },
+            .mpyu_p_t_loc16 => self.p = @as(u32, self.t()) * try self.readLoc16(i.loc),
+
+            // Status registers. ST0/ST1 are pushed as raw 16-bit words.
+            .push_st0 => try self.push16(@bitCast(self.st0)),
+            .push_st1 => try self.push16(@bitCast(self.st1)),
+            .pop_st0 => self.st0 = @bitCast(try self.pop16()),
+            .pop_st1 => self.st1 = @bitCast(try self.pop16()),
+            .push_ar1h_ar0h => {
+                const v = (self.xar[1] & 0xFFFF_0000) | self.xar[0] >> 16;
+                try self.mem.write32(self.sp, v);
+                self.sp +%= 2;
+            },
+            .pop_ar1h_ar0h => {
+                self.sp -%= 2;
+                const v = try self.mem.read32(self.sp);
+                self.xar[0] = (v << 16) | (self.xar[0] & 0xFFFF);
+                self.xar[1] = (v & 0xFFFF_0000) | (self.xar[1] & 0xFFFF);
+            },
+
+            // Interrupt registers. Cycle counts assumed (not checked on hardware):
+            // 2 for the read-modify-write forms, 5 for MOV IER (pipeline protected).
+            .mov_loc16_ier => try self.store16(try self.resolve(i.loc, .w16), self.ier),
+            .mov_ier_loc16 => {
+                self.ier = try self.readLoc16(i.loc);
+                cyc = 5;
+            },
+            .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
+                const imm: u16 = @truncate(i.imm);
+                switch (i.op) {
+                    .and_ier_imm16 => self.ier &= imm,
+                    .or_ier_imm16 => self.ier |= imm,
+                    .and_ifr_imm16 => self.ifr &= imm,
+                    else => self.ifr |= imm,
+                }
+                cyc = 2;
+            },
+
+            // Program flow (production firmware set).
+            .ffc_imm22 => {
+                self.xar[7] = next;
+                new_pc = @truncate(i.imm);
+                cyc = 4;
+            },
+            .lb_xar7 => {
+                new_pc = @truncate(self.xar[7] & 0x3F_FFFF);
+                cyc = 4;
+            },
+
+            // FPU status moves.
+            .mov32_mem32_stf => try self.write32(try self.resolve(i.loc, .w32), @bitCast(self.stf)),
+            .mov32_stf_mem32 => self.stf = @bitCast(try self.readLoc32(i.loc)),
+
+            // VCU CRC-32 (polynomial 0x04C11DB7, MSB first, not reflected).
+            .vcrcclr => self.vcrc = 0,
+            .vcrc32l_1, .vcrc32h_1 => {
+                const v = try self.readLoc16(i.loc);
+                const byte: u8 = @truncate(if (i.op == .vcrc32l_1) v else v >> 8);
+                self.vcrc = crc32Byte(self.vcrc, byte);
+            },
+            .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32(i.loc),
+            .vmov32_mem32_vcrc => try self.write32(try self.resolve(i.loc, .w32), self.vcrc),
         }
 
         return .{ .pc = new_pc, .cycles = cyc, .event = event };
+    }
+
+    /// CRC-32 (polynomial 0x04C11DB7) of one byte, most significant bit first.
+    fn crc32Byte(crc: u32, byte: u8) u32 {
+        var r = crc ^ @as(u32, byte) << 24;
+        for (0..8) |_| r = if (r & 0x8000_0000 != 0) (r << 1) ^ 0x04C1_1DB7 else r << 1;
+        return r;
     }
 
     fn relative(self: *const Cpu, offset: i32) Address {

@@ -8,8 +8,9 @@
 //! published on the trace bus, as the `clocks.sysclk_hz` signal.
 //!
 //! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
-//! detection are not emulated. The crystal is assumed to be running, X1CNT and
-//! the XTAL power-up sequence are not emulated. AUXPLL registers are storage only.
+//! detection are not emulated. The crystal runs as soon as it is powered up
+//! (no start-up time): X1CNT counts its cycles from then on, which is what
+//! driverlib polls before switching to it. AUXPLL registers are storage only.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -35,6 +36,9 @@ pub const syspllsts_locks = 0x1;
 pub const sysclkdivsel_div = 0x3F;
 pub const sysclkdivsel_lsb = 0x100;
 pub const mcdcr_mclksts = 0x1;
+pub const x1cnt_max = 0x7FF;
+pub const x1cnt_clr = 0x1_0000;
+pub const xtalcr_oscoff = 0x1;
 
 pub const Clocks = struct {
     regs: Regs = .init,
@@ -47,6 +51,8 @@ pub const Clocks = struct {
     /// Bus SYSCLK changes are published on, and the `sysclk_hz` signal.
     trace: ?*trace.Bus = null,
     sysclk_signal: trace.SignalId = 0,
+    /// Time X1CNT last restarted from 0: cleared, or crystal powered up.
+    x1cnt_start_ps: u64 = 0,
 
     // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
     pub const Regs = mmio.RegisterFile(&.{
@@ -71,7 +77,8 @@ pub const Clocks = struct {
         .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32 },
         // MCLKSTS is never set: no missing clock is ever detected.
         .{ .name = "MCDCR", .offset = 0x2E, .width = .w32, .read_only = mcdcr_mclksts },
-        .{ .name = "X1CNT", .offset = 0x30, .width = .w32, .read_only = 0xFFFF_FFFF },
+        // Count computed on read; CLR (bit 16) restarts it.
+        .{ .name = "X1CNT", .offset = 0x30, .width = .w32, .read_only = 0xFFFE_FFFF },
         // Crystal oscillator powered down at reset.
         .{ .name = "XTALCR", .offset = 0x32, .width = .w32, .reset = 0x1 },
         .{ .name = "XTALCR2", .offset = 0x3A, .width = .w32 },
@@ -93,18 +100,41 @@ pub const Clocks = struct {
     }
 
     pub fn read(self: *Clocks, offset: mmio.Offset, width: mmio.Width) u32 {
+        const x1cnt = Regs.offsetOf("X1CNT");
+        if (offset == x1cnt or offset == x1cnt + 1) self.regs.set("X1CNT", self.x1Count());
         return self.regs.read(offset, width);
     }
 
     pub fn write(self: *Clocks, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        const xtal_was_off = self.regs.get("XTALCR") & xtalcr_oscoff != 0;
         self.regs.write(offset, value, width);
+        const xtal_on = self.regs.get("XTALCR") & xtalcr_oscoff == 0;
+        if (self.regs.get("X1CNT") & x1cnt_clr != 0 or (xtal_was_off and xtal_on)) {
+            self.regs.set("X1CNT", 0);
+            self.x1cnt_start_ps = self.nowPs();
+        }
         self.update();
+    }
+
+    /// X1CNT: crystal cycles since the last restart, saturating at `x1cnt_max`.
+    /// Stays 0 while the crystal is powered down. Without a time base, the
+    /// counter reads saturated.
+    fn x1Count(self: *const Clocks) u32 {
+        if (self.regs.get("XTALCR") & xtalcr_oscoff != 0) return 0;
+        const time = self.time_base orelse return x1cnt_max;
+        const cycles = (time.nowPs() - self.x1cnt_start_ps) * self.xtal_hz / 1_000_000_000_000;
+        return @intCast(@min(cycles, x1cnt_max));
+    }
+
+    fn nowPs(self: *const Clocks) u64 {
+        return if (self.time_base) |time| time.nowPs() else 0;
     }
 
     /// Device reset hook: back to INTOSC2 / 4.
     pub fn reset(self: *Clocks, kind: mmio.ResetKind) void {
         _ = kind;
         self.regs = .init;
+        self.x1cnt_start_ps = self.nowPs();
         self.update();
     }
 
@@ -233,4 +263,25 @@ test "oscillator source selection" {
     try std.testing.expectEqual(default_xtal_hz, clk.oscclkHz());
     clk.write(sel, 2, .w16);
     try std.testing.expectEqual(intosc1_hz, clk.oscclkHz());
+}
+
+test "X1CNT counts crystal cycles once powered up, saturates, restarts on CLR" {
+    var clk: Clocks = .{};
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, clk.sysclkHz());
+    clk.time_base = &time;
+    const x1cnt = Clocks.Regs.offsetOf("X1CNT");
+    // Crystal powered down at reset.
+    cycles = 1000;
+    try std.testing.expectEqual(0, clk.read(x1cnt, .w32));
+    clk.write(Clocks.Regs.offsetOf("XTALCR"), 0, .w16);
+    // 10 SYSCLK cycles at 2.5 MHz: 100 cycles of the 25 MHz crystal.
+    cycles = 1010;
+    try std.testing.expectEqual(100, clk.read(x1cnt, .w16));
+    cycles = 2000;
+    try std.testing.expectEqual(x1cnt_max, clk.read(x1cnt, .w32));
+    clk.write(x1cnt, x1cnt_max | x1cnt_clr, .w32);
+    try std.testing.expectEqual(0, clk.read(x1cnt, .w32));
+    cycles = 2001;
+    try std.testing.expectEqual(10, clk.read(x1cnt, .w32));
 }

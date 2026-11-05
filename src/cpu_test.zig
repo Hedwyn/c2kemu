@@ -2036,3 +2036,156 @@ test "FPU64: F32TOF64 / F64TOF32 / F64TOI64 / I64TOF64" {
     const r: u64 = @bitCast(@as(f64, 12345.0));
     try t.expectEqual(@as(u32, @truncate(r >> 32)), b.cpu.rh[3]);
 }
+
+// Production firmware set (bootloader).
+
+test "ADD ACC,loc16{<<16,<<s} / AND ACC,loc16" {
+    // ADD ACC,@AR4 ; ADD ACC,@AR4<<16 ; ADD ACC,@AR4<<3 ; AND ACC,@AR4
+    var b = try Bench.init(&.{ 0x81A4, 0x05A4, 0x5604, 0x03A4, 0x89A4 });
+    defer b.deinit();
+    b.cpu.acc = 1;
+    b.cpu.xar[4] = 2;
+    try b.exec(1, 1);
+    try t.expectEqual(3, b.cpu.acc);
+    // No carry: C unchanged by the 16-bit shift form.
+    b.cpu.st0.c = true;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0002_0003, b.cpu.acc);
+    try t.expect(b.cpu.st0.c);
+    try b.exec(1, 2);
+    try t.expectEqual(0x0002_0013, b.cpu.acc);
+    try b.exec(1, 1);
+    try t.expectEqual(2, b.cpu.acc);
+}
+
+test "ASR AX,#imm / LSL, LSR AX,T / NOT AX / MIN, MAX AX,loc16" {
+    // ASR AL,4 ; LSL AH,T ; LSR AL,T ; NOT AH ; MIN AL,@AH ; MAX AH,@AL
+    var b = try Bench.init(&.{ 0xFFA3, 0xFF67, 0xFF62, 0xFF5F, 0x5674, 0x00A8, 0x5673, 0x00A9 });
+    defer b.deinit();
+    b.cpu.acc = 0x1234_8018;
+    try b.exec(1, 1);
+    try t.expectEqual(0xF801, b.cpu.al());
+    try t.expect(b.cpu.st0.c);
+    try b.expectNz(true, false);
+    b.cpu.xt = 4 << 16;
+    try b.exec(1, 1);
+    try t.expectEqual(0x2340, b.cpu.ah());
+    try t.expect(b.cpu.st0.c);
+    try b.exec(1, 1);
+    try t.expectEqual(0x0F80, b.cpu.al());
+    try t.expect(!b.cpu.st0.c);
+    try b.exec(1, 1);
+    try t.expectEqual(0xDCBF, b.cpu.ah());
+    // Signed comparison: AH is negative.
+    try b.exec(1, 2);
+    try t.expectEqual(0xDCBF, b.cpu.al());
+    b.cpu.setAl(0x0001);
+    try b.exec(1, 2);
+    try t.expectEqual(0x0001, b.cpu.ah());
+}
+
+test "DEC loc16 / CMP loc16,#16bitSigned / MPYU P,T,loc16" {
+    // DEC @AR4 ; CMP @AR4,#-1 ; MPYU P,T,@AR4
+    var b = try Bench.init(&.{ 0x0BA4, 0x1BA4, 0xFFFF, 0x37A4 });
+    defer b.deinit();
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFF, b.cpu.xar[4]);
+    try b.expectNz(true, false);
+    try t.expect(!b.cpu.st0.c);
+    try b.exec(1, 2);
+    try b.expectNz(false, true);
+    try t.expect(b.cpu.st0.c);
+    b.cpu.xt = 0xFFFF_0000;
+    b.cpu.xar[4] = 2;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0001_FFFE, b.cpu.p);
+}
+
+test "PUSH/POP ST0, ST1, AR1H:AR0H" {
+    // PUSH ST0 ; PUSH ST1 ; PUSH AR1H:AR0H ; POP AR1H:AR0H ; POP ST1 ; POP ST0
+    var b = try Bench.init(&.{ 0x7618, 0x7608, 0x0005, 0x0003, 0x7600, 0x7613 });
+    defer b.deinit();
+    b.cpu.st0.tc = true;
+    const st0 = b.cpu.st0;
+    const st1 = b.cpu.st1;
+    b.cpu.xar[0] = 0xAAAA_0000;
+    b.cpu.xar[1] = 0xBBBB_0000;
+    try b.exec(1, 1);
+    try b.exec(1, 1);
+    try b.exec(1, 1);
+    try t.expectEqual(0x404, b.cpu.sp);
+    try t.expectEqual(0xBBBB_AAAA, try b.rd32(0x402));
+    b.cpu.xar[0] = 0x1234;
+    b.cpu.xar[1] = 0x5678;
+    try b.exec(1, 1);
+    try t.expectEqual(0xAAAA_1234, b.cpu.xar[0]);
+    try t.expectEqual(0xBBBB_5678, b.cpu.xar[1]);
+    b.cpu.st0 = .{};
+    b.cpu.st1 = .{ .intm = false };
+    try b.exec(1, 1);
+    try b.exec(1, 1);
+    try t.expectEqual(st0, b.cpu.st0);
+    try t.expectEqual(st1, b.cpu.st1);
+    try t.expectEqual(0x400, b.cpu.sp);
+}
+
+test "IER / IFR moves and masks" {
+    // OR IER,#3 ; AND IER,#1 ; MOV @AR4,IER ; MOV IER,@AH ; OR IFR,#0xF0 ; AND IFR,#0x10
+    var b = try Bench.init(&.{ 0x7623, 0x0003, 0x7626, 0x0001, 0x20A4, 0x23A8, 0x7627, 0x00F0, 0x762F, 0x0010 });
+    defer b.deinit();
+    try b.exec(2, 2);
+    try b.exec(2, 2);
+    try t.expectEqual(1, b.cpu.ier);
+    try b.exec(1, 1);
+    try t.expectEqual(1, b.cpu.xar[4]);
+    b.cpu.setAh(0x8001);
+    try b.exec(5, 1);
+    try t.expectEqual(0x8001, b.cpu.ier);
+    try b.exec(2, 2);
+    try b.exec(2, 2);
+    try t.expectEqual(0x10, b.cpu.ifr);
+}
+
+test "FFC XAR7,22bit / LB *XAR7" {
+    // FFC XAR7,0x008004 ; NOP ; NOP ; LB *XAR7
+    var b = try Bench.init(&.{ 0x00C0, 0x8004, 0x7700, 0x7700, 0x7620 });
+    defer b.deinit();
+    try b.exec(4, null);
+    try t.expectEqual(code_base + 4, b.cpu.pc);
+    try t.expectEqual(code_base + 2, b.cpu.xar[7]);
+    try b.exec(4, null);
+    try t.expectEqual(code_base + 2, b.cpu.pc);
+}
+
+test "VCU CRC-32: VCRCCLR / VMOV32 / VCRC32L_1 / VCRC32H_1" {
+    // VCRCCLR ; VMOV32 VCRC,*+XAR4[0] ; ADDB XAR4,#2 ;
+    // 4 x (VCRC32L_1 *+XAR4[0] ; VCRC32H_1 *XAR4++) ; VCRC32L_1 *+XAR4[0] ; VMOV32 *+XAR4[2],VCRC
+    var code: [20]u16 = undefined;
+    @memcpy(code[0..4], &[_]u16{ 0xE524, 0xE3F2, 0x00C4, 0xDC02 });
+    for (0..4) |k| @memcpy(code[4 + 4 * k ..][0..4], &[_]u16{ 0xE2C1, 0x00C4, 0xE2C2, 0x0084 });
+    var b = try Bench.init(&(code ++ [_]u16{ 0xE2C1, 0x00C4, 0xE206, 0x00D4 }));
+    defer b.deinit();
+    b.cpu.vcrc = 0x1234;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.vcrc);
+    // CRC-32/MPEG-2 of "123456789", 16-bit words fed low byte first.
+    b.cpu.xar[4] = data;
+    try b.wr32(data, 0xFFFF_FFFF);
+    for ([_]u16{ 0x3231, 0x3433, 0x3635, 0x3837, 0xFF39 }, 0..) |word, k| try b.wr(data + 2 + @as(Address, @intCast(k)), word);
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + code.len + 4, 100));
+    try t.expectEqual(0x0376_E6E7, b.cpu.vcrc);
+    try t.expectEqual(0x0376_E6E7, try b.rd32(data + 8));
+}
+
+test "MOV32 mem32,STF / MOV32 STF,mem32" {
+    // MOV32 *+XAR4[0],STF ; MOV32 STF,*+XAR4[2]
+    var b = try Bench.init(&.{ 0xE200, 0x00C4, 0xE280, 0x00D4 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    b.cpu.stf.zf = true;
+    try b.wr32(data + 2, 0x4);
+    try b.exec(1, 2);
+    try t.expectEqual(@as(u32, @bitCast(b.cpu.stf)), try b.rd32(data));
+    try b.exec(1, 2);
+    try t.expect(b.cpu.stf.nf and !b.cpu.stf.zf);
+}

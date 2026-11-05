@@ -128,7 +128,7 @@ test "invalid flash image files" {
     try testing.expectError(error.NotFlash, restore(&mem, magic ++ "\xFF\xFF\x09\x00\x02\x00\x00\x00\x34\x12\x78\x56"));
     // Nothing written by a rejected file.
     try testing.expectError(error.NotFlash, restore(&mem, magic ++ "\x00\x00\x08\x00\x01\x00\x00\x00\x34\x12" ++ "\x00\xC0\x00\x00\x01\x00\x00\x00\x34\x12"));
-    try testing.expectEqual(0, try mem.read16(0x080000));
+    try testing.expectEqual(0xFFFF, try mem.read16(0x080000));
     try restore(&mem, magic ++ "\x00\x00\x08\x00\x01\x00\x00\x00\x34\x12");
     try testing.expectEqual(0x1234, try mem.read16(0x080000));
 }

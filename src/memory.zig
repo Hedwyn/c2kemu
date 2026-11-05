@@ -196,11 +196,16 @@ pub const Memory = struct {
     ignored_writes_signal: trace.SignalId = 0,
     ignored_addr_signal: trace.SignalId = 0,
 
-    /// All mapped memory starts zeroed, with no device attached.
+    /// Flash and OTP start erased (0xFFFF, as on a fresh device), the rest of
+    /// mapped memory zeroed, with no device attached.
     pub fn init(gpa: std.mem.Allocator, regions: []const Region) std.mem.Allocator.Error!Memory {
         const words = try gpa.alloc(u16, address_space_words);
         errdefer gpa.free(words);
         @memset(words, 0);
+        for (regions) |region| switch (region.kind) {
+            .flash, .otp => @memset(words[region.start..region.end()], 0xFFFF),
+            else => {},
+        };
 
         const page_region = try gpa.create([page_count]u8);
         errdefer gpa.destroy(page_region);
@@ -469,10 +474,11 @@ test "CPU writes to flash, OTP and ROM are ignored and counted; programming writ
 
     try mem.program16(0x080000, 0x1234);
     try mem.write16(0x080000, 0xFFFF);
-    try mem.write32(0x078000, 0xFFFF_FFFF);
+    try mem.write32(0x078000, 0);
     try mem.write16(0x3FFFC0, 0xFFFF);
     try std.testing.expectEqual(0x1234, try mem.read16(0x080000));
-    try std.testing.expectEqual(0, try mem.read32(0x078000));
+    // OTP starts erased.
+    try std.testing.expectEqual(0xFFFF_FFFF, try mem.read32(0x078000));
     try std.testing.expectEqual(0, try mem.read16(0x3FFFC0));
     try std.testing.expectEqual(3, mem.ignored_writes);
     try mem.write16(0x8000, 1);
