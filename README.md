@@ -188,6 +188,21 @@ of each supported role (I2C target, I2C tap). `create` reads the participant's
 `params` through the host; unread parameters are rejected as unknown.
 `plugins/test/registers.zig` (with C and C++ versions) is a reference.
 
+Plugins shipped with the emulator:
+
+* `plugins/eeprom_24xx/eeprom_24xx.zig` (`eeprom_24xx`): 24xx serial EEPROM
+  (24LC64, 24LC256, 24LC512, 24AA256UID with its factory EUI-48 / EUI-64 /
+  serial number), page write, ack polling during the write cycle, write
+  protection, contents kept in a backing file across runs:
+
+  ```toml
+  [[participant]]
+  bus = "i2c.I2CA"
+  address = 0x50
+  model = "eeprom_24xx"
+  params = { part = "24AA256UID", file = "eeprom.bin", serial = 0x1234 }
+  ```
+
 Limits: one source file per C/C++ plugin (Zig: root file and its relative
 imports), no extra link libraries, C++ needs C++20 and its exceptions must not
 escape callbacks, callbacks must not block.

@@ -149,10 +149,29 @@ pub fn build(b: *std.Build) void {
     const run_plugin_tests = b.addRunArtifact(plugin_tests);
     run_plugin_tests.has_side_effects = true;
 
+    // EEPROM plugin against the `i2c_eeprom` firmware.
+    const eeprom_plugin = pluginRegistry(b, plugin_api, &.{b.path("plugins/eeprom_24xx/eeprom_24xx.zig")}, target, optimize);
+    const eeprom_test_mod = b.createModule(.{
+        .root_source_file = b.path("plugins/eeprom_24xx/eeprom_24xx_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "c2000_emulator", .module = mod },
+            .{ .name = "plugin_registry", .module = eeprom_plugin },
+        },
+    });
+    eeprom_test_mod.addAnonymousImport("i2c_eeprom_elf", .{
+        .root_source_file = b.path("examples/i2c_eeprom/i2c_eeprom.out"),
+    });
+    const run_eeprom_tests = b.addRunArtifact(b.addTest(.{ .root_module = eeprom_test_mod }));
+    run_eeprom_tests.setCwd(b.path("."));
+    run_eeprom_tests.has_side_effects = true;
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_plugin_tests.step);
+    test_step.dependOn(&run_eeprom_tests.step);
 }
 
 /// Module listing the descriptors of the plugins in `sources`
