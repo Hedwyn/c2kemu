@@ -9,12 +9,17 @@
 //! where a device reset lands when the boot pins select "boot to flash". The boot
 //! ROM itself is not run: the CPU starts from its reset state.
 //!
+//! Several program images can be loaded in one run (`Image`: ELF executables or
+//! Intel hex files), e.g. a bootloader and an application; images writing the
+//! same addresses are reported by `findOverlaps`, the last one loaded wins.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
 const elf_mod = @import("elf.zig");
 const memory = @import("memory.zig");
+const ihex = @import("ihex.zig");
 
 const Elf = elf_mod.Elf;
 const Memory = memory.Memory;
@@ -61,6 +66,143 @@ pub fn entryPoint(elf: *const Elf, boot: Boot) Error!Address {
         .flash => flash_entry,
         .auto => if (programsFlashEntry(elf)) flash_entry else elf_entry,
     };
+}
+
+/// Program image: what it writes to memory, and where it starts.
+pub const Image = struct {
+    /// File name, for reports.
+    name: []const u8,
+    /// Loadable words: ELF segments at their load address, or hex data.
+    blocks: []const ihex.Block,
+    /// ELF entry point, or hex start address record.
+    entry: ?u32,
+    /// Sections and symbols, ELF images only.
+    elf: ?Elf,
+
+    pub const ParseError = error{OddSegmentSize} || elf_mod.ParseError || ihex.ParseError;
+
+    /// ELF executable when `bytes` starts with the ELF magic, Intel hex
+    /// otherwise. `bytes` must outlive the image (ELF sections and symbols
+    /// point into it).
+    pub fn parse(gpa: std.mem.Allocator, name: []const u8, bytes: []const u8, diag: ?*ihex.Diagnostic) ParseError!Image {
+        if (std.mem.startsWith(u8, bytes, "\x7fELF")) {
+            var elf = try Elf.parse(gpa, bytes);
+            errdefer elf.deinit(gpa);
+            return .{ .name = name, .blocks = try elfBlocks(gpa, &elf), .entry = elf.entry, .elf = elf };
+        }
+        const hex = try ihex.parse(gpa, bytes, diag);
+        return .{ .name = name, .blocks = hex.blocks, .entry = hex.entry, .elf = null };
+    }
+
+    pub fn deinit(self: *Image, gpa: std.mem.Allocator) void {
+        for (self.blocks) |block| gpa.free(block.words);
+        gpa.free(self.blocks);
+        if (self.elf) |*elf| elf.deinit(gpa);
+    }
+
+    /// Copies the image into `mem`, as `load` does.
+    pub fn load(self: *const Image, mem: *Memory) Error!void {
+        for (self.blocks) |block| {
+            if (block.end() > memory.address_space_words) return error.AddressOutOfRange;
+            for (block.words, 0..) |word, i| try mem.program16(@intCast(block.start + i), word);
+        }
+    }
+
+    /// Address the CPU starts from for `boot`; `.elf` is the image's own
+    /// entry point, which an Intel hex file may not have.
+    pub fn entryPoint(self: *const Image, boot: Boot) (Error || error{NoEntryPoint})!Address {
+        const own_entry = self.entry orelse 0;
+        if (self.entry != null and own_entry >= memory.address_space_words) return error.AddressOutOfRange;
+        return switch (boot) {
+            .flash => flash_entry,
+            .elf => if (self.entry != null) @intCast(own_entry) else error.NoEntryPoint,
+            .auto => if (self.covers(flash_entry))
+                flash_entry
+            else if (self.entry != null)
+                @intCast(own_entry)
+            else
+                error.NoEntryPoint,
+        };
+    }
+
+    fn covers(self: *const Image, addr: Address) bool {
+        for (self.blocks) |block| {
+            if (block.start <= addr and addr < block.end()) return true;
+        }
+        return false;
+    }
+
+    fn elfBlocks(gpa: std.mem.Allocator, elf: *const Elf) (error{OddSegmentSize} || std.mem.Allocator.Error)![]const ihex.Block {
+        var blocks: std.ArrayList(ihex.Block) = .empty;
+        errdefer {
+            for (blocks.items) |block| gpa.free(block.words);
+            blocks.deinit(gpa);
+        }
+        for (elf.segments) |segment| {
+            if (segment.kind != elf_mod.pt_load or segment.data.len == 0) continue;
+            if (segment.data.len % 2 != 0) return error.OddSegmentSize;
+            const words = try gpa.alloc(u16, segment.data.len / 2);
+            for (words, 0..) |*word, i| word.* = std.mem.readInt(u16, segment.data[i * 2 ..][0..2], .little);
+            blocks.append(gpa, .{ .start = segment.paddr, .words = words }) catch |err| {
+                gpa.free(words);
+                return err;
+            };
+        }
+        return blocks.toOwnedSlice(gpa);
+    }
+};
+
+/// Range written by two images, `first` < `second` (indexes in the image list).
+pub const Overlap = struct {
+    first: usize,
+    second: usize,
+    start: u32,
+    /// Exclusive.
+    end: u64,
+};
+
+/// Address ranges written by more than one of `images`, by address. Adjacent
+/// ranges of the same two images are merged.
+pub fn findOverlaps(gpa: std.mem.Allocator, images: []const Image) std.mem.Allocator.Error![]Overlap {
+    const Ref = struct {
+        block: ihex.Block,
+        image: usize,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.block.start < b.block.start;
+        }
+    };
+    var refs: std.ArrayList(Ref) = .empty;
+    defer refs.deinit(gpa);
+    for (images, 0..) |image, index| {
+        for (image.blocks) |block| try refs.append(gpa, .{ .block = block, .image = index });
+    }
+    std.mem.sort(Ref, refs.items, {}, Ref.lessThan);
+    var overlaps: std.ArrayList(Overlap) = .empty;
+    errdefer overlaps.deinit(gpa);
+    // Block reaching furthest so far.
+    var reach_end: u64 = 0;
+    var reach_image: usize = 0;
+    for (refs.items) |ref| {
+        const start = ref.block.start;
+        if (start < reach_end and ref.image != reach_image) {
+            const found: Overlap = .{
+                .first = @min(ref.image, reach_image),
+                .second = @max(ref.image, reach_image),
+                .start = start,
+                .end = @min(ref.block.end(), reach_end),
+            };
+            const last = if (overlaps.items.len != 0) &overlaps.items[overlaps.items.len - 1] else null;
+            if (last != null and last.?.first == found.first and last.?.second == found.second and last.?.end >= found.start) {
+                last.?.end = @max(last.?.end, found.end);
+            } else try overlaps.append(gpa, found);
+        }
+        if (ref.block.end() > reach_end) {
+            reach_end = ref.block.end();
+            reach_image = ref.image;
+        }
+    }
+    return overlaps.toOwnedSlice(gpa);
 }
 
 fn programsFlashEntry(elf: *const Elf) bool {
@@ -134,4 +276,73 @@ test "led_blink.out loads and matches led_blink.map" {
     }
     // NOBITS sections stay zeroed.
     try testing.expectEqual(0, try mem.read16(0xa800));
+}
+
+test "Intel hex image loads as its ELF executable" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var elf_image = try Image.parse(gpa, "flash_blink.out", @embedFile("flash_blink_elf"), null);
+    defer elf_image.deinit(gpa);
+    var hex_image = try Image.parse(gpa, "flash_blink.hex", @embedFile("flash_blink_hex"), null);
+    defer hex_image.deinit(gpa);
+    try testing.expect(elf_image.elf != null and hex_image.elf == null);
+    try testing.expectEqual(flash_entry, try hex_image.entryPoint(.auto));
+    try testing.expectEqual(try elf_image.entryPoint(.auto), try hex_image.entryPoint(.auto));
+
+    var from_elf = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    defer from_elf.deinit(gpa);
+    var from_hex = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    defer from_hex.deinit(gpa);
+    try elf_image.load(&from_elf);
+    try hex_image.load(&from_hex);
+    try testing.expectEqualSlices(u16, from_elf.words, from_hex.words);
+
+    const images = [_]Image{ elf_image, hex_image };
+    const overlaps = try findOverlaps(gpa, &images);
+    defer gpa.free(overlaps);
+    try testing.expect(overlaps.len != 0);
+    for (overlaps) |overlap| try testing.expect(overlap.first == 0 and overlap.second == 1);
+}
+
+test "ELF and Intel hex images loaded together" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // RAM image, then a flash image.
+    var images = [_]Image{
+        try Image.parse(gpa, "led_blink.out", @embedFile("led_blink_elf"), null),
+        try Image.parse(gpa, "flash_blink.hex", @embedFile("flash_blink_hex"), null),
+    };
+    defer for (&images) |*image| image.deinit(gpa);
+    const overlaps = try findOverlaps(gpa, &images);
+    defer gpa.free(overlaps);
+    try testing.expectEqual(0, overlaps.len);
+
+    var mem = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    defer mem.deinit(gpa);
+    for (&images) |*image| try image.load(&mem);
+    // `code_start` of both: LB to their `_c_int00`.
+    try testing.expectEqual(0x0040, try mem.read16(0x000000));
+    try testing.expectEqual(0x0048, try mem.read16(flash_entry));
+    try testing.expectEqual(0x0000, try images[0].entryPoint(.auto));
+    try testing.expectEqual(flash_entry, try images[1].entryPoint(.auto));
+}
+
+test "overlapping images" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const a: [0x10]u16 = @splat(0);
+    const b: [0x10]u16 = @splat(1);
+    const images = [_]Image{
+        .{ .name = "a", .blocks = &.{ .{ .start = 0x100, .words = &a }, .{ .start = 0x110, .words = &a } }, .entry = null, .elf = null },
+        .{ .name = "b", .blocks = &.{.{ .start = 0x108, .words = &b }}, .entry = null, .elf = null },
+        .{ .name = "c", .blocks = &.{.{ .start = 0x200, .words = &b }}, .entry = null, .elf = null },
+    };
+    const overlaps = try findOverlaps(gpa, &images);
+    defer gpa.free(overlaps);
+    try testing.expectEqual(1, overlaps.len);
+    try testing.expectEqual(Overlap{ .first = 0, .second = 1, .start = 0x108, .end = 0x118 }, overlaps[0]);
+    try testing.expectError(error.NoEntryPoint, images[0].entryPoint(.auto));
+    try testing.expectEqual(flash_entry, try images[0].entryPoint(.flash));
 }

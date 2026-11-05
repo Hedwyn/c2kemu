@@ -1,5 +1,5 @@
 //! C2000 (C28x) emulator library: emulated memory, peripheral models, device
-//! reset, executable loading, CPU core, function call interception and the
+//! reset, program image loading (ELF, Intel hex), persistent flash, CPU core, function call interception and the
 //! Flash API model built on it, emulated time, trace bus and run probes, export
 //! backends, virtual buses to off-chip devices, board files describing those
 //! devices.
@@ -21,7 +21,9 @@ pub const flash = @import("flash.zig");
 pub const reset = @import("reset.zig");
 pub const peripherals = @import("peripherals.zig");
 pub const elf = @import("elf.zig");
+pub const ihex = @import("ihex.zig");
 pub const loader = @import("loader.zig");
+pub const flash_image = @import("flash_image.zig");
 pub const decode = @import("decode.zig");
 pub const cpu = @import("cpu.zig");
 pub const hooks = @import("hooks.zig");

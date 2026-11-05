@@ -1,5 +1,7 @@
 //! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
-//! memory, prints its sections and global symbols, then runs it from its entry
+//! memory, along with other program images (ELF or Intel hex, `--load`) and the
+//! flash content saved by a previous run (`--flash_image`, saved again at the
+//! end), prints its sections and global symbols, then runs it from its entry
 //! point (flash entry 0x80000 for flash images, as after a device reset, or the
 //! ELF entry point, as after a debugger load) until a cycle budget or emulated
 //! time limit is spent, an `ESTOP0` is hit, optionally a given symbol is
@@ -68,10 +70,12 @@ const Options = struct {
     board: ?[]const u8 = null,
     list_plugins: bool = false,
     can: ?[]const u8 = null,
+    load: ?[]const u8 = null,
+    flash_image: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
-    .{ .name = "program", .help = "C28x executable (.out) to load" },
+    .{ .name = "program", .help = "C28x executable (.out) or Intel hex image (hex2000 --romwidth=16 --memwidth=16) to load and run" },
 };
 
 const opt_doc = [_]easycli.OptionInfo{
@@ -89,6 +93,8 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
     .{ .name = "board", .help = "Board file (TOML): crystal frequency, external resets, parts on the virtual buses" },
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
+    .{ .name = "load", .help = "Other program image loaded after the program, ELF or Intel hex, repeatable (e.g. a bootloader)" },
+    .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
     .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time" },
 };
 
@@ -157,8 +163,24 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, params.args.program, arena, .limited(64 << 20));
-    var elf = try emu.elf.Elf.parse(arena, bytes);
+    // The program, then each `--load`, in order.
+    const image_paths = try imagePaths(arena, params.args.program, argv);
+    const images = try arena.alloc(emu.loader.Image, image_paths.len);
+    for (images, image_paths) |*image, path| {
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20));
+        var hex_diag: emu.ihex.Diagnostic = .{};
+        image.* = emu.loader.Image.parse(arena, path, bytes, &hex_diag) catch |err| {
+            try out.print("{s}: not a C28x executable nor an Intel hex image ({t}", .{ path, err });
+            if (hex_diag.line != 0) try out.print(", line {d}", .{hex_diag.line});
+            try out.print(")\n", .{});
+            try out.flush();
+            return;
+        };
+    }
+    // Symbols (--stop_at, --vcd_mark, hooked functions) come from the first ELF image.
+    const elf: emu.elf.Elf = for (images) |image| {
+        if (image.elf) |elf| break elf;
+    } else .{ .entry = 0, .sections = &.{}, .segments = &.{}, .symbols = &.{} };
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
@@ -187,15 +209,56 @@ pub fn main(init: std.process.Init) !void {
             try bridges.append(arena, bridge);
         }
     }
-    _ = try emu.loader.load(&mem, &elf);
-    const entry = try emu.loader.entryPoint(&elf, params.options.boot);
-
-    try out.print("entry point: 0x{x:0>6}\n\nsections (words):\n", .{entry});
-    for (elf.sections) |section| {
-        if (!section.isAlloc() or section.size_bytes == 0) continue;
-        const region = if (mem.regionAt(@intCast(section.addr))) |reg| reg.name else "<unmapped>";
-        try out.print("  {s:<16} 0x{x:0>6} 0x{x:0>6}  {s}\n", .{ section.name, section.addr, section.sizeWords(), region });
+    if (params.options.flash_image) |path| {
+        if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20))) |bytes| {
+            emu.flash_image.restore(&mem, bytes) catch |err| {
+                try out.print("--flash_image {s}: {s}\n", .{ path, switch (err) {
+                    error.NotFlashImage => "not a flash image file",
+                    error.Truncated => "truncated",
+                    error.NotFlash => "content outside flash and OTP",
+                } });
+                try out.flush();
+                return;
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => try out.print("flash image {s}: new file, saved at the end of the run\n\n", .{path}),
+            else => return err,
+        }
     }
+    for (images) |*image| try image.load(&mem);
+    const entry = images[0].entryPoint(params.options.boot) catch |err| switch (err) {
+        error.NoEntryPoint => {
+            try out.print("{s}: no entry point (Intel hex without start address), use --boot flash\n", .{images[0].name});
+            try out.flush();
+            return;
+        },
+        else => return err,
+    };
+
+    try out.print("entry point: 0x{x:0>6}\n", .{entry});
+    for (images) |image| {
+        if (image_paths.len > 1) try out.print("\n{s}:", .{image.name});
+        if (image.elf) |image_elf| {
+            try out.print("\nsections (words):\n", .{});
+            for (image_elf.sections) |section| {
+                if (!section.isAlloc() or section.size_bytes == 0) continue;
+                try out.print("  {s:<16} 0x{x:0>6} 0x{x:0>6}  {s}\n", .{ section.name, section.addr, section.sizeWords(), regionName(&mem, section.addr) });
+            }
+        } else {
+            try out.print("\nblocks (words):\n", .{});
+            for (image.blocks) |block| {
+                try out.print("  0x{x:0>6} 0x{x:0>6}  {s}\n", .{ block.start, block.words.len, regionName(&mem, block.start) });
+            }
+        }
+    }
+    const overlaps = try emu.loader.findOverlaps(arena, images);
+    for (overlaps) |overlap| try out.print("\n{s} overwrites {s} at 0x{x:0>6}-0x{x:0>6}", .{
+        images[overlap.second].name,
+        images[overlap.first].name,
+        overlap.start,
+        overlap.end - 1,
+    });
+    if (overlaps.len != 0) try out.print("\n", .{});
 
     try out.print("\nglobal symbols:\n", .{});
     for (elf.symbols) |symbol| {
@@ -325,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
+        try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
         if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
         for (bus_logs.items) |log| log.finish() catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
@@ -362,6 +426,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
+    try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
     if (flash_api.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{flash_api.ignored_commands});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
@@ -543,6 +608,33 @@ fn listPlugins(io: Io) !void {
         }
     }
     try out.flush();
+}
+
+/// Image files of the command line: the program, then every `--load`, in
+/// order (scanned from the raw arguments, as `exportSpecs`).
+fn imagePaths(arena: std.mem.Allocator, program: []const u8, argv: []const [:0]const u8) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    try paths.append(arena, program);
+    var i: usize = 1;
+    while (i + 1 < argv.len) : (i += 1) {
+        if (!std.mem.eql(u8, argv[i], "--load")) continue;
+        try paths.append(arena, argv[i + 1]);
+        i += 1;
+    }
+    return paths.items;
+}
+
+fn regionName(mem: *const emu.memory.Memory, addr: u32) []const u8 {
+    if (addr >= emu.memory.address_space_words) return "<unmapped>";
+    return if (mem.regionAt(@intCast(addr))) |region| region.name else "<unmapped>";
+}
+
+/// Saves the flash and OTP content to `path`, when given.
+fn saveFlashImage(io: Io, arena: std.mem.Allocator, out: *Io.Writer, mem: *const emu.memory.Memory, path: ?[]const u8) !void {
+    const file = path orelse return;
+    const bytes = try emu.flash_image.encode(arena, mem);
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes }) catch |err|
+        try out.print("flash image {s}: saving failed ({t})\n", .{ file, err });
 }
 
 /// Every `--export` spec and `--vcd` shorthand of the command line, in order.

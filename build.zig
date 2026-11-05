@@ -73,6 +73,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("flash_blink_elf", .{
         .root_source_file = b.path("examples/flash_blink/flash_blink.out"),
     });
+    test_mod.addAnonymousImport("flash_blink_hex", .{
+        .root_source_file = b.path("examples/flash_blink/flash_blink.hex"),
+    });
     test_mod.addAnonymousImport("watchdog_reset_elf", .{
         .root_source_file = b.path("examples/watchdog_reset/watchdog_reset.out"),
     });

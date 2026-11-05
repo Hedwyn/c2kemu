@@ -76,3 +76,6 @@ zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 1
 
 The `Fapi_*` functions run as the emulator's Flash API model. GPIO12 goes low
 (LED on) at 19.7 ms, after the 15 ms sector erase; `flash_result.step` reads 7.
+
+With `--flash_image <file>`, the programmed sector is saved at the end of the
+run and found again by the next run using the same file.

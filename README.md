@@ -8,8 +8,9 @@ First target: F28P650DK, CPU1 only (no CLA)
 
 ## Status
 
-The emulator loads an executable into the emulated F28P65x CPU1 memory map the
-way a debugger or flash programmer would (sections copied to their load
+The emulator loads an executable (or an Intel hex image, along with other
+images) into the emulated F28P65x CPU1 memory map the way a debugger or flash
+programmer would (sections copied to their load
 addresses, flash included) and executes it on a C28x core model with
 per-instruction cycle counts. Flash images start at 0x80000, as after a device
 reset in "boot to flash" mode; RAM images start at their ELF entry point. The
@@ -169,6 +170,42 @@ stopped at 0x00c551 after 19132450 cycles, 0.100000005002 s (time_limit)
 
 The LED turns on once the sector is erased, programmed and verified. Each
 call to a hooked function is published on the trace bus as `hook.<function>`.
+
+### Persistent flash
+
+`--flash_image <file>` keeps flash and OTP content across runs, as on a
+device: the file is restored before the program images are loaded and saved
+at the end of the run (created when missing). What firmware programs is then
+still there on the next run, e.g. sector 0 of bank 2 after `flash_program`:
+
+```
+zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 30ms --flash_image flash.bin
+zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --flash_image flash.bin
+```
+
+Program images loaded in the run are written into the file too. RAM is not
+kept. The file holds every flash and OTP region of the memory map
+(`C2KFLASH`, then per region its start address and length in words, then the
+words, little-endian).
+
+## Program images
+
+Besides the program, `--load <file>` loads other images after it, in order
+(repeatable), e.g. a bootloader and its application. Images are ELF
+executables or Intel hex files as produced by
+`hex2000 --romwidth=16 --memwidth=16 -i` (word addresses, most significant
+byte first); `make` in the flash-linked examples produces one
+(`examples/flash_blink/flash_blink.hex`). Ranges written by several images
+are reported, the last image loaded wins:
+
+```
+zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.hex --load examples/led_blink/led_blink.out
+```
+
+The program gives the start address (`--boot`): an Intel hex image without
+start address record needs to program 0x80000 or run with `--boot flash`.
+Symbols (`--stop_at`, `--vcd_mark`, Flash API functions) come from the first
+ELF image.
 
 ## Board file
 

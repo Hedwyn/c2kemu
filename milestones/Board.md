@@ -33,7 +33,9 @@ kanban-plugin: board
 - [ ] NMI watchdog (NMIWD counter, NMIWDRS reset) #later
 - [ ] Watchdog: WDINT to the PIE, 512 OSCCLK reset/interrupt pulse, check WDCHK/WDENINT semantics on the LaunchPad #later
 - [ ] CPU timers: Timer2 AUXPLLCLK source (needs an AUXPLL model), PCLKCR0 clock gating, FREE/SOFT emulation modes once a debugger halt exists #later
-- [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` #later
+- [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` / `--load` #later
+- [ ] Flash: fresh device flash reads 0xFFFF (erased), memory starts zeroed; a new `--flash_image` file starts from zeros #later
+- [ ] Program images: TI-TXT / Motorola S-record / hex2000 boot table formats, `--flash_image` region check when the memory map changes (other devices) #later
 - [ ] Board presets as `--board <preset name>` without a file #later
 - [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN controller #M5
 - [ ] CAN bus: error-passive transmitter timing (suspend transmission), identical-identifier collisions, FD dynamic stuff bits #later
@@ -52,7 +54,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M6.3 Persistent flash and multi-image loading]] #M6
 - [ ] [[M6.4 Scenario runner]] #M6
 
 ## In progress
@@ -91,6 +92,7 @@ kanban-plugin: board
 - [x] [[M5.3 SocketCAN bridge and pacing]] #M5
 - [x] [[M6.1 Function call interception]] #M6
 - [x] [[M6.2 Flash API model]] #M6
+- [x] [[M6.3 Persistent flash and multi-image loading]] #M6
 
 %% kanban:settings
 

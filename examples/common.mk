@@ -8,8 +8,9 @@
 #
 # A per-example Makefile sets NAME, SRCS and optionally CMD (linker command
 # file), LIBS, EXTRA_CFLAGS and EXTRA_LFLAGS, then includes this file.
-# Outputs: $(NAME).out, .map and the dis2000 listing $(NAME).dis, read by the
-# ISA coverage audit (tools/isa_audit.zig).
+# Outputs: $(NAME).out, .map, the dis2000 listing $(NAME).dis, read by the
+# ISA coverage audit (tools/isa_audit.zig), and the hex2000 Intel hex image
+# $(NAME).hex (16-bit word addresses), as flash programmers take it.
 #
 # @date: 04.11.2026
 # @author: Baptiste Pestourie
@@ -20,6 +21,7 @@ C2000WARE ?= $(HOME)/ti/C2000Ware_5_05_00_00
 CGT       ?= $(HOME)/ti/ti-cgt-c2000_22.6.1.LTS
 CL        := $(CGT)/bin/cl2000
 DIS       := $(CGT)/bin/dis2000
+HEX       := $(CGT)/bin/hex2000
 
 COMMON := $(dir $(COMMON_MK))common
 DEV    := $(C2000WARE)/device_support/f28p65x/common
@@ -42,7 +44,7 @@ LFLAGS := --entry_point=code_start --stack_size=0x3F8 --heap_size=0x200 \
 
 ALL_SRCS := $(SRCS) $(COMMON)/board.c $(DEV)/source/f28p65x_codestartbranch.asm
 
-all: $(NAME).out $(NAME).dis
+all: $(NAME).out $(NAME).dis $(NAME).hex
 
 $(NAME).out: $(ALL_SRCS) $(CMD) $(COMMON)/board.h $(COMMON_MK) Makefile
 	$(CL) $(CFLAGS) $(ALL_SRCS) -z -m $(NAME).map -o $@ $(LFLAGS)
@@ -50,7 +52,10 @@ $(NAME).out: $(ALL_SRCS) $(CMD) $(COMMON)/board.h $(COMMON_MK) Makefile
 $(NAME).dis: $(NAME).out
 	$(DIS) $< > $@
 
+$(NAME).hex: $(NAME).out
+	$(HEX) --romwidth=16 --memwidth=16 -i -o $@ $<
+
 clean:
-	rm -f *.obj *.out *.map *.dis
+	rm -f *.obj *.out *.map *.dis *.hex
 
 .PHONY: all clean

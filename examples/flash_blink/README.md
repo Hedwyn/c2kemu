@@ -29,8 +29,9 @@ make
 make C2000WARE=/path/to/C2000Ware CGT=/path/to/ti-cgt-c2000
 ```
 
-Produces `flash_blink.out`, `flash_blink.map` and the `dis2000` listing
-`flash_blink.dis`. `make clean` removes build outputs. `make -C examples`
+Produces `flash_blink.out`, `flash_blink.map`, the `dis2000` listing
+`flash_blink.dis` and the Intel hex image `flash_blink.hex` (`hex2000`, used
+by the emulator tests). `make clean` removes build outputs. `make -C examples`
 from the repository root builds every example.
 
 ## Run on the LaunchPad
