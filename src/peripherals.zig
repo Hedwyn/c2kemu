@@ -14,6 +14,7 @@ const cpu_timers = @import("cpu_timers.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
 const reset = @import("reset.zig");
+const i2c_controller = @import("vbus/i2c/controller.zig");
 const trace = @import("trace.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
 
@@ -34,6 +35,9 @@ pub const Peripherals = struct {
     dcc0: dcc.Dcc = undefined,
     dcc1: dcc.Dcc = undefined,
     dcc2: dcc.Dcc = undefined,
+    /// Not connected to any bus until `bus` is set.
+    i2ca: i2c_controller.Controller = undefined,
+    i2cb: i2c_controller.Controller = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
         self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
@@ -45,6 +49,8 @@ pub const Peripherals = struct {
         self.dcc0 = .{ .clocks = &self.clocks };
         self.dcc1 = .{ .clocks = &self.clocks };
         self.dcc2 = .{ .clocks = &self.clocks };
+        self.i2ca = .{ .clocks = &self.clocks };
+        self.i2cb = .{ .clocks = &self.clocks };
         try mem.attach(gpa, clocks.base, clocks.frame_words, mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
         try mem.attach(gpa, cpu_timers.base_timer0, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer0));
@@ -57,6 +63,8 @@ pub const Peripherals = struct {
         try mem.attach(gpa, flash.ctrl_base, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
         try mem.attach(gpa, flash.ecc_base, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
         try mem.attach(gpa, reset.base, reset.frame_words, mmio.Device.of(reset.Controller, &self.reset_controller));
+        try mem.attach(gpa, i2c_controller.base_i2ca, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2ca));
+        try mem.attach(gpa, i2c_controller.base_i2cb, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2cb));
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then

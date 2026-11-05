@@ -1,0 +1,860 @@
+//! On-chip I2C modules (I2CA, I2CB) in controller mode: the register adapter
+//! turning firmware register sequences into transactions on the virtual I2C bus.
+//!
+//! Firmware drives the module through MDR (start, stop, direction, count mode),
+//! CNT, SAR, DXR/DRR and polls STR. The module plays the transfer on the bus one
+//! step at a time, each taking its time on the wire: start and address byte with
+//! ACK (10 bit times), data bytes with ACK (9 bit times each), stop (1 bit time).
+//! The bus is called when a step ends, with the time it ends. Steps are not
+//! simulated bit by bit: the device is advanced when the current step ends
+//! (`cyclesUntilChange`), and STR changes then.
+//!
+//! The bit time follows the TRM formula from PSC, CLKL and CLKH, in SYSCLK
+//! cycles: (PSC + 1) * (CLKL + CLKH + 2d), d = 7, 6, 5 for PSC = 0, 1, > 1.
+//!
+//! Transfer sequence (non-repeat mode, RM = 0): STT starts a transfer of CNT
+//! bytes (0 = 65536) towards SAR in the TRX direction. When the count is
+//! exhausted, STP set ends it with a stop (SCD, BB and MST cleared); STP clear
+//! leaves the bus held with ARDY set, for a repeated start or a later STP. In
+//! repeat mode (RM = 1), bytes go on until STP is set. ARDY clears when the
+//! next transfer starts. A NACK (address or
+//! written byte) sets NACK and ends with a stop if STP is set, holds the bus
+//! otherwise. The controller NACKs the last byte of a read ending with a stop.
+//!
+//! Data path, FIFO off: DXR is copied to the transmit shift register when the
+//! previous byte is out (XRDY set), a received byte lands in DRR (RRDY set).
+//! FIFO on (FFTX.I2CFFEN): 16-byte transmit and receive FIFOs with their level
+//! interrupt flags (TXFFINT when TXFFST <= TXFFIL, RXFFINT when
+//! RXFFST >= RXFFIL); XRDY and RRDY are then left alone. Without data to send,
+//! or without room for a received byte (RSFULL), the clock is held: the
+//! transfer resumes as soon as firmware writes or reads data.
+//!
+//! Not modelled: target mode, 10-bit addressing (SAR's low 7 bits are used),
+//! bit counts other than 8, loopback, arbitration loss, interrupts (IER and
+//! ISRC are storage only). A warm or power-on device reset resets the module
+//! and the bus (`Bus.reset`, which resets the targets).
+//!
+//! @date: 05.11.2026
+//! @author: Baptiste Pestourie
+
+const std = @import("std");
+const mmio = @import("../../mmio.zig");
+const memory = @import("../../memory.zig");
+const clk = @import("../../clocks.zig");
+const i2c = @import("bus.zig");
+
+pub const base_i2ca: memory.Address = 0x007300;
+pub const base_i2cb: memory.Address = 0x007340;
+pub const frame_words = 0x40;
+
+pub const mdr_irs = 0x20;
+pub const mdr_rm = 0x80;
+pub const mdr_trx = 0x200;
+pub const mdr_mst = 0x400;
+pub const mdr_stp = 0x800;
+pub const mdr_stt = 0x2000;
+pub const mdr_nackmod = 0x8000;
+
+pub const str_arbl = 0x1;
+pub const str_nack = 0x2;
+pub const str_ardy = 0x4;
+pub const str_rrdy = 0x8;
+pub const str_xrdy = 0x10;
+pub const str_scd = 0x20;
+pub const str_bytesent = 0x40;
+pub const str_ad0 = 0x100;
+pub const str_aat = 0x200;
+pub const str_xsmt = 0x400;
+pub const str_rsfull = 0x800;
+pub const str_bb = 0x1000;
+pub const str_nacksnt = 0x2000;
+pub const str_sdir = 0x4000;
+pub const str_reset = str_xsmt | str_xrdy;
+
+/// FFTX and FFRX share their layout.
+pub const ff_level = 0x1F;
+pub const ff_intclr = 0x40;
+pub const ff_int = 0x80;
+pub const ff_status = 0x1F00;
+pub const ff_reset = 0x2000;
+/// FFTX only.
+pub const fftx_i2cffen = 0x4000;
+pub const fifo_depth = 16;
+
+pub const Controller = struct {
+    regs: Regs = .init,
+    /// Time base source, for bus timestamps.
+    clocks: *const clk.Clocks,
+    /// Bus of the off-chip parts. Null: nothing connected, every address is
+    /// NACKed.
+    bus: ?*i2c.Bus = null,
+    /// CPU cycles the device was advanced by, for timestamps without a time base.
+    elapsed: u64 = 0,
+    step: Step = .idle,
+    /// CPU cycles until the current timed step ends.
+    step_cycles: u64 = 0,
+    direction: i2c.Direction = .write,
+    /// Bytes left in the transfer (non-repeat mode).
+    remaining: u32 = 0,
+    /// Transmit shift register: next byte to send.
+    tx_shift: ?u8 = null,
+    /// Received byte waiting for room in DRR or the receive FIFO.
+    rx_shift: ?u8 = null,
+    tx_fifo: Fifo = .{},
+    rx_fifo: Fifo = .{},
+
+    pub const Regs = mmio.RegisterFile(&.{
+        .{ .name = "OAR", .offset = 0x00 },
+        .{ .name = "IER", .offset = 0x01 },
+        .{
+            .name = "STR",
+            .offset = 0x02,
+            .reset = str_reset,
+            .w1c = str_arbl | str_nack | str_ardy | str_rrdy | str_scd | str_bytesent | str_nacksnt | str_sdir,
+            .read_only = str_xrdy | str_ad0 | str_aat | str_xsmt | str_rsfull | str_bb,
+        },
+        .{ .name = "CLKL", .offset = 0x03 },
+        .{ .name = "CLKH", .offset = 0x04 },
+        .{ .name = "CNT", .offset = 0x05 },
+        .{ .name = "DRR", .offset = 0x06, .read_only = 0xFFFF },
+        .{ .name = "SAR", .offset = 0x07, .reset = 0x3FF },
+        .{ .name = "DXR", .offset = 0x08 },
+        .{ .name = "MDR", .offset = 0x09 },
+        .{ .name = "ISRC", .offset = 0x0A, .read_only = 0xFFFF },
+        .{ .name = "EMDR", .offset = 0x0B, .reset = 0x1 },
+        .{ .name = "PSC", .offset = 0x0C },
+        .{ .name = "FFTX", .offset = 0x20, .read_only = ff_int | ff_status, .write_only = ff_intclr },
+        .{ .name = "FFRX", .offset = 0x21, .read_only = ff_int | ff_status, .write_only = ff_intclr },
+    });
+
+    const Step = enum {
+        idle,
+        /// Start (or repeated start), address byte and its ACK.
+        address,
+        /// Data byte and its ACK.
+        byte,
+        /// Clock held: no data to send, or no room for the received byte.
+        stalled,
+        /// Clock held after the count ran out without STP, or after a NACK
+        /// without STP: waiting for a repeated start or a stop.
+        hold,
+        stop,
+        /// Bus held by a target: nothing completes until a reset.
+        stuck,
+    };
+
+    const Fifo = struct {
+        items: [fifo_depth]u8 = undefined,
+        head: u8 = 0,
+        len: u8 = 0,
+
+        fn push(self: *Fifo, value: u8) bool {
+            if (self.len == fifo_depth) return false;
+            self.items[(self.head + self.len) % fifo_depth] = value;
+            self.len += 1;
+            return true;
+        }
+
+        fn pop(self: *Fifo) ?u8 {
+            if (self.len == 0) return null;
+            defer {
+                self.head = (self.head + 1) % fifo_depth;
+                self.len -= 1;
+            }
+            return self.items[self.head];
+        }
+    };
+
+    pub fn read(self: *Controller, offset: mmio.Offset, width: mmio.Width) u32 {
+        if (width == .w32) return self.read(offset, .w16) | self.read(offset + 1, .w16) << 16;
+        if (offset == Regs.offsetOf("DRR")) return self.readData();
+        return self.regs.read(offset, .w16);
+    }
+
+    /// Only DRR reads change the device state; status registers change when
+    /// a step ends, at the times `cyclesUntilChange` reports.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        return offset == Regs.offsetOf("DRR") or offset + 1 == Regs.offsetOf("DRR");
+    }
+
+    pub fn write(self: *Controller, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        if (width == .w32) {
+            self.write(offset, value & 0xFFFF, .w16);
+            self.write(offset + 1, value >> 16, .w16);
+            return;
+        }
+        switch (offset) {
+            Regs.offsetOf("MDR") => self.writeMode(value),
+            Regs.offsetOf("DXR") => {
+                self.regs.write(offset, value & 0xFF, .w16);
+                if (self.txFifoOn()) {
+                    _ = self.tx_fifo.push(@truncate(value));
+                    self.updateFifoStatus();
+                } else {
+                    self.setStatus(str_xrdy, false);
+                }
+                self.continueTransfer();
+            },
+            // Interrupt flags follow the FIFO levels: INTCLR only clears them
+            // when the level condition no longer holds.
+            Regs.offsetOf("FFTX") => {
+                self.regs.write(offset, value, .w16);
+                self.regs.set("FFTX", self.regs.get("FFTX") & ~@as(u32, ff_intclr));
+                if (self.regs.get("FFTX") & ff_reset == 0) self.tx_fifo = .{};
+                self.updateFifoStatus();
+                self.continueTransfer();
+            },
+            Regs.offsetOf("FFRX") => {
+                self.regs.write(offset, value, .w16);
+                self.regs.set("FFRX", self.regs.get("FFRX") & ~@as(u32, ff_intclr));
+                if (self.regs.get("FFRX") & ff_reset == 0) self.rx_fifo = .{};
+                self.updateFifoStatus();
+                self.continueTransfer();
+            },
+            Regs.offsetOf("STR") => {
+                self.regs.write(offset, value, .w16);
+                self.continueTransfer();
+            },
+            else => self.regs.write(offset, value, .w16),
+        }
+    }
+
+    pub fn tick(self: *Controller, cycles: u64) void {
+        self.elapsed += cycles;
+        var left = cycles;
+        while (self.timed() and left >= self.step_cycles) {
+            left -= self.step_cycles;
+            self.step_cycles = 0;
+            self.endStep(left);
+        }
+        if (self.timed()) self.step_cycles -= left;
+    }
+
+    pub fn cyclesUntilChange(self: *const Controller) u64 {
+        return if (self.timed()) self.step_cycles else std.math.maxInt(u64);
+    }
+
+    /// Device reset: module back to its reset state, bus freed.
+    pub fn reset(self: *Controller, kind: mmio.ResetKind) void {
+        if (self.bus) |bus| bus.reset(kind);
+        self.* = .{ .clocks = self.clocks, .bus = self.bus, .elapsed = self.elapsed };
+    }
+
+    /// SCL period, in SYSCLK (CPU) cycles.
+    pub fn bitCycles(self: *const Controller) u64 {
+        const psc: u64 = self.regs.get("PSC") & 0xFF;
+        const d: u64 = switch (psc) {
+            0 => 7,
+            1 => 6,
+            else => 5,
+        };
+        return (psc + 1) * (self.regs.get("CLKL") + self.regs.get("CLKH") + 2 * d);
+    }
+
+    fn timed(self: *const Controller) bool {
+        return switch (self.step) {
+            .address, .byte, .stop => true,
+            .idle, .stalled, .hold, .stuck => false,
+        };
+    }
+
+    fn writeMode(self: *Controller, value: u32) void {
+        self.regs.write(Regs.offsetOf("MDR"), value, .w16);
+        const mdr = self.regs.get("MDR");
+        if (mdr & mdr_irs == 0) return self.moduleReset();
+        if (value & mdr_stt != 0) {
+            self.regs.set("MDR", mdr & ~@as(u32, mdr_stt));
+            // Target mode and starts during a step are not modelled.
+            if (mdr & mdr_mst != 0 and (self.step == .idle or self.step == .hold)) self.beginTransfer();
+        } else if (value & mdr_stp != 0) {
+            switch (self.step) {
+                .hold => self.beginStop(),
+                // Nothing to stop.
+                .idle => self.regs.set("MDR", mdr & ~@as(u32, mdr_stp)),
+                // Taken into account when the count runs out (or at the next
+                // byte in repeat mode).
+                .address, .byte, .stalled, .stop, .stuck => {},
+            }
+        }
+    }
+
+    /// IRS cleared: transfer abandoned, status back to its reset value.
+    fn moduleReset(self: *Controller) void {
+        if (self.step != .idle and self.step != .stuck) self.busStop(0);
+        self.regs.set("STR", str_reset);
+        self.regs.set("MDR", self.regs.get("MDR") & ~@as(u32, mdr_stt | mdr_stp));
+        self.step = .idle;
+        self.tx_shift = null;
+        self.rx_shift = null;
+    }
+
+    fn beginTransfer(self: *Controller) void {
+        const mdr = self.regs.get("MDR");
+        self.direction = if (mdr & mdr_trx != 0) .write else .read;
+        const count = self.regs.get("CNT");
+        self.remaining = if (count == 0) 0x10000 else count;
+        self.setStatus(str_bb, true);
+        self.setStatus(str_ardy, false);
+        // The transmit shift register is loaded as the start goes out.
+        if (self.direction == .write and self.tx_shift == null) self.tx_shift = self.takeTxData();
+        self.startStep(.address, 10);
+    }
+
+    fn startStep(self: *Controller, step: Step, bits: u64) void {
+        self.step = step;
+        self.step_cycles = @max(1, bits * self.bitCycles());
+    }
+
+    /// Ends the current timed step, `lag` cycles ago.
+    fn endStep(self: *Controller, lag: u64) void {
+        switch (self.step) {
+            .address => {
+                const address: i2c.Address = @truncate(self.regs.get("SAR"));
+                switch (self.busStart(lag, address)) {
+                    .ack => self.nextByte(),
+                    .nack => self.nacked(),
+                    .stuck => self.step = .stuck,
+                }
+            },
+            .byte => switch (self.direction) {
+                .write => {
+                    const response = self.busWrite(lag, self.tx_shift.?);
+                    self.tx_shift = null;
+                    self.setStatus(str_bytesent, true);
+                    switch (response) {
+                        .ack => self.byteDone(),
+                        .nack => self.nacked(),
+                        .stuck => self.step = .stuck,
+                    }
+                },
+                .read => {
+                    const mdr = self.regs.get("MDR");
+                    const last = mdr & mdr_rm == 0 and self.remaining == 1 and mdr & mdr_stp != 0;
+                    const controller_ack = !last and mdr & mdr_nackmod == 0;
+                    const value = self.busRead(lag, controller_ack) orelse {
+                        self.step = .stuck;
+                        return;
+                    };
+                    if (self.receive(value)) {
+                        self.byteDone();
+                    } else {
+                        self.rx_shift = value;
+                        self.setStatus(str_rsfull, true);
+                        self.step = .stalled;
+                    }
+                },
+            },
+            .stop => {
+                self.busStop(lag);
+                const mdr = self.regs.get("MDR");
+                self.regs.set("MDR", mdr & ~@as(u32, mdr_stp | mdr_mst));
+                self.setStatus(str_bb, false);
+                self.setStatus(str_scd, true);
+                self.tx_shift = null;
+                self.step = .idle;
+            },
+            .idle, .stalled, .hold, .stuck => unreachable,
+        }
+    }
+
+    /// Next data byte, or the end of the transfer when the count ran out.
+    fn byteDone(self: *Controller) void {
+        const mdr = self.regs.get("MDR");
+        if (mdr & mdr_rm == 0) {
+            self.remaining -= 1;
+            if (self.remaining == 0) {
+                if (mdr & mdr_stp != 0) return self.beginStop();
+                self.setStatus(str_ardy, true);
+                self.step = .hold;
+                return;
+            }
+        } else if (mdr & mdr_stp != 0) {
+            return self.beginStop();
+        }
+        self.nextByte();
+    }
+
+    fn nextByte(self: *Controller) void {
+        if (self.direction == .write) {
+            if (self.tx_shift == null) self.tx_shift = self.takeTxData();
+            if (self.tx_shift == null) {
+                self.setStatus(str_xsmt, false);
+                self.step = .stalled;
+                return;
+            }
+            self.setStatus(str_xsmt, true);
+        }
+        self.startStep(.byte, 9);
+    }
+
+    fn nacked(self: *Controller) void {
+        self.setStatus(str_nack, true);
+        if (self.regs.get("MDR") & mdr_stp != 0) return self.beginStop();
+        self.step = .hold;
+    }
+
+    fn beginStop(self: *Controller) void {
+        self.startStep(.stop, 1);
+    }
+
+    /// Resumes a stalled transfer once firmware provided data or room.
+    fn continueTransfer(self: *Controller) void {
+        if (self.step != .stalled) return;
+        switch (self.direction) {
+            .write => self.nextByte(),
+            .read => {
+                if (!self.receive(self.rx_shift.?)) return;
+                self.rx_shift = null;
+                self.setStatus(str_rsfull, false);
+                self.byteDone();
+            },
+        }
+    }
+
+    /// Next byte to send, from DXR or the transmit FIFO.
+    fn takeTxData(self: *Controller) ?u8 {
+        if (self.fifoEnabled()) {
+            const value = self.tx_fifo.pop();
+            self.updateFifoStatus();
+            return value;
+        }
+        if (self.regs.get("STR") & str_xrdy != 0) return null;
+        self.setStatus(str_xrdy, true);
+        return @truncate(self.regs.get("DXR"));
+    }
+
+    /// Stores a received byte in DRR or the receive FIFO; false when full.
+    fn receive(self: *Controller, value: u8) bool {
+        if (self.fifoEnabled()) {
+            if (self.regs.get("FFRX") & ff_reset == 0 or !self.rx_fifo.push(value)) return false;
+            self.updateFifoStatus();
+            return true;
+        }
+        if (self.regs.get("STR") & str_rrdy != 0) return false;
+        self.regs.set("DRR", value);
+        self.setStatus(str_rrdy, true);
+        return true;
+    }
+
+    fn readData(self: *Controller) u32 {
+        if (self.fifoEnabled()) {
+            if (self.rx_fifo.pop()) |value| self.regs.set("DRR", value);
+            self.updateFifoStatus();
+        } else {
+            self.setStatus(str_rrdy, false);
+        }
+        const value = self.regs.get("DRR");
+        self.continueTransfer();
+        return value;
+    }
+
+    fn fifoEnabled(self: *const Controller) bool {
+        return self.regs.get("FFTX") & fftx_i2cffen != 0;
+    }
+
+    fn txFifoOn(self: *const Controller) bool {
+        return self.fifoEnabled() and self.regs.get("FFTX") & ff_reset != 0;
+    }
+
+    /// FIFO levels and level interrupt flags.
+    fn updateFifoStatus(self: *Controller) void {
+        const fftx = self.regs.get("FFTX");
+        const tx_len: u32 = self.tx_fifo.len;
+        const tx_int: u32 = if (tx_len <= fftx & ff_level) ff_int else 0;
+        self.regs.set("FFTX", (fftx & ~@as(u32, ff_status | ff_int)) | tx_len << 8 | tx_int);
+        const ffrx = self.regs.get("FFRX");
+        const rx_len: u32 = self.rx_fifo.len;
+        const rx_int: u32 = if (rx_len >= ffrx & ff_level) ff_int else 0;
+        self.regs.set("FFRX", (ffrx & ~@as(u32, ff_status | ff_int)) | rx_len << 8 | rx_int);
+    }
+
+    fn setStatus(self: *Controller, bits: u32, on: bool) void {
+        const status = self.regs.get("STR");
+        self.regs.set("STR", if (on) status | bits else status & ~bits);
+    }
+
+    /// Bus time `lag` cycles ago.
+    fn timeAt(self: *const Controller, lag: u64) i2c.Time {
+        if (self.clocks.time_base) |time| {
+            const cycle = time.cycles.* - lag;
+            return .{ .cycle = cycle, .ps = time.psAt(cycle) };
+        }
+        return .{ .cycle = self.elapsed - lag, .ps = 0 };
+    }
+
+    fn busStart(self: *Controller, lag: u64, address: i2c.Address) i2c.Response {
+        const bus = self.bus orelse return .nack;
+        return bus.start(self.timeAt(lag), address, self.direction);
+    }
+
+    fn busWrite(self: *Controller, lag: u64, value: u8) i2c.Response {
+        const bus = self.bus orelse return .nack;
+        return bus.writeByte(self.timeAt(lag), value);
+    }
+
+    fn busRead(self: *Controller, lag: u64, controller_ack: bool) ?u8 {
+        const bus = self.bus orelse return 0xFF;
+        return bus.readByte(self.timeAt(lag), controller_ack);
+    }
+
+    fn busStop(self: *Controller, lag: u64) void {
+        const bus = self.bus orelse return;
+        bus.stop(self.timeAt(lag));
+    }
+};
+
+const testing = std.testing;
+
+/// Register file target: the first byte written after a start sets the
+/// pointer, the next ones are stored; reads return bytes from the pointer.
+const TestTarget = struct {
+    data: [256]u8 = @splat(0),
+    pointer: u8 = 0,
+    pointer_set: bool = false,
+
+    pub fn onStart(self: *TestTarget, _: i2c.Time, _: i2c.Direction) bool {
+        self.pointer_set = false;
+        return true;
+    }
+
+    pub fn onWrite(self: *TestTarget, _: i2c.Time, value: u8) bool {
+        if (self.pointer_set) {
+            self.data[self.pointer] = value;
+            self.pointer +%= 1;
+        } else {
+            self.pointer = value;
+            self.pointer_set = true;
+        }
+        return true;
+    }
+
+    pub fn onRead(self: *TestTarget, _: i2c.Time, _: bool) u8 {
+        defer self.pointer +%= 1;
+        return self.data[self.pointer];
+    }
+};
+
+const TestTap = struct {
+    events: [32]i2c.Event = undefined,
+    times: [32]u64 = undefined,
+    count: usize = 0,
+
+    pub fn onEvent(self: *TestTap, now: i2c.Time, event: *const i2c.Event) void {
+        self.events[self.count] = event.*;
+        self.times[self.count] = now.cycle;
+        self.count += 1;
+    }
+};
+
+/// Controller on a bus with a target at 0x50 and a tap, configured as
+/// `I2C_initController(base, 200 MHz, 100 kHz, 50 %)` does: 2000 cycles per bit.
+const Fixture = struct {
+    clocks: clk.Clocks = .{},
+    bus: i2c.Bus = .init("I2CA"),
+    target: TestTarget = .{},
+    tap: TestTap = .{},
+    ctl: Controller = undefined,
+
+    fn init(self: *Fixture) !void {
+        self.ctl = .{ .clocks = &self.clocks, .bus = &self.bus };
+        try self.bus.attach(0x50, .of(TestTarget, &self.target));
+        try self.bus.attachTap(testing.allocator, .of(TestTap, &self.tap));
+        self.set("PSC", 19);
+        self.set("CLKL", 45);
+        self.set("CLKH", 45);
+        self.set("SAR", 0x50);
+        self.set("MDR", mdr_irs);
+        try testing.expectEqual(2000, self.ctl.bitCycles());
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.bus.deinit(testing.allocator);
+    }
+
+    fn set(self: *Fixture, comptime name: []const u8, value: u32) void {
+        self.ctl.write(Controller.Regs.offsetOf(name), value, .w16);
+    }
+
+    fn get(self: *Fixture, comptime name: []const u8) u32 {
+        return self.ctl.read(Controller.Regs.offsetOf(name), .w16);
+    }
+
+    fn mdrOr(self: *Fixture, bits: u32) void {
+        self.set("MDR", self.get("MDR") | bits);
+    }
+
+    fn expectStatus(self: *Fixture, set_bits: u32, clear_bits: u32) !void {
+        const status = self.get("STR");
+        try testing.expectEqual(set_bits, status & set_bits);
+        try testing.expectEqual(0, status & clear_bits);
+    }
+
+    fn run(self: *Fixture, cycles: u64) void {
+        self.ctl.tick(cycles);
+    }
+};
+
+test "polled write with stop: bytes, status sequence and timing" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("CNT", 3);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx);
+    f.set("DXR", 0x10);
+    try f.expectStatus(0, str_xrdy | str_bb);
+    f.mdrOr(mdr_stt);
+    f.mdrOr(mdr_stp);
+    // DXR went to the shift register with the start.
+    try f.expectStatus(str_bb | str_xrdy, 0);
+    try testing.expectEqual(0, f.get("MDR") & mdr_stt);
+    f.set("DXR", 0xAB);
+    try f.expectStatus(0, str_xrdy);
+    try testing.expectEqual(20_000, f.ctl.cyclesUntilChange());
+
+    // Address, then the first byte: the second is loaded once it is out.
+    f.run(20_000 + 17_999);
+    try f.expectStatus(0, str_xrdy | str_bytesent);
+    f.run(1);
+    try f.expectStatus(str_xrdy | str_bytesent, 0);
+    f.set("STR", str_bytesent);
+    f.set("DXR", 0xCD);
+
+    f.run(2 * 18_000);
+    try f.expectStatus(str_xrdy | str_bb, str_scd);
+    try testing.expectEqual(2_000, f.ctl.cyclesUntilChange());
+    f.run(2_000);
+    try f.expectStatus(str_scd | str_xrdy, str_bb | str_nack | str_ardy);
+    try testing.expectEqual(0, f.get("MDR") & (mdr_mst | mdr_stp));
+    try testing.expectEqualSlices(u8, &.{ 0xAB, 0xCD }, f.target.data[0x10..0x12]);
+
+    try testing.expectEqual(5, f.tap.count);
+    try testing.expectEqual(i2c.Event{ .start = .{ .address = 0x50, .direction = .write, .repeated = false, .response = .ack } }, f.tap.events[0]);
+    try testing.expectEqualSlices(u64, &.{ 20_000, 38_000, 56_000, 74_000, 76_000 }, f.tap.times[0..5]);
+}
+
+test "transmit stalls without data, resumes on DXR write" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("CNT", 2);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx);
+    f.set("DXR", 0x20);
+    f.mdrOr(mdr_stt | mdr_stp);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_xrdy, str_xsmt);
+    try testing.expectEqual(std.math.maxInt(u64), f.ctl.cyclesUntilChange());
+    f.run(100_000);
+    f.set("DXR", 0x77);
+    try f.expectStatus(str_xsmt | str_xrdy, 0);
+    f.run(18_000 + 2_000);
+    try f.expectStatus(str_scd, str_bb);
+    try testing.expectEqual(0x77, f.target.data[0x20]);
+}
+
+test "random read: hold with ARDY, repeated start, RSFULL stall, NACKed last byte" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.target.data[0x40] = 0x11;
+    f.target.data[0x41] = 0x22;
+
+    f.set("CNT", 1);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx);
+    f.set("DXR", 0x40);
+    f.mdrOr(mdr_stt);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_ardy | str_bb, str_scd);
+    f.run(1_000_000);
+    try f.expectStatus(str_bb, 0);
+
+    f.set("STR", str_ardy);
+    f.set("CNT", 2);
+    f.set("MDR", mdr_irs | mdr_mst);
+    f.mdrOr(mdr_stt);
+    f.mdrOr(mdr_stp);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_rrdy, str_rsfull);
+    // DRR not read: the second byte waits in the shift register.
+    f.run(18_000);
+    try f.expectStatus(str_rrdy | str_rsfull | str_bb, 0);
+    try testing.expectEqual(0x11, f.get("DRR"));
+    try f.expectStatus(str_rrdy, str_rsfull);
+    f.run(2_000);
+    try f.expectStatus(str_scd, str_bb);
+    try testing.expectEqual(0x22, f.get("DRR"));
+    try f.expectStatus(0, str_rrdy);
+
+    // start w, byte, repeated start r, 2 bytes (last NACKed), stop.
+    try testing.expectEqual(6, f.tap.count);
+    try testing.expectEqual(true, f.tap.events[2].start.repeated);
+    try testing.expectEqual(i2c.Event{ .byte = .{ .value = 0x11, .direction = .read, .acked = true } }, f.tap.events[3]);
+    try testing.expectEqual(i2c.Event{ .byte = .{ .value = 0x22, .direction = .read, .acked = false } }, f.tap.events[4]);
+}
+
+test "address NACK: stop with STP, hold without" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("SAR", 0x51);
+    f.set("CNT", 2);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx);
+    f.set("DXR", 0x00);
+    f.mdrOr(mdr_stt);
+    f.mdrOr(mdr_stp);
+    f.run(20_000 + 2_000);
+    try f.expectStatus(str_nack | str_scd, str_bb);
+    // STP on an idle bus: no effect.
+    f.mdrOr(mdr_stp);
+    try testing.expectEqual(0, f.get("MDR") & mdr_stp);
+    f.set("STR", str_nack | str_scd);
+
+    f.mdrOr(mdr_mst | mdr_stt);
+    f.run(20_000);
+    try f.expectStatus(str_nack | str_bb, str_scd);
+    f.run(1_000_000);
+    f.mdrOr(mdr_stp);
+    f.run(2_000);
+    try f.expectStatus(str_scd, str_bb);
+}
+
+test "FIFO mode: transmit and receive through the FIFOs" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("FFTX", fftx_i2cffen | ff_reset | 1);
+    f.set("FFRX", ff_reset | 2);
+    for ([_]u8{ 0x30, 0x01, 0x02 }) |value| f.set("DXR", value);
+    try testing.expectEqual(3 << 8, f.get("FFTX") & ff_status);
+    try testing.expectEqual(0, f.get("FFTX") & ff_int);
+    f.set("CNT", 3);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_stt | mdr_stp);
+    f.run(20_000 + 3 * 18_000 + 2_000);
+    try f.expectStatus(str_scd, str_bb);
+    try testing.expectEqual(ff_int, f.get("FFTX") & (ff_int | ff_status));
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x02 }, f.target.data[0x30..0x32]);
+
+    f.set("CNT", 1);
+    f.set("DXR", 0x30);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_stt);
+    f.run(20_000 + 18_000);
+    f.set("CNT", 2);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_stt | mdr_stp);
+    f.run(20_000 + 2 * 18_000 + 2_000);
+    try testing.expectEqual(2 << 8 | ff_int, f.get("FFRX") & (ff_int | ff_status));
+    try testing.expectEqual(0x01, f.get("DRR"));
+    try testing.expectEqual(0x02, f.get("DRR"));
+    try testing.expectEqual(0, f.get("FFRX") & (ff_int | ff_status));
+    f.set("FFRX", 0);
+    try testing.expectEqual(0, f.ctl.rx_fifo.len);
+}
+
+test "module reset, device reset and no bus" {
+    var clocks: clk.Clocks = .{};
+    var ctl: Controller = .{ .clocks = &clocks };
+    const mdr = Controller.Regs.offsetOf("MDR");
+    const str = Controller.Regs.offsetOf("STR");
+    ctl.write(mdr, mdr_irs | mdr_mst | mdr_trx, .w16);
+    ctl.write(Controller.Regs.offsetOf("DXR"), 0x00, .w16);
+    ctl.write(mdr, mdr_irs | mdr_mst | mdr_trx | mdr_stt, .w16);
+    ctl.tick(ctl.cyclesUntilChange());
+    try testing.expectEqual(str_nack | str_bb, ctl.read(str, .w16) & (str_nack | str_bb));
+    ctl.write(mdr, 0, .w16);
+    try testing.expectEqual(str_reset, ctl.read(str, .w16));
+    try testing.expectEqual(std.math.maxInt(u64), ctl.cyclesUntilChange());
+
+    ctl.write(mdr, mdr_irs | mdr_mst | mdr_trx | mdr_stt, .w16);
+    ctl.reset(.warm);
+    try testing.expectEqual(str_reset, ctl.read(str, .w16));
+    try testing.expectEqual(0, ctl.read(mdr, .w16));
+}
+
+/// 24xx EEPROM for the `i2c_eeprom` firmware: 16-bit word address, 64-byte
+/// pages, NACKs during the 5 ms write cycle started by a page write.
+const TestEeprom = struct {
+    data: [0x8000]u8 = @splat(0xFF),
+    page: [64]u8 = undefined,
+    pointer: u16 = 0,
+    address_bytes: u2 = 0,
+    page_bytes: u8 = 0,
+    busy_until_ps: u64 = 0,
+    write_cycles: u32 = 0,
+
+    const write_cycle_ps = 5_000_000_000;
+
+    pub fn onStart(self: *TestEeprom, now: i2c.Time, direction: i2c.Direction) bool {
+        if (now.ps < self.busy_until_ps) return false;
+        if (direction == .write) self.address_bytes = 0;
+        self.page_bytes = 0;
+        return true;
+    }
+
+    pub fn onWrite(self: *TestEeprom, _: i2c.Time, value: u8) bool {
+        if (self.address_bytes < 2) {
+            self.pointer = (self.pointer << 8 | value) & 0x7FFF;
+            self.address_bytes += 1;
+            return true;
+        }
+        if (self.page_bytes == 0) @memcpy(&self.page, self.data[self.pointer & ~@as(u16, 63) ..][0..64]);
+        self.page[(self.pointer + self.page_bytes) & 63] = value;
+        self.page_bytes +|= 1;
+        return true;
+    }
+
+    pub fn onRead(self: *TestEeprom, _: i2c.Time, _: bool) u8 {
+        defer self.pointer = (self.pointer + 1) & 0x7FFF;
+        return self.data[self.pointer];
+    }
+
+    pub fn onStop(self: *TestEeprom, now: i2c.Time) void {
+        if (self.address_bytes < 2 or self.page_bytes == 0) return;
+        @memcpy(self.data[self.pointer & ~@as(u16, 63) ..][0..64], &self.page);
+        self.page_bytes = 0;
+        self.busy_until_ps = now.ps + write_cycle_ps;
+        self.write_cycles += 1;
+    }
+};
+
+test "i2c_eeprom: driverlib page write, ack polling and read-back against a test EEPROM" {
+    const elf_mod = @import("../../elf.zig");
+    const loader = @import("../../loader.zig");
+    const peripherals = @import("../../peripherals.zig");
+    const Cpu = @import("../../cpu.zig").Cpu;
+    const TimeBase = @import("../../timebase.zig").TimeBase;
+
+    var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("i2c_eeprom_elf"));
+    defer elf.deinit(testing.allocator);
+    var mem = try memory.Memory.init(testing.allocator, &memory.f28p65x_cpu1);
+    defer mem.deinit(testing.allocator);
+    var periph: peripherals.Peripherals = .{};
+    try periph.attach(&mem, testing.allocator);
+    var bus: i2c.Bus = .init("I2CA");
+    defer bus.deinit(testing.allocator);
+    var eeprom: TestEeprom = .{};
+    try bus.attach(0x50, .of(TestEeprom, &eeprom));
+    periph.i2ca.bus = &bus;
+
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    _ = try loader.load(&mem, &elf);
+    cpu.reset_controller = &periph.reset_controller;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+
+    const status_addr: memory.Address = @intCast(elf.findSymbol("eeprom_status").?.value);
+    const polls_addr: memory.Address = @intCast(elf.findSymbol("eeprom_ack_polls").?.value);
+    // 100 ms of emulated time at most.
+    while (try mem.read16(status_addr) == 0 and cpu.cycles < 20_000_000) {
+        try testing.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));
+    }
+    // EEPROM_PASS.
+    try testing.expectEqual(1, try mem.read16(status_addr));
+    try testing.expectEqual(1, eeprom.write_cycles);
+    // Virgin EEPROM: the pattern starts at 0xFF + 1.
+    for (0..64) |i| try testing.expectEqual(@as(u8, @truncate(i * 13)), eeprom.data[0x100 + i]);
+    // Address-only polls during the write cycle: ~110 us each.
+    const polls = try mem.read16(polls_addr);
+    try testing.expect(polls > 10 and polls < 60);
+}

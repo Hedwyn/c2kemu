@@ -18,8 +18,9 @@ core covers the instructions the compiler emits for the firmware in `examples/`
 image for missing ones. The peripherals `led_blink` and `flash_blink` use
 (watchdog, clock tree and PLL, DCC, GPIO, flash wrapper) are modelled, so both run
 their main loop and their LED pin changes are reported with cycle count and
-emulated time. Flash, OTP and ROM ignore CPU writes. Other peripherals are plain
-memory.
+emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
+virtual I2C buses, where the board file places off-chip parts (see below). Flash,
+OTP and ROM ignore CPU writes. Other peripherals are plain memory.
 
 Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
 write, `SIMRESET` writes) restart execution
@@ -165,7 +166,8 @@ params = { }                     # model parameters
 ```
 
 Unknown keys, buses, models and model parameters are rejected with the
-offending line. No native model exists yet: models come from plugins.
+offending line. No native model exists yet: models come from plugins. Without a
+part at the addressed I2C address, the I2C module sees a NACK.
 
 ## Plugins
 

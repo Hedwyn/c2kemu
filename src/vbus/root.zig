@@ -17,6 +17,7 @@
 const std = @import("std");
 
 pub const i2c = @import("i2c/bus.zig");
+pub const i2c_controller = @import("i2c/controller.zig");
 
 test {
     std.testing.refAllDecls(@This());

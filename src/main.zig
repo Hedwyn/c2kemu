@@ -146,7 +146,11 @@ pub fn main(init: std.process.Init) !void {
     var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
-    if (board) |b| periph.clocks.xtal_hz = b.xtal_hz;
+    if (board) |b| {
+        periph.clocks.xtal_hz = b.xtal_hz;
+        periph.i2ca.bus = b.i2cBus("I2CA");
+        periph.i2cb.bus = b.i2cBus("I2CB");
+    }
     _ = try emu.loader.load(&mem, &elf);
     const entry = try emu.loader.entryPoint(&elf, params.options.boot);
 
