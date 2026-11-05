@@ -26,6 +26,7 @@ pub const Peripherals = struct {
     gpio: gpio.Gpio = .{},
     flash_ctrl: flash.Ctrl = .{},
     flash_ecc: flash.Ecc = .{},
+    flash_semaphore: flash.FlashSemaphore = .{},
     reset_controller: reset.Controller = .{},
     // The watchdog, CPU timers and DCCs reference `clocks`, they are created by `attach`.
     watchdog: watchdog.Watchdog = undefined,
@@ -68,6 +69,7 @@ pub const Peripherals = struct {
         try mem.attach(gpa, gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
         try mem.attach(gpa, flash.ctrl_base, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
         try mem.attach(gpa, flash.ecc_base, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
+        try mem.attach(gpa, flash.semaphore_base, flash.FlashSemaphore.frame_words, mmio.Device.of(flash.FlashSemaphore, &self.flash_semaphore));
         try mem.attach(gpa, reset.base, reset.frame_words, mmio.Device.of(reset.Controller, &self.reset_controller));
         try mem.attach(gpa, i2c_controller.base_i2ca, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2ca));
         try mem.attach(gpa, i2c_controller.base_i2cb, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2cb));

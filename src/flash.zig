@@ -1,5 +1,6 @@
 //! Flash bank 0 wrapper registers: read wait states, prefetch and data cache
-//! enables (FLASH0CTRL frame), and the ECC enable (FLASH0ECC frame).
+//! enables (FLASH0CTRL frame), and the ECC enable (FLASH0ECC frame). Also the
+//! flash pump semaphore (IPC FLASHCTLSEM), claimed by a CPU before programming.
 //!
 //! Firmware running from flash sets these early, from RAM, with driverlib's
 //! `Flash_initModule`: cache and prefetch off, wait states for the target
@@ -19,6 +20,8 @@ const memory = @import("memory.zig");
 
 pub const ctrl_base: memory.Address = 0x05F800;
 pub const ecc_base: memory.Address = 0x05FB00;
+/// FLASHCTLSEM, in the IPC_CPUXTOCPUX frame (0x5CE00).
+pub const semaphore_base: memory.Address = 0x05CE24;
 
 pub const frdcntl_rwait = 0xF00;
 pub const frd_intf_ctrl_prefetch_en = 0x1;
@@ -92,6 +95,36 @@ pub const Ecc = struct {
     }
 };
 
+/// Owner of the flash pump and flash module controller, `FLASHCTLSEM.SEM`.
+pub const SemOwner = enum(u2) { none = 0, cpu1 = 1, cpu2 = 2, _ };
+
+/// FLASHCTLSEM: SEM (bits 1:0) changes on 32-bit writes carrying key 0x5A5A in
+/// bits 31:16 (driverlib's `IPC_claimFlashSemaphore`/`IPC_releaseFlashSemaphore`).
+/// A claim is only granted while the semaphore is free; writing 0 releases it.
+/// The key reads as 0.
+pub const FlashSemaphore = struct {
+    owner: SemOwner = .none,
+
+    pub const frame_words = 2;
+    pub const key = 0x5A5A;
+
+    pub fn read(self: *FlashSemaphore, offset: mmio.Offset, width: mmio.Width) u32 {
+        _ = width;
+        return if (offset == 0) @intFromEnum(self.owner) else 0;
+    }
+
+    pub fn write(self: *FlashSemaphore, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        if (offset != 0 or width != .w32 or value >> 16 != key) return;
+        const owner: SemOwner = @enumFromInt(@as(u2, @truncate(value)));
+        if (owner == .none or self.owner == .none) self.owner = owner;
+    }
+
+    pub fn reset(self: *FlashSemaphore, kind: mmio.ResetKind) void {
+        _ = kind;
+        self.owner = .none;
+    }
+};
+
 const testing = std.testing;
 
 test "reset values" {
@@ -118,4 +151,19 @@ test "Flash_initModule register sequence" {
     try testing.expectEqual(4, ctrl.waitStates());
     try testing.expect(ctrl.prefetchEnabled() and ctrl.cacheEnabled());
     try testing.expect(ecc.enabled());
+}
+
+test "flash semaphore: keyed claim while free, release" {
+    var sem: FlashSemaphore = .{};
+    // No key, or 16-bit write: ignored.
+    sem.write(0, 1, .w32);
+    sem.write(0, 1, .w16);
+    try testing.expectEqual(0, sem.read(0, .w32));
+    sem.write(0, 0x5A5A_0001, .w32);
+    try testing.expectEqual(1, sem.read(0, .w32));
+    // CPU2 cannot take it from CPU1.
+    sem.write(0, 0x5A5A_0002, .w32);
+    try testing.expectEqual(.cpu1, sem.owner);
+    sem.write(0, 0x5A5A_0000, .w32);
+    try testing.expectEqual(.none, sem.owner);
 }

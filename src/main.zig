@@ -260,6 +260,16 @@ pub fn main(init: std.process.Init) !void {
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
+    // Flash API functions linked by the image run as the flash API model.
+    var flash_api: emu.flash_api.Model = .{ .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+    var hook_table: emu.hooks.Table = .{};
+    const flash_api_specs = flash_api.specs();
+    try hook_table.addSymbols(arena, &elf, &flash_api_specs);
+    try hook_table.connect(arena, &bus);
+    if (hook_table.hooks.items.len != 0) {
+        cpu.attachHooks(&hook_table);
+        try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
+    }
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
     if (board) |b| inline for (emu.board.i2c_bus_names) |name| {
@@ -315,6 +325,7 @@ pub fn main(init: std.process.Init) !void {
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
+        if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
         for (bus_logs.items) |log| log.finish() catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         return err;
@@ -351,6 +362,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
+    if (flash_api.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{flash_api.ignored_commands});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }

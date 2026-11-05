@@ -45,12 +45,13 @@ kanban-plugin: board
 - [ ] canzig: switch the `../canzig` path dependency to a pinned URL + hash #M5
 - [ ] Hooks: CLI access (hook a symbol to a built-in stub, e.g. return a constant) and plugin ABI role for hook handlers #later
 - [ ] Hooks: functions called with `LC`/`FFC` (return through `LRET`/XAR7), `double` arguments in R0..R3 under FPU64 #later
+- [ ] Flash API: check on the LaunchPad the FSM status (STATCMD) for a protected-sector erase/program (modelled 0x11 = CMDDONE | FAILWEPROT) and commands issued without the flash semaphore (modelled: ignored) #later
+- [ ] Flash API: bank erase (`Fapi_issueBankEraseCommand`), OTP programming, `Fapi_issueProgrammingCommand` / `DataOnly512` / `EccOnly64`, FSM suspend, `Fapi_doVerifyBy16bits`, FSM state reset on device reset, CPU time of blank check / verify #later
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M6.2 Flash API model]] #M6
 - [ ] [[M6.3 Persistent flash and multi-image loading]] #M6
 - [ ] [[M6.4 Scenario runner]] #M6
 
@@ -89,6 +90,7 @@ kanban-plugin: board
 - [x] [[M5.2 MCAN controller]] #M5
 - [x] [[M5.3 SocketCAN bridge and pacing]] #M5
 - [x] [[M6.1 Function call interception]] #M6
+- [x] [[M6.2 Flash API model]] #M6
 
 %% kanban:settings
 

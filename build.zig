@@ -82,6 +82,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("rts_math_elf", .{
         .root_source_file = b.path("examples/rts_math/rts_math.out"),
     });
+    test_mod.addAnonymousImport("flash_program_elf", .{
+        .root_source_file = b.path("examples/flash_program/flash_program.out"),
+    });
     test_mod.addAnonymousImport("i2c_eeprom_elf", .{
         .root_source_file = b.path("examples/i2c_eeprom/i2c_eeprom.out"),
     });

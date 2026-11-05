@@ -22,7 +22,9 @@ emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
 virtual I2C buses, where the board file places off-chip parts (see below). The
 MCAN modules (MCANA, MCANB, classic CAN) are modelled against a virtual CAN bus,
 which can be bridged to a host CAN interface (see below). Flash,
-OTP and ROM ignore CPU writes. Other peripherals are plain memory.
+OTP and ROM ignore CPU writes; firmware programs flash through TI's Flash API,
+whose functions run as a model of the flash state machine (see below). Other
+peripherals are plain memory.
 
 Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
 write, `SIMRESET` writes) restart execution
@@ -141,6 +143,32 @@ before `main`. The first two GPIO12 changes are the LED pin set up (driven off,
 then on by the first toggle). The half period then matches `led_blink`:
 500 ms at 200 MHz. CPU writes to flash, OTP or ROM are ignored; their count is
 printed after the run when non-zero.
+
+## Flash programming
+
+Firmware linking TI's Flash API library (`Fapi_*`) erases and programs flash
+in the emulator: the library functions are not executed but replaced by a
+model of the flash state machine. Erase sets a 2 KB sector to 0xFFFF, program
+ANDs data into flash, sectors stay write/erase protected unless enabled with
+`Fapi_setupBankSectorEnable`, and the state machine stays busy for the
+datasheet's typical durations (15 ms per sector erase, 62.5 µs per 128 bits
+programmed). Commands are ignored while CPU1 does not hold the flash pump
+semaphore (`IPC_claimFlashSemaphore`). ECC is not modelled.
+
+```
+zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 100ms --log_pins
+```
+
+```
+run:
+flash API model: 11 functions hooked (hook.*)
+cycle        13065 0.004403080002 s: GPIO12 = 1
+cycle      3064156 0.019658535002 s: GPIO12 = 0
+stopped at 0x00c551 after 19132450 cycles, 0.100000005002 s (time_limit)
+```
+
+The LED turns on once the sector is erased, programmed and verified. Each
+call to a hooked function is published on the trace bus as `hook.<function>`.
 
 ## Board file
 

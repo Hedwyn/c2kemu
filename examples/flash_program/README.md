@@ -67,3 +67,12 @@ Produces `flash_program.out`, `flash_program.map` and the `dis2000` listing
 Running the program again (`restart`, `run`) erases and reprograms the same
 sector. Loading another image with `flash` leaves bank 2 untouched unless that
 image uses it.
+
+## Run in the emulator
+
+```
+zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 100ms --log_pins
+```
+
+The `Fapi_*` functions run as the emulator's Flash API model. GPIO12 goes low
+(LED on) at 19.7 ms, after the 15 ms sector erase; `flash_result.step` reads 7.

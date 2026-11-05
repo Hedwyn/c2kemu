@@ -51,8 +51,9 @@ const Frame = can.Frame;
 
 pub const base_mcana: memory.Address = 0x059000;
 pub const base_mcanb: memory.Address = 0x05B000;
-/// Message RAM, MCANSS, M_CAN core and ECC aggregator.
-pub const frame_words = 0x2000;
+/// Message RAM, MCANSS, M_CAN core and ECC aggregator, up to the next frame
+/// (IPC_CPUXTOCPUX at 0x5CE00 after MCANB).
+pub const frame_words = 0x1E00;
 
 /// Device offsets of the module parts.
 pub const msg_ram_bytes = 0x1400;

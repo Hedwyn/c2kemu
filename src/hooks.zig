@@ -248,6 +248,10 @@ pub const Spec = struct {
     symbol: []const u8,
     handler: Handler,
     cycles: u64 = default_cycles,
+    /// Skipped without error when the executable does not have the symbol:
+    /// for models of a whole library, of which an image links only the
+    /// functions it calls.
+    optional: bool = false,
 };
 
 /// Handler error that stopped the CPU.
@@ -278,21 +282,20 @@ pub const Table = struct {
         try self.hooks.append(gpa, hook);
     }
 
-    /// Hooks every function of `specs` found in `elf`. Missing symbols are all
-    /// listed in `missing` before failing with `error.MissingSymbol`.
+    /// Hooks every function of `specs` found in `elf`. Missing symbols that
+    /// are not optional are all listed in `missing` before failing with
+    /// `error.MissingSymbol`.
     pub fn addSymbols(self: *Table, gpa: std.mem.Allocator, elf: *const elf_mod.Elf, specs: []const Spec) !void {
         for (specs) |spec| {
-            const symbol = elf.findSymbol(spec.symbol) orelse {
-                try self.missing.append(gpa, spec.symbol);
-                continue;
-            };
-            if (symbol.isUndefined()) {
-                try self.missing.append(gpa, spec.symbol);
+            const found = elf.findSymbol(spec.symbol);
+            const symbol = if (found) |sym| if (sym.isUndefined()) null else sym else null;
+            if (symbol == null) {
+                if (!spec.optional) try self.missing.append(gpa, spec.symbol);
                 continue;
             }
             try self.add(gpa, .{
                 .name = spec.symbol,
-                .address = @intCast(symbol.value),
+                .address = @intCast(symbol.?.value),
                 .handler = spec.handler,
                 .cycles = spec.cycles,
             });
@@ -458,7 +461,7 @@ test "rts_math: hooked functions receive their arguments, callers store the retu
     try testing.expectEqual(1, table.hooks.items[0].calls);
 }
 
-test "missing symbols are all reported, handler errors stop the CPU" {
+test "missing symbols are all reported, optional ones skipped, handler errors stop the CPU" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -470,6 +473,7 @@ test "missing symbols are all reported, handler errors stop the CPU" {
     try testing.expectError(error.MissingSymbol, missing.addSymbols(arena, &rts.elf, &.{
         .{ .symbol = "Fapi_initializeAPI", .handler = .bind(&spy, Spy.fail) },
         .{ .symbol = "atan2f", .handler = .bind(&spy, Spy.fail) },
+        .{ .symbol = "Fapi_getFsmStatus", .handler = .bind(&spy, Spy.fail), .optional = true },
         .{ .symbol = "Fapi_doVerify", .handler = .bind(&spy, Spy.fail) },
     }));
     try testing.expectEqual(2, missing.missing.items.len);
