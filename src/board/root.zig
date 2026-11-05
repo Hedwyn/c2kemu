@@ -121,6 +121,12 @@ pub const Board = struct {
         return null;
     }
 
+    /// Attaches `tap` to I2C bus `name` (`I2CA`), which must exist. The tap
+    /// must outlive the board.
+    pub fn attachI2cTap(self: *Board, name: []const u8, tap: i2c.Tap) !void {
+        try self.i2cBus(name).?.attachTap(self.arena.allocator(), tap);
+    }
+
     /// Saves the state of every participant; returns the first error once all
     /// have been tried.
     pub fn persist(self: *const Board) anyerror!void {

@@ -11,7 +11,9 @@
 //! resets, run state, markers on symbols), to a file or streamed live to a
 //! viewer. A board file (`--board`) describes the hardware around the device:
 //! crystal frequency, external resets, parts on the virtual buses, native
-//! models or plugins compiled into the executable (`--list_plugins`).
+//! models or plugins compiled into the executable (`--list_plugins`). Virtual
+//! bus traffic can be printed as a transaction log (`--log_bus`); bus activity
+//! signals are exported along with the other signals.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -46,6 +48,7 @@ const Options = struct {
     boot: emu.loader.Boot = .auto,
     stop_at: ?[]const u8 = null,
     log_pins: bool = false,
+    log_bus: ?[]const u8 = null,
     @"export": ?[]const u8 = null,
     vcd: ?[]const u8 = null,
     vcd_signals: ?[]const u8 = null,
@@ -66,6 +69,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "boot", .help = "Start address: flash (0x80000, device reset), elf (ELF entry point, debugger load), auto (flash when the image programs 0x80000)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
+    .{ .name = "log_bus", .help = "Prints the transactions of the board's virtual buses, comma-separated globs (e.g. i2c.*)" },
     .{ .name = "export", .help = "Exports traced signals, <kind>:<file|->, repeatable (e.g. vcd:blink.vcd)" },
     .{ .name = "vcd", .help = "Shorthand for --export vcd:<file>" },
     .{ .name = "vcd_signals", .help = "Signals exported to VCD, comma-separated globs (default: gpio.*,marker.*)" },
@@ -197,6 +201,23 @@ pub fn main(init: std.process.Init) !void {
         b.resets.len,
     });
 
+    const LogTap = emu.vbus.i2c_taps.LogTap;
+    var bus_logs: std.ArrayList(*LogTap) = .empty;
+    if (params.options.log_bus) |text| {
+        const patterns = try emu.data_backends.parsePatterns(arena, text);
+        if (board) |b| for (emu.board.i2c_bus_names) |name| {
+            const selected = for (patterns) |pattern| {
+                if (emu.trace.matches(pattern, .{ .scope = "i2c", .name = name })) break true;
+            } else false;
+            if (!selected) continue;
+            const log = try arena.create(LogTap);
+            log.* = .init(arena, out, try std.fmt.allocPrint(arena, "i2c.{s}", .{name}));
+            try b.attachI2cTap(name, .of(LogTap, log));
+            try bus_logs.append(arena, log);
+        };
+        if (bus_logs.items.len == 0) try out.print("\n--log_bus {s}: no board bus matches\n", .{text});
+    }
+
     try out.print("\nrun:\n", .{});
     var cpu = emu.cpu.Cpu.init(&mem, entry);
     cpu.reset_controller = &periph.reset_controller;
@@ -208,6 +229,12 @@ pub fn main(init: std.process.Init) !void {
     try mem.connect(arena, &bus);
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
+    if (board) |b| inline for (emu.board.i2c_bus_names) |name| {
+        const SignalTap = emu.vbus.i2c_taps.SignalTap;
+        const signals = try arena.create(SignalTap);
+        signals.* = try .connect(arena, &bus, name);
+        try b.attachI2cTap(name, .of(SignalTap, signals));
+    };
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
     const log_pins = params.options.log_pins;
@@ -239,6 +266,7 @@ pub fn main(init: std.process.Init) !void {
         .out = out,
         .markers = if (marks.len != 0) markers else null,
         .pin_log = if (log_pins) &pin_log else null,
+        .bus_logs = bus_logs.items,
         .backends = backends,
         .export_specs = export_specs,
         .resets = &resets,
@@ -249,11 +277,13 @@ pub fn main(init: std.process.Init) !void {
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
+        for (bus_logs.items) |log| log.finish() catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         return err;
     };
     const wall_ns = wall_start.untilNow(io, .awake).toNanoseconds();
     run_state.stop(reason);
+    for (bus_logs.items) |log| try log.finish();
     for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
@@ -284,6 +314,8 @@ const Run = struct {
     /// Set when markers are requested: the CPU then runs through them.
     markers: ?emu.probes.Markers,
     pin_log: ?*emu.trace.LogSubscriber,
+    /// Transaction logs of the buses selected by `--log_bus`.
+    bus_logs: []const *emu.vbus.i2c_taps.LogTap,
     backends: []const emu.data_backends.Backend,
     /// Spec of each backend, for notices.
     export_specs: []const emu.data_backends.Spec,
@@ -323,6 +355,7 @@ const Run = struct {
             else
                 try cpu.run(slice_end);
             if (self.pin_log) |log| try log.flush();
+            for (self.bus_logs) |log| try log.flush();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
             if (limits.stop_at) |target| if (cpu.pc == target) break .stop_address;

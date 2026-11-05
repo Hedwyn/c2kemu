@@ -65,7 +65,9 @@ pub const Encoder = struct {
             const events = self.ring.readable();
             if (events.len == 0) return;
             for (events) |event| {
-                if (event.time_ps != self.time_ps) {
+                // VCD time never goes back: an event stamped slightly before
+                // the last timestamp (`trace.Bus.publishAt`) is written at it.
+                if (event.time_ps > self.time_ps) {
                     try self.writer.print("#{d}\n", .{event.time_ps});
                     self.time_ps = event.time_ps;
                 }

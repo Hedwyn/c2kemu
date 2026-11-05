@@ -169,6 +169,21 @@ Unknown keys, buses, models and model parameters are rejected with the
 offending line. No native model exists yet: models come from plugins. Without a
 part at the addressed I2C address, the I2C module sees a NACK.
 
+### Bus traffic
+
+`--log_bus <globs>` prints the transactions of the selected board buses
+(comma-separated globs, e.g. `i2c.*`), one line per transaction, stamped with
+the cycle count and emulated time of its start:
+
+```
+cycle      3463400 0.019762310002 s: i2c.I2CA: S 0x50 W A 0x01 A 0x00 A P
+```
+
+`S` start, `Sr` repeated start, address and direction (`W`, `R`), bytes, `A` /
+`N` acknowledge (by the target on writes, by the controller on reads), `stuck`
+when a target holds the bus, `P` stop. Bus activity is also traced for waveform
+exports (`i2c.*` signals, below).
+
 ## Plugins
 
 Plugins are bus participants written by users, in Zig, C or C++, compiled into
@@ -229,6 +244,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `clocks.sysclk_hz` | SYSCLK frequency (real) |
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
 | `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
+| `i2c.<bus>_busy`, `i2c.<bus>_address`, `i2c.<bus>_byte` | with a board file: bus between a start and a stop, address of the last start (7 bits), last byte (8 bits), for I2CA and I2CB |
 | `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error, 5 = `--max_time`, 6 = Ctrl-C |
 
 Pins and markers are exported by default. `--vcd_signals` selects signals by

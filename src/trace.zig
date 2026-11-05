@@ -165,9 +165,16 @@ pub const Bus = struct {
 
     /// Reports a new value of signal `id`. Only called on actual changes.
     pub fn publish(self: *Bus, id: SignalId, value: u64) void {
-        std.debug.assert(self.started);
         const cycle = self.time_base.cycles.*;
-        const event: Event = .{ .cycle = cycle, .time_ps = self.time_base.psAt(cycle), .signal = id, .value = value };
+        self.publishAt(id, value, cycle, self.time_base.psAt(cycle));
+    }
+
+    /// `publish` for a change that happened at an earlier time than the
+    /// current one (`cycle`, `time_ps`), e.g. reported by a device when it is
+    /// advanced.
+    pub fn publishAt(self: *Bus, id: SignalId, value: u64, cycle: u64, time_ps: u64) void {
+        std.debug.assert(self.started);
+        const event: Event = .{ .cycle = cycle, .time_ps = time_ps, .signal = id, .value = value };
         for (self.entries.items) |*entry| {
             if (!entry.selected.isSet(id)) continue;
             const ring = entry.ring;
