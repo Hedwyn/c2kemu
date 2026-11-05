@@ -165,7 +165,30 @@ params = { }                     # model parameters
 ```
 
 Unknown keys, buses, models and model parameters are rejected with the
-offending line. No model is available yet.
+offending line. No native model exists yet: models come from plugins.
+
+## Plugins
+
+Plugins are bus participants written by users, in Zig, C or C++, compiled into
+the emulator and instantiated by name from board files (`model = "<name>"`):
+
+```
+zig build -Dplugin=path/to/my_part.c -Dplugin=path/to/sniffer.zig
+zig-out/bin/c2000_emulator --list_plugins
+```
+
+Each `-Dplugin` is one `.zig`, `.c` or `.cpp` file, relative to the invocation
+directory. All languages share one C ABI: `include/c2k_plugin.h` for C/C++
+(define the descriptor with `C2K_PLUGIN_DESCRIPTOR`), the `c2k_plugin` module
+for Zig (declare `pub const descriptor: c2k_plugin.Plugin`). A descriptor gives
+the plugin name, ABI version, `create(host, role)` / `destroy` and the callbacks
+of each supported role (I2C target, I2C tap). `create` reads the participant's
+`params` through the host; unread parameters are rejected as unknown.
+`plugins/test/registers.zig` (with C and C++ versions) is a reference.
+
+Limits: one source file per C/C++ plugin (Zig: root file and its relative
+imports), no extra link libraries, C++ needs C++20 and its exceptions must not
+escape callbacks, callbacks must not block.
 
 ## Waveform export
 

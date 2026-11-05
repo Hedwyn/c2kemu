@@ -10,7 +10,8 @@
 //! along with internal signals (SYSCLK, watchdog counter, CPU timer flags,
 //! resets, run state, markers on symbols), to a file or streamed live to a
 //! viewer. A board file (`--board`) describes the hardware around the device:
-//! crystal frequency, external resets, parts on the virtual buses.
+//! crystal frequency, external resets, parts on the virtual buses, native
+//! models or plugins compiled into the executable (`--list_plugins`).
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -21,6 +22,7 @@ const Io = std.Io;
 
 const easycli = @import("parser");
 const emu = @import("c2000_emulator");
+const plugin_registry = @import("plugin_registry");
 
 /// Cycle budget for the run without `--max_cycles` nor `--max_time`: 2 s of
 /// emulated time at 200 MHz.
@@ -51,6 +53,7 @@ const Options = struct {
     flush_ms: u32 = 50,
     stats: bool = false,
     board: ?[]const u8 = null,
+    list_plugins: bool = false,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -70,6 +73,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
     .{ .name = "board", .help = "Board file (TOML): crystal frequency, external resets, parts on the virtual buses" },
+    .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -84,7 +88,12 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
 
-    const export_specs = try exportSpecs(arena, try init.minimal.args.toSlice(arena));
+    const argv = try init.minimal.args.toSlice(arena);
+    // Before the option parser, which requires a program.
+    for (argv[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--list_plugins")) return listPlugins(io);
+    }
+    const export_specs = try exportSpecs(arena, argv);
     // Text output, the option parser's included, moves to stderr when an export
     // streams to stdout.
     var exports_to_stdout = false;
@@ -108,12 +117,21 @@ pub fn main(init: std.process.Init) !void {
     const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
+    var diag: emu.board.Diagnostic = .{};
+    const plugins = emu.board.plugins.toModels(arena, plugin_registry.descriptors, emu.board.models.native, &diag) catch |err| switch (err) {
+        error.InvalidInput => {
+            try out.print("{f}\n", .{diag});
+            try out.flush();
+            return;
+        },
+        else => return err,
+    };
     var board: ?*emu.board.Board = null;
     defer if (board) |b| b.destroy();
     if (params.options.board) |path| {
         const source = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
-        var diag: emu.board.Diagnostic = .{};
-        board = emu.board.Board.load(arena, source, emu.board.models.default, &diag) catch |err| switch (err) {
+        const models: emu.board.models.Registry = .{ .native = emu.board.models.native, .plugins = plugins };
+        board = emu.board.Board.load(arena, source, models, &diag) catch |err| switch (err) {
             error.InvalidInput => {
                 try out.print("board file {s}: {f}\n", .{ path, diag });
                 try out.flush();
@@ -343,6 +361,23 @@ fn catchInterrupt() void {
         .flags = std.posix.SA.RESETHAND,
     };
     std.posix.sigaction(.INT, &action, null);
+}
+
+/// Prints the compiled-in plugins and their roles.
+fn listPlugins(io: Io) !void {
+    var buffer: [1024]u8 = undefined;
+    var file_writer: Io.File.Writer = .init(.stdout(), io, &buffer);
+    const out = &file_writer.interface;
+    const descriptors = plugin_registry.descriptors;
+    if (descriptors.len == 0) {
+        try out.print("no plugins compiled in (zig build -Dplugin=<file>)\n", .{});
+    } else {
+        try out.print("compiled-in plugins:\n", .{});
+        for (descriptors) |descriptor| {
+            try out.print("  {s:<24} {f}\n", .{ descriptor.name, emu.board.plugins.RoleList{ .descriptor = descriptor } });
+        }
+    }
+    try out.flush();
 }
 
 /// Every `--export` spec and `--vcd` shorthand of the command line, in order.

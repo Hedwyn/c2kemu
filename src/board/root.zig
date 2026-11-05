@@ -42,6 +42,7 @@ const i2c = @import("../vbus/i2c/bus.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
+pub const plugins = @import("plugins.zig");
 
 pub const Diagnostic = toml.Diagnostic;
 
@@ -76,6 +77,8 @@ pub const Board = struct {
     resets: []const ResetStimulus,
     i2c_buses: [i2c_bus_names.len]i2c.Bus,
     participant_count: usize = 0,
+    /// Run by `destroy`, last registered first.
+    cleanups: std.ArrayList(models.Cleanup) = .empty,
 
     /// Loads the board file `source`, instantiating its participants from
     /// `registry`. Rejected boards are described in `diag`
@@ -100,6 +103,12 @@ pub const Board = struct {
     }
 
     pub fn destroy(self: *Board) void {
+        var index = self.cleanups.items.len;
+        while (index > 0) {
+            index -= 1;
+            const cleanup = self.cleanups.items[index];
+            cleanup.func(cleanup.ctx);
+        }
         var arena_state = self.arena;
         arena_state.deinit();
     }
@@ -211,7 +220,7 @@ pub const Board = struct {
             if (fault_name) |name| fault = std.meta.stringToEnum(i2c.Fault, name) orelse
                 return diag.fail(table.find("fault").?.line, "participant.fault: unknown fault '{s}' (none, absent, nack, stuck_busy)", .{name});
             const build_fn = model.i2c_target orelse return diag.fail(table.line, "model '{s}' cannot be an I2C target", .{model_name});
-            const target = try self.instantiate(i2c.Target, build_fn, params, table.line);
+            const target = try self.instantiate(i2c.Target, build_fn, model, params, table.line);
             i2c_bus.attach(target_address, target) catch
                 return diag.fail(table.line, "address 0x{x:0>2} of {s} already taken", .{ target_address, bus_name });
             i2c_bus.setFault(target_address, fault);
@@ -219,7 +228,7 @@ pub const Board = struct {
             if (address != null) return diag.fail(table.find("address").?.line, "participant.address: taps have no address", .{});
             if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: taps have no fault", .{});
             const build_fn = model.i2c_tap orelse return diag.fail(table.line, "model '{s}' cannot be an I2C tap", .{model_name});
-            const tap = try self.instantiate(i2c.Tap, build_fn, params, table.line);
+            const tap = try self.instantiate(i2c.Tap, build_fn, model, params, table.line);
             try i2c_bus.attachTap(arena, tap);
         } else {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for an I2C bus (target, tap)", .{role_name});
@@ -231,11 +240,17 @@ pub const Board = struct {
     fn instantiate(
         self: *Board,
         comptime T: type,
-        build_fn: *const fn (Allocator, models.Params) models.BuildError!T,
+        build_fn: *const fn (models.Build) models.BuildError!T,
+        model: *const models.Model,
         params: models.Params,
         line: u32,
     ) !T {
-        const instance = build_fn(self.arena.allocator(), params) catch |err| switch (err) {
+        const instance = build_fn(.{
+            .model = model,
+            .arena = self.arena.allocator(),
+            .params = params,
+            .cleanups = &self.cleanups,
+        }) catch |err| switch (err) {
             error.InvalidInput, error.OutOfMemory => |e| return e,
             else => return params.diag.fail(line, "{s}: {t}", .{ params.context, err }),
         };
@@ -295,13 +310,14 @@ const TestRegisters = struct {
     pointer: usize = 0,
     pointer_set: bool = false,
 
-    fn create(arena: Allocator, params: models.Params) models.BuildError!i2c.Target {
+    fn create(build: models.Build) models.BuildError!i2c.Target {
+        const params = build.params;
         const size = try params.integer("size") orelse 16;
         if (size <= 0 or size > 256) return params.diag.fail(params.table.find("size").?.line, "size out of range", .{});
         const fill = try params.integer("fill") orelse 0;
         if (try params.boolean("broken") orelse false) return error.DeviceBroken;
-        const self = try arena.create(TestRegisters);
-        self.* = .{ .data = try arena.alloc(u8, @intCast(size)) };
+        const self = try build.arena.create(TestRegisters);
+        self.* = .{ .data = try build.arena.alloc(u8, @intCast(size)) };
         @memset(self.data, @truncate(@as(u64, @bitCast(fill))));
         return .of(TestRegisters, self);
     }
@@ -331,11 +347,18 @@ const TestRegisters = struct {
 const TestCounter = struct {
     events: u32 = 0,
 
-    fn create(arena: Allocator, params: models.Params) models.BuildError!i2c.Tap {
-        _ = params;
-        const self = try arena.create(TestCounter);
+    /// Set when the board releases an instance.
+    var released = false;
+
+    fn create(build: models.Build) models.BuildError!i2c.Tap {
+        const self = try build.arena.create(TestCounter);
         self.* = .{};
+        try build.onDestroy(self, release);
         return .of(TestCounter, self);
+    }
+
+    fn release(_: *anyopaque) void {
+        released = true;
     }
 
     pub fn onEvent(self: *TestCounter, _: i2c.Time, _: *const i2c.Event) void {
@@ -394,7 +417,6 @@ test "crystal, resets and participants on the I2C buses" {
         \\address = 0x50
         \\model = "registers"
     , test_registry, &diag);
-    defer board.destroy();
 
     try testing.expectEqual(20_000_000, board.xtal_hz);
     try testing.expectEqual(4, board.participant_count);
@@ -419,11 +441,14 @@ test "crystal, resets and participants on the I2C buses" {
     try testing.expectEqual(.ack, bus_b.start(timeAt(7), 0x50, .read));
     try testing.expectEqual(0x00, bus_b.readByte(timeAt(8), false));
     try board.persist();
+    TestCounter.released = false;
+    board.destroy();
+    try testing.expect(TestCounter.released);
 }
 
 test "preset alone" {
     var diag: Diagnostic = .{};
-    const board = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F28P65X'\n", models.default, &diag);
+    const board = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F28P65X'\n", .{ .native = models.native, .plugins = &.{} }, &diag);
     defer board.destroy();
     try testing.expectEqual(clocks.default_xtal_hz, board.xtal_hz);
     try testing.expectEqual(0, board.participant_count);

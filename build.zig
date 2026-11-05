@@ -1,4 +1,4 @@
-//! Build script: emulator library, CLI executable and tests.
+//! Build script: emulator library, CLI executable with its plugins, and tests.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -9,10 +9,24 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Plugin API, shared by the emulator and Zig plugins.
+    const plugin_api = b.addModule("c2k_plugin", .{
+        .root_source_file = b.path("include/c2k_plugin.zig"),
+    });
+    const plugin_api_import: std.Build.Module.Import = .{ .name = "c2k_plugin", .module = plugin_api };
+
     const mod = b.addModule("c2000_emulator", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{plugin_api_import},
     });
+
+    const plugin_sources = b.option(
+        []const std.Build.LazyPath,
+        "plugin",
+        "Plugin compiled into the emulator: .zig, .c or .cpp file, relative to the invocation directory (repeatable)",
+    ) orelse &.{};
+    const plugins = pluginRegistry(b, plugin_api, plugin_sources, target, optimize);
 
     const easycli = b.dependency("zig_easy_cli", .{}).module("parser");
 
@@ -25,6 +39,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "c2000_emulator", .module = mod },
                 .{ .name = "parser", .module = easycli },
+                .{ .name = "plugin_registry", .module = plugins },
             },
         }),
     });
@@ -42,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{plugin_api_import},
     });
     test_mod.addAnonymousImport("led_blink_elf", .{
         .root_source_file = b.path("examples/led_blink/led_blink.out"),
@@ -90,6 +106,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .imports = &.{plugin_api_import},
     });
     const bench_exe = b.addExecutable(.{
         .name = "bench",
@@ -111,7 +128,101 @@ pub fn build(b: *std.Build) void {
     const run_audit_tests = b.addRunArtifact(audit_tests);
     run_audit_tests.has_side_effects = true;
 
+    // Test plugins of each language, built as `-Dplugin` builds them.
+    const test_plugins = pluginRegistry(b, plugin_api, &.{
+        b.path("plugins/test/registers.zig"),
+        b.path("plugins/test/registers.c"),
+        b.path("plugins/test/registers.cpp"),
+    }, target, optimize);
+    const plugin_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("plugins/test/plugins_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "c2000_emulator", .module = mod },
+            .{ .name = "plugin_registry", .module = test_plugins },
+        },
+    }) });
+    const run_plugin_tests = b.addRunArtifact(plugin_tests);
+    run_plugin_tests.has_side_effects = true;
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
+    test_step.dependOn(&run_plugin_tests.step);
+}
+
+/// Module listing the descriptors of the plugins in `sources`
+/// (`descriptors: []const *const c2k_plugin.Plugin`), which it compiles:
+/// * `.zig`: imported as a module, exporting `descriptor`;
+/// * `.c`, `.cpp`: compiled with a unique `C2K_PLUGIN_ID`, which names the
+///   descriptor symbol defined by `C2K_PLUGIN_DESCRIPTOR`.
+/// Other files stop the build.
+fn pluginRegistry(
+    b: *std.Build,
+    plugin_api: *std.Build.Module,
+    sources: []const std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const Kind = enum { zig, c, cpp };
+    var externs: []const u8 = "";
+    var items: []const u8 = "";
+    const kinds = b.allocator.alloc(Kind, sources.len) catch @panic("OOM");
+    for (sources, kinds, 0..) |source, *kind, id| {
+        const path = source.getDisplayName();
+        const extension = std.fs.path.extension(path);
+        kind.* = if (std.mem.eql(u8, extension, ".zig"))
+            .zig
+        else if (std.mem.eql(u8, extension, ".c"))
+            .c
+        else if (std.mem.eql(u8, extension, ".cpp"))
+            .cpp
+        else {
+            std.log.err("-Dplugin={s}: expected a .zig, .c or .cpp file", .{path});
+            std.process.exit(1);
+        };
+        switch (kind.*) {
+            .zig => items = b.fmt("{s}    &@import(\"c2k_plugin_{d}\").descriptor,\n", .{ items, id }),
+            .c, .cpp => {
+                externs = b.fmt("{s}extern const c2k_plugin_descriptor_{d}: c2k_plugin.Plugin;\n", .{ externs, id });
+                items = b.fmt("{s}    &c2k_plugin_descriptor_{d},\n", .{ items, id });
+            },
+        }
+    }
+    const source_text = b.fmt(
+        \\//! Plugins compiled into the emulator, generated by build.zig.
+        \\
+        \\const c2k_plugin = @import("c2k_plugin");
+        \\
+        \\{s}
+        \\pub const descriptors: []const *const c2k_plugin.Plugin = &.{{
+        \\{s}}};
+        \\
+    , .{ externs, items });
+    const files = b.addWriteFiles();
+    const registry = b.createModule(.{
+        .root_source_file = files.add("plugin_registry.zig", source_text),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c2k_plugin", .module = plugin_api }},
+    });
+    registry.addIncludePath(b.path("include"));
+    for (sources, kinds, 0..) |source, kind, id| switch (kind) {
+        .zig => registry.addImport(b.fmt("c2k_plugin_{d}", .{id}), b.createModule(.{
+            .root_source_file = source,
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "c2k_plugin", .module = plugin_api }},
+        })),
+        .c, .cpp => {
+            registry.addCSourceFile(.{
+                .file = source,
+                .flags = &.{ b.fmt("-DC2K_PLUGIN_ID={d}", .{id}), if (kind == .cpp) "-std=c++20" else "-std=c11" },
+            });
+            registry.link_libc = true;
+            if (kind == .cpp) registry.link_libcpp = true;
+        },
+    };
+    return registry;
 }

@@ -3,7 +3,8 @@
 //! A board file names a model per participant; the model builds an instance for
 //! the participant's role (I2C target, I2C tap) from the participant's
 //! parameters. Models are either native (part of the emulator) or plugins
-//! compiled into it; both are looked up by name in a `Registry`.
+//! compiled into it (`plugins.zig`); both are looked up by name in a
+//! `Registry`.
 //!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
@@ -21,13 +22,36 @@ pub const Params = toml.Fields;
 /// rejected, described in the `Params` diagnostic.
 pub const BuildError = anyerror;
 
+/// Work done when the board is destroyed, e.g. releasing an instance.
+pub const Cleanup = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+};
+
+/// Instance being built for a participant.
+pub const Build = struct {
+    model: *const Model,
+    /// Freed with the board.
+    arena: Allocator,
+    params: Params,
+    cleanups: *std.ArrayList(Cleanup),
+
+    /// Runs `func(ctx)` when the board is destroyed, in reverse order of
+    /// registration.
+    pub fn onDestroy(self: Build, ctx: *anyopaque, func: *const fn (ctx: *anyopaque) void) Allocator.Error!void {
+        try self.cleanups.append(self.arena, .{ .ctx = ctx, .func = func });
+    }
+};
+
 pub const Model = struct {
     name: []const u8,
-    /// Builds an instance answering I2C transactions, allocated in `arena`
-    /// (freed with the board). Null when the model cannot be an I2C target.
-    i2c_target: ?*const fn (arena: Allocator, params: Params) BuildError!i2c.Target = null,
+    /// Model-specific data, e.g. the plugin descriptor.
+    context: ?*const anyopaque = null,
+    /// Builds an instance answering I2C transactions. Null when the model
+    /// cannot be an I2C target.
+    i2c_target: ?*const fn (build: Build) BuildError!i2c.Target = null,
     /// Builds an I2C bus observer. Null when the model cannot be an I2C tap.
-    i2c_tap: ?*const fn (arena: Allocator, params: Params) BuildError!i2c.Tap = null,
+    i2c_tap: ?*const fn (build: Build) BuildError!i2c.Tap = null,
 };
 
 pub const Registry = struct {
@@ -60,13 +84,6 @@ pub const NameList = struct {
 /// Models built into the emulator.
 pub const native: []const Model = &.{};
 
-/// Plugins compiled into the emulator. Empty: plugin builds are not supported
-/// yet.
-pub const plugins: []const Model = &.{};
-
-/// Models of the emulator executable.
-pub const default: Registry = .{ .native = native, .plugins = plugins };
-
 test "lookup and name lists" {
     const registry: Registry = .{
         .native = &.{.{ .name = "a" }},
@@ -76,5 +93,5 @@ test "lookup and name lists" {
     try std.testing.expectEqual(null, registry.find("d"));
     var buffer: [32]u8 = undefined;
     try std.testing.expectEqualStrings("b, c", try std.fmt.bufPrint(&buffer, "{f}", .{NameList{ .models = registry.plugins }}));
-    try std.testing.expectEqualStrings("none", try std.fmt.bufPrint(&buffer, "{f}", .{NameList{ .models = default.plugins }}));
+    try std.testing.expectEqualStrings("none", try std.fmt.bufPrint(&buffer, "{f}", .{NameList{ .models = &.{} }}));
 }

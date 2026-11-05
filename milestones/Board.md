@@ -28,6 +28,7 @@ kanban-plugin: board
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` #later
 - [ ] Board: off-chip parts reset on power-on resets (board `por` stimulus → `Bus.reset(.power_on)`), routed through the I2C adapter #M4
 - [ ] Board presets as `--board <preset name>` without a file #later
+- [ ] Plugins: CAN node / CAN tap roles in the plugin ABI (reserved descriptor fields) once the CAN bus exists #M5
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
 
 ## Todo
@@ -35,7 +36,6 @@ kanban-plugin: board
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M4.3 Virtual I2C bus]] #M4
 - [ ] [[M4.4 I2C EEPROM model]] #M4
-- [ ] [[M4.5 Plugins]] #M4
 - [ ] [[M4.6 Bus observation]] #M4
 - [ ] [[M5.1 CAN bus model]] #M5
 - [ ] [[M5.2 MCAN controller]] #M5
@@ -72,6 +72,7 @@ kanban-plugin: board
 - [x] [[M3.7 Throughput and long runs]] #M3
 - [x] [[M4.1 Virtual bus framework]] #M4
 - [x] [[M4.2 Board file]] #M4
+- [x] [[M4.5 Plugins]] #M4
 
 %% kanban:settings
 
