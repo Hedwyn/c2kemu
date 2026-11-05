@@ -33,13 +33,14 @@ kanban-plugin: board
 - [ ] Board presets as `--board <preset name>` without a file #later
 - [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN controller #M5
 - [ ] CAN bus: error-passive transmitter timing (suspend transmission), identical-identifier collisions, FD dynamic stuff bits #later
+- [ ] MCAN: CAN FD operation (data phase bit timing, TDC, FD frames received with FDOE = 0 as format errors), test and loopback modes, external timestamp counter (TSCC.TSS = 2), message RAM watchdog, ECC aggregator #later
+- [ ] MCAN: check on the LaunchPad the C28x mapping of 16-bit accesses to MCAN registers / message RAM (modelled as byte addresses, half at +2) and the CREL value #later
 - [ ] Plugins: CAN node / CAN tap roles in the plugin ABI (reserved descriptor fields) once the CAN bus exists #M5
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
 
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
-- [ ] [[M5.2 MCAN controller]] #M5
 - [ ] [[M5.3 SocketCAN bridge and pacing]] #M5 (host side via ../canzig)
 - [ ] [[M6.1 Function call interception]] #M6
 - [ ] [[M6.2 Flash API model]] #M6
@@ -78,6 +79,7 @@ kanban-plugin: board
 - [x] [[M4.4 I2C EEPROM model]] #M4
 - [x] [[M4.6 Bus observation]] #M4
 - [x] [[M5.1 CAN bus model]] #M5
+- [x] [[M5.2 MCAN controller]] #M5
 
 %% kanban:settings
 

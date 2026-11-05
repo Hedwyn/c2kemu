@@ -80,6 +80,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("i2c_eeprom_elf", .{
         .root_source_file = b.path("examples/i2c_eeprom/i2c_eeprom.out"),
     });
+    test_mod.addAnonymousImport("mcan_echo_elf", .{
+        .root_source_file = b.path("examples/mcan_echo/mcan_echo.out"),
+    });
     const mod_tests = b.addTest(.{ .root_module = test_mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     // Always rerun: `zig build test` reports results instead of "cached".

@@ -19,7 +19,9 @@ image for missing ones. The peripherals `led_blink` and `flash_blink` use
 (watchdog, clock tree and PLL, DCC, GPIO, flash wrapper) are modelled, so both run
 their main loop and their LED pin changes are reported with cycle count and
 emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
-virtual I2C buses, where the board file places off-chip parts (see below). Flash,
+virtual I2C buses, where the board file places off-chip parts (see below). The
+MCAN modules (MCANA, MCANB, classic CAN) are modelled against a virtual CAN bus,
+not yet reachable from the command line or the board file. Flash,
 OTP and ROM ignore CPU writes. Other peripherals are plain memory.
 
 Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
@@ -244,6 +246,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `clocks.sysclk_hz` | SYSCLK frequency (real) |
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
 | `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
+| `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | MCAN interrupt lines (IR & IE, routed by ILS, enabled by ILE) |
 | `i2c.<bus>_busy`, `i2c.<bus>_address`, `i2c.<bus>_byte` | with a board file: bus between a start and a stop, address of the last start (7 bits), last byte (8 bits), for I2CA and I2CB |
 | `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error, 5 = `--max_time`, 6 = Ctrl-C |
 
