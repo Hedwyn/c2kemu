@@ -490,7 +490,7 @@ pub const Cpu = struct {
         };
     }
 
-    fn read16(self: *Cpu, op: Operand) Error!u16 {
+    inline fn read16(self: *Cpu, op: Operand) Error!u16 {
         return switch (op) {
             .mem => |addr| self.mem.read16(addr),
             .reg16 => |r| switch (r) {
@@ -506,7 +506,7 @@ pub const Cpu = struct {
         };
     }
 
-    fn write16(self: *Cpu, op: Operand, v: u16) Error!void {
+    inline fn write16(self: *Cpu, op: Operand, v: u16) Error!void {
         switch (op) {
             .mem => |addr| try self.mem.write16(addr, v),
             .reg16 => |r| switch (r) {
@@ -522,7 +522,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn read32(self: *Cpu, op: Operand) Error!u32 {
+    inline fn read32(self: *Cpu, op: Operand) Error!u32 {
         return switch (op) {
             .mem => |addr| self.mem.read32(addr),
             .reg32 => |r| switch (r) {
@@ -535,7 +535,7 @@ pub const Cpu = struct {
         };
     }
 
-    fn write32(self: *Cpu, op: Operand, v: u32) Error!void {
+    inline fn write32(self: *Cpu, op: Operand, v: u32) Error!void {
         switch (op) {
             .mem => |addr| try self.mem.write32(addr, v),
             .reg32 => |r| switch (r) {
@@ -548,32 +548,32 @@ pub const Cpu = struct {
         }
     }
 
-    fn readLoc16(self: *Cpu, loc: u8) Error!u16 {
+    inline fn readLoc16(self: *Cpu, loc: u8) Error!u16 {
         return self.read16(try self.resolve(loc, .w16));
     }
 
-    fn readLoc32(self: *Cpu, loc: u8) Error!u32 {
+    inline fn readLoc32(self: *Cpu, loc: u8) Error!u32 {
         return self.read32(try self.resolve(loc, .w32));
     }
 
     /// Plain 16-bit store: sets N and Z only when the destination is AH or AL.
-    fn store16(self: *Cpu, op: Operand, v: u16) Error!void {
+    inline fn store16(self: *Cpu, op: Operand, v: u16) Error!void {
         try self.write16(op, v);
         if (op.isAx()) self.setNz16(v);
     }
 
     /// Plain 32-bit store: sets N and Z only when the destination is ACC.
-    fn store32(self: *Cpu, op: Operand, v: u32) Error!void {
+    inline fn store32(self: *Cpu, op: Operand, v: u32) Error!void {
         try self.write32(op, v);
         if (op.isAcc()) self.setNz32(v);
     }
 
-    fn push16(self: *Cpu, v: u16) Error!void {
+    inline fn push16(self: *Cpu, v: u16) Error!void {
         try self.mem.write16(self.sp, v);
         self.sp +%= 1;
     }
 
-    fn pop16(self: *Cpu) Error!u16 {
+    inline fn pop16(self: *Cpu) Error!u16 {
         self.sp -%= 1;
         return self.mem.read16(self.sp);
     }
@@ -654,7 +654,7 @@ pub const Cpu = struct {
     /// Returns the event that stopped execution early, or `.none`.
     pub fn run(self: *Cpu, max_cycles: u64) Error!Event {
         while (self.cycles < max_cycles) {
-            const event = try self.step();
+            const event = try @call(.always_inline, step, .{self});
             if (event != .none) return event;
         }
         return .none;

@@ -412,13 +412,31 @@ pub const Memory = struct {
         return .{ try self.read16(addr), self.read16(next) catch 0 };
     }
 
-    pub fn read16(self: *Memory, addr: Address) Error!u16 {
+    pub inline fn read16(self: *Memory, addr: Address) Error!u16 {
+        const page = addr / page_words;
+        if (self.page_device[page] == no_device and self.page_region[page] != no_region) return self.words[addr];
+        return self.read16Slow(addr);
+    }
+
+    fn read16Slow(self: *Memory, addr: Address) Error!u16 {
+        @branchHint(.cold);
         try self.check(addr);
         if (self.deviceAt(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
         return self.words[addr];
     }
 
-    pub fn write16(self: *Memory, addr: Address, value: u16) Error!void {
+    pub inline fn write16(self: *Memory, addr: Address, value: u16) Error!void {
+        const page = addr / page_words;
+        const index = self.page_region[page];
+        if (self.page_device[page] == no_device and index != no_region and self.regions[index].kind.cpuWritable()) {
+            self.words[addr] = value;
+            return;
+        }
+        return self.write16Slow(addr, value);
+    }
+
+    fn write16Slow(self: *Memory, addr: Address, value: u16) Error!void {
+        @branchHint(.cold);
         if (!try self.checkWrite(addr)) return;
         if (self.deviceAt(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
         self.words[addr] = value;
@@ -426,15 +444,35 @@ pub const Memory = struct {
 
     /// 32-bit accesses are aligned by the C28x: the address LSB is ignored, the low
     /// half lives at the even address.
-    pub fn read32(self: *Memory, addr: Address) Error!u32 {
+    pub inline fn read32(self: *Memory, addr: Address) Error!u32 {
         const lo_addr = addr & ~@as(Address, 1);
+        const page = lo_addr / page_words;
+        if (self.page_device[page] == no_device and self.page_region[page] != no_region)
+            return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
+        return self.read32Slow(lo_addr);
+    }
+
+    fn read32Slow(self: *Memory, lo_addr: Address) Error!u32 {
+        @branchHint(.cold);
         try self.check(lo_addr);
         if (self.deviceAt(lo_addr)) |m| return self.deviceRead(m, lo_addr - m.start, .w32);
         return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
     }
 
-    pub fn write32(self: *Memory, addr: Address, value: u32) Error!void {
+    pub inline fn write32(self: *Memory, addr: Address, value: u32) Error!void {
         const lo_addr = addr & ~@as(Address, 1);
+        const page = lo_addr / page_words;
+        const index = self.page_region[page];
+        if (self.page_device[page] == no_device and index != no_region and self.regions[index].kind.cpuWritable()) {
+            self.words[lo_addr] = @truncate(value);
+            self.words[lo_addr + 1] = @truncate(value >> 16);
+            return;
+        }
+        return self.write32Slow(lo_addr, value);
+    }
+
+    fn write32Slow(self: *Memory, lo_addr: Address, value: u32) Error!void {
+        @branchHint(.cold);
         if (!try self.checkWrite(lo_addr)) return;
         if (self.deviceAt(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
         self.words[lo_addr] = @truncate(value);

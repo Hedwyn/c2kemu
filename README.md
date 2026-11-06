@@ -48,8 +48,23 @@ zig build bench    # throughput on the example images, release build
 `zig build bench` runs each example for 2 s of emulated time and reports
 executed instructions, emulated MIPS and speed relative to real time
 (`zig build bench -- [--cycles <n>] <image.out>...` for other images). On a
-recent x86-64 desktop, busy-wait and FPU code runs at about 80 MIPS (real
+recent x86-64 desktop, busy-wait and FPU code runs at about 80-90 MIPS (real
 time at 200 MHz), firmware polling a peripheral register at about 50 MIPS.
+`examples/tick_poll` is the reference for polled production firmware: free-running
+timer, 64-bit tick to millisecond division, MCAN RX FIFO polling.
+
+### Profiling
+
+```
+perf stat -e cycles,instructions,branches,branch-misses \
+    zig build bench -- examples/tick_poll/tick_poll.out
+perf record -g zig build bench -- examples/tick_poll/tick_poll.out && perf report
+```
+
+perf follows the child process; the report lists `bench` symbols next to the
+short-lived `zig` ones. Host
+`cycles / instructions` gives the cost per emulated instruction; branch
+misses point at the interpreter dispatch.
 
 ## Run the example
 

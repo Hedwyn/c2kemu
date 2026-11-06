@@ -49,21 +49,27 @@ kanban-plugin: board
 - [ ] Flash API: check on the LaunchPad the FSM status (STATCMD) for a protected-sector erase/program (modelled 0x11 = CMDDONE | FAILWEPROT) and commands issued without the flash semaphore (modelled: ignored) #later
 - [ ] Flash API: bank erase (`Fapi_issueBankEraseCommand`), OTP programming, `Fapi_issueProgrammingCommand` / `DataOnly512` / `EccOnly64`, FSM suspend, `Fapi_doVerifyBy16bits`, FSM state reset on device reset, CPU time of blank check / verify #later
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
-
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M6.4 Scenario runner]] #M6
+- [ ] [[M7.3 RPT kernels]] #M7
+- [ ] [[M7.4 Step and memory restructure]] #M7
+- [ ] [[M7.5 Block-threaded interpreter]] #M7
+- [ ] [[M7.6 Peripheral polling cost]] #M7
+- [ ] [[M7.7 JIT x86-64]] #M7
 
 ## In progress
 
 - [ ] [[M3.1 ISA coverage audit]] #M3
 - [ ] [[M3.2 ISA extension]] #M3
+- [ ] [[M7.2 Hot path inlining]] #M7
 
 ## Done
 
 **Complete**
 
+- [x] [[M7.1 Throughput baseline and profiling]] #M7
 - [x] I2C: repeat-mode transmitter sends the data already in DXR/FIFO before a requested stop, and stops at once when stalled for data (EEPROM page writes lost their last byte) #M4
 - [x] I2C: STT set during a transfer is a pending repeated start (EEPROM drivers writing the word address in repeat mode, then switching to read); production bootloader reads its hardware info records from the `eeprom_24xx` plugin #M4
 - [x] Production dual-bank bootloader (sealed hex) runs primary loader -> slot A -> live on vcan0: X1CNT counter, VCU CRC-32 subset, production ISA forms (`PUSH/POP ST0/ST1`, IER/IFR masks and moves, `DEC`, `NOT AX`, `ASR AX`, shifts by T, `CMP loc16,#imm`, `MIN/MAX`, `FFC`, `LB *XAR7`, `MOV32 STF`, `PUSH/POP AR1H:AR0H`), erased flash/OTP at start, DCAN init stub, fault exit prints PC and opcode words #M3

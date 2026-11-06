@@ -5,7 +5,7 @@
 # @author: Baptiste Pestourie
 
 EXAMPLES := led_blink flash_blink watchdog_reset timer_poll rts_math \
-            i2c_eeprom mcan_echo flash_program
+            i2c_eeprom mcan_echo flash_program tick_poll
 
 all: $(EXAMPLES)
 

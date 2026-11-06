@@ -21,13 +21,15 @@ const Allocator = std.mem.Allocator;
 const default_cycles: u64 = 400_000_000;
 
 /// Busy-wait loops (RAM and flash code), MMIO polling, FPU/RTS code, watchdog
-/// resets.
+/// resets, MCAN polling (with and without 64-bit tick-to-ms division).
 const default_images = [_][]const u8{
     "examples/led_blink/led_blink.out",
     "examples/flash_blink/flash_blink.out",
     "examples/timer_poll/timer_poll.out",
     "examples/rts_math/rts_math.out",
     "examples/watchdog_reset/watchdog_reset.out",
+    "examples/mcan_echo/mcan_echo.out",
+    "examples/tick_poll/tick_poll.out",
 };
 
 const Result = struct {
