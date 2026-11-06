@@ -1729,6 +1729,72 @@ test "RPT || PREAD / PWRITE: XAR7 walks through a shadow copy" {
     try t.expectEqual(0x55, try b.rd(data + 0x10));
 }
 
+/// Runs `code` (an RPT followed by the repeated instruction) on two benches
+/// prepared by `setup`, one with the RPT kernels and one per-step, and checks
+/// both end in the same state.
+fn expectKernelMatchesReference(code: []const u16, seed: u64, comptime setup: fn (*Bench, std.Random) anyerror!void) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    for (0..200) |_| {
+        const state = prng.random().int(u64);
+        var pair: [2]*Bench = undefined;
+        for (&pair, 0..) |*slot, k| {
+            slot.* = try Bench.init(code);
+            slot.*.cpu.rpt_kernels = k == 0;
+            var rng = std.Random.DefaultPrng.init(state);
+            try setup(slot.*, rng.random());
+            try slot.*.exec(1, 1);
+            _ = try slot.*.cpu.step();
+        }
+        defer for (pair) |bench| bench.deinit();
+        const kernel, const reference = .{ &pair[0].cpu, &pair[1].cpu };
+        try t.expectEqual(reference.acc, kernel.acc);
+        try t.expectEqual(reference.p, kernel.p);
+        try t.expectEqual(reference.cycles, kernel.cycles);
+        try t.expectEqual(reference.instructions, kernel.instructions);
+        try t.expectEqual(reference.xar, kernel.xar);
+        try t.expectEqual(reference.st0, kernel.st0);
+        try t.expectEqualSlices(u16, pair[1].mem.words[data..][0..0x400], pair[0].mem.words[data..][0..0x400]);
+    }
+}
+
+fn setupSubcul(b: *Bench, rng: std.Random) !void {
+    const den = if (rng.boolean()) rng.int(u32) else rng.int(u32) >> rng.uintLessThan(u5, 31);
+    b.cpu.acc = if (rng.boolean()) rng.uintLessThan(u32, @max(den, 1)) else rng.int(u32);
+    b.cpu.p = rng.int(u32);
+    b.cpu.xt = den;
+}
+
+fn setupSubcu(b: *Bench, rng: std.Random) !void {
+    const den: u16 = if (rng.boolean()) rng.int(u16) else rng.int(u16) >> rng.uintLessThan(u4, 15);
+    b.cpu.acc = if (rng.boolean()) rng.uintLessThan(u32, @as(u32, @max(den, 1)) << 16) else rng.int(u32);
+    b.cpu.xar[1] = den;
+}
+
+fn setupBlockCopy(b: *Bench, rng: std.Random) !void {
+    for (0..0x400) |k| try b.wr(data + @as(Address, @intCast(k)), rng.int(u16));
+    b.cpu.xar[7] = data + rng.uintLessThan(u16, 0x200);
+    b.cpu.xar[4] = data + rng.uintLessThan(u16, 0x200);
+}
+
+test "RPT kernels: SUBCUL matches per-step" {
+    inline for (.{ 0, 1, 7, 31, 32, 33, 63, 255 }) |n| {
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x5617, 0x00AC }, n, setupSubcul);
+    }
+}
+
+test "RPT kernels: SUBCU matches per-step" {
+    inline for (.{ 0, 1, 7, 15, 16, 17, 31, 255 }) |n| {
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x1FA1 }, n, setupSubcu);
+    }
+}
+
+test "RPT kernels: PREAD / PWRITE match per-step, overlapping ranges included" {
+    inline for (.{ 0, 1, 2, 63, 64, 200 }) |n| {
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2484 }, n, setupBlockCopy);
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2684 }, n, setupBlockCopy);
+    }
+}
+
 test "MOVL *(0:16bit),loc32 / MOVL loc32,*(0:16bit) (VMOV32)" {
     // VMOV32 *(0:0x9000),XAR4 ; VMOV32 ACC,*(0:0x9002)
     var b = try Bench.init(&.{ 0xBDA4, 0x9000, 0xBFA9, 0x9002 });

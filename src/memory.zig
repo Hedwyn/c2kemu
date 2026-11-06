@@ -401,6 +401,21 @@ pub const Memory = struct {
         self.words[addr] = value;
     }
 
+    /// Backing words of the `len` words at `addr` when they all lie in mapped
+    /// memory with no device and, for `.write`, CPU-writable: block copies may
+    /// then bypass the per-word accessors. Null otherwise.
+    pub fn plainWords(self: *Memory, addr: Address, len: usize, comptime access: enum { read, write }) ?[]u16 {
+        if (@as(usize, addr) + len > address_space_words) return null;
+        var page = addr / page_words;
+        const last = (@as(usize, addr) + len - 1) / page_words;
+        while (page <= last) : (page += 1) {
+            const index = self.page_region[page];
+            if (self.page_device[page] != no_device or index == no_region) return null;
+            if (access == .write and !self.regions[index].kind.cpuWritable()) return null;
+        }
+        return self.words[addr..][0..len];
+    }
+
     /// Instruction fetch: the word at `addr` and the next one, read as by
     /// `read16`, the next one 0 when unmapped (one-word instructions may end a
     /// region). Code in plain memory skips the device lookup.

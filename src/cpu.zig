@@ -183,6 +183,9 @@ pub const Cpu = struct {
     rpt_index: u16 = 0,
     /// Repeat block armed by RPTB.
     rptb: ?RepeatBlock = null,
+    /// Run RPT-repeated instructions through native kernels when possible.
+    /// Cleared by tests to get the per-step reference behaviour.
+    rpt_kernels: bool = true,
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
@@ -604,9 +607,11 @@ pub const Cpu = struct {
             if (instr.op.repeatable()) {
                 // N+1 executions: the first costs the instruction's cycle count,
                 // each repetition one more cycle.
-                for (0..count) |k| {
-                    self.rpt_index = @intCast(k);
-                    _ = try self.execute(instr);
+                if (count == 0 or !try self.repeatKernel(instr, count)) {
+                    for (0..count) |k| {
+                        self.rpt_index = @intCast(k);
+                        _ = try self.execute(instr);
+                    }
                 }
                 self.rpt_index = count;
                 extra_cycles = count;
@@ -616,6 +621,131 @@ pub const Cpu = struct {
         const outcome = try self.execute(instr);
         self.rpt_index = 0;
         return self.finish(outcome, extra_cycles);
+    }
+
+    /// Whether resolving the loc16/loc32 addressing-mode byte leaves the
+    /// registers untouched, so a repeated instruction sees the same operand
+    /// at each repetition.
+    fn locIsStable(loc: u8) bool {
+        if (loc >> 6 != 0b10) return true;
+        return switch ((loc >> 3) & 7) {
+            0b000, 0b001 => false,
+            0b111 => (loc & 7) != 5 and (loc & 7) != 6,
+            else => true,
+        };
+    }
+
+    /// Native kernel for the first `count` (> 0) repetitions of an RPT-repeated
+    /// instruction: leaves the state the per-step loop would, and returns true.
+    /// Returns false, with no effect, when the per-step loop must run them:
+    /// unsupported instruction or operand, device or unmapped memory involved.
+    fn repeatKernel(self: *Cpu, instr: Instruction, count: u8) Error!bool {
+        if (!self.rpt_kernels) return false;
+        switch (instr.op) {
+            .subcul_acc_loc32 => {
+                if (!locIsStable(instr.loc)) return false;
+                const op = try self.resolve(instr.loc, .w32);
+                // ACC and P change at each repetition.
+                if (op == .reg32 and (op.reg32 == .acc or op.reg32 == .p)) return false;
+                if (op == .mem and self.mem.deviceAt(op.mem) != null) return false;
+                self.subculSteps(try self.read32(op), count);
+            },
+            .subcu_acc_loc16 => {
+                if (!locIsStable(instr.loc)) return false;
+                const op = try self.resolve(instr.loc, .w16);
+                if (op == .reg16 and (op.reg16 == .ah or op.reg16 == .al)) return false;
+                if (op == .mem and self.mem.deviceAt(op.mem) != null) return false;
+                self.subcuSteps(try self.read16(op), count);
+            },
+            .pread, .pwrite => {
+                // Only the block copy form: the data side is `*XARn++`.
+                if (instr.loc & 0xF8 != 0x80 or self.st1.amode) return false;
+                const n: u3 = @truncate(instr.loc);
+                if (n == 7) return false;
+                const data_addr: Address = @truncate(self.xar[n]);
+                const prog_addr: Address = @truncate(self.xar[7]);
+                const from_addr = if (instr.op == .pread) prog_addr else data_addr;
+                const to_addr = if (instr.op == .pread) data_addr else prog_addr;
+                if (@as(u32, from_addr) < @as(u32, to_addr) + count and @as(u32, to_addr) < @as(u32, from_addr) + count) return false;
+                const from = self.mem.plainWords(from_addr, count, .read) orelse return false;
+                const to = self.mem.plainWords(to_addr, count, .write) orelse return false;
+                @memcpy(to, from);
+                self.xar[n] +%= count;
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    /// One SUBCUL step with divisor `den`: flags other than C left to the caller.
+    inline fn subculStep(self: *Cpu, den: u32) void {
+        // ACC:P holds remainder:quotient, shifted left by one per step.
+        const shifted = @as(u64, self.acc) << 1 | self.p >> 31;
+        if (shifted >= den) {
+            self.acc = @truncate(shifted - den);
+            self.p = self.p << 1 | 1;
+            self.st0.c = true;
+        } else {
+            self.acc = @truncate(shifted);
+            self.p <<= 1;
+            self.st0.c = false;
+        }
+    }
+
+    /// `steps` (> 0) SUBCUL steps. With ACC < `den`, the remainder stays below
+    /// `den` and each chunk of up to 32 steps is one 64-bit by 32-bit division.
+    fn subculSteps(self: *Cpu, den: u32, steps: u32) void {
+        if (den == 0 or self.acc >= den) {
+            for (0..steps) |_| self.subculStep(den);
+        } else {
+            var left = steps;
+            while (left > 0) {
+                const n: u6 = @intCast(@min(left, 32));
+                const dividend = @as(u64, self.acc) << n | @as(u64, self.p) >> (32 - n);
+                const quotient = dividend / den;
+                self.acc = @intCast(dividend % den);
+                self.p = @truncate(@as(u64, self.p) << n | quotient);
+                self.st0.c = quotient & 1 != 0;
+                left -= n;
+            }
+        }
+        self.setNz32(self.acc);
+    }
+
+    /// One SUBCU step with divisor `den`: flags other than C left to the caller.
+    inline fn subcuStep(self: *Cpu, den: u16) void {
+        // The reference writes the condition as "temp > 0"; the subtraction is
+        // kept when it does not borrow (temp >= 0), which is what the documented
+        // C flag and the division algorithm require.
+        const shifted = @as(u64, self.acc) << 1;
+        const scaled = @as(u64, den) << 16;
+        if (shifted >= scaled) {
+            self.acc = @as(u32, @truncate(shifted - scaled)) +% 1;
+            self.st0.c = true;
+        } else {
+            self.acc = @truncate(shifted);
+            self.st0.c = false;
+        }
+    }
+
+    /// `steps` (> 0) SUBCU steps, as `subculSteps` with ACC = remainder:dividend
+    /// halves and chunks of up to 16 steps.
+    fn subcuSteps(self: *Cpu, den: u16, steps: u32) void {
+        if (den == 0 or self.acc >> 16 >= den) {
+            for (0..steps) |_| self.subcuStep(den);
+        } else {
+            var left = steps;
+            while (left > 0) {
+                const n: u5 = @intCast(@min(left, 16));
+                const low: u32 = self.acc & 0xFFFF;
+                const dividend = (self.acc >> 16) << n | low >> (16 - n);
+                const quotient = dividend / den;
+                self.acc = (dividend % den) << 16 | ((low << n) & 0xFFFF) | quotient;
+                self.st0.c = quotient & 1 != 0;
+                left -= n;
+            }
+        }
+        self.setNz32(self.acc);
     }
 
     /// Ends an instruction: PC moved to `outcome.pc` (through the RPTB loop),
@@ -696,19 +826,8 @@ pub const Cpu = struct {
             .addcu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16(i.loc), @intFromBool(self.st0.c), false),
             .subu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16(i.loc), 0, true),
             .subcu_acc_loc16 => {
-                // Conditional subtract step of unsigned division. The reference
-                // writes the condition as "temp > 0"; the subtraction is kept when
-                // it does not borrow (temp >= 0), which is what the documented C
-                // flag and the division algorithm require.
-                const den = @as(u64, try self.readLoc16(i.loc)) << 16;
-                const shifted = @as(u64, self.acc) << 1;
-                if (shifted >= den) {
-                    self.acc = @as(u32, @truncate(shifted - den)) +% 1;
-                    self.st0.c = true;
-                } else {
-                    self.acc = @truncate(shifted);
-                    self.st0.c = false;
-                }
+                // Conditional subtract step of unsigned division.
+                self.subcuStep(try self.readLoc16(i.loc));
                 self.setNz32(self.acc);
             },
             .cmpl_acc_loc32 => {
@@ -816,19 +935,8 @@ pub const Cpu = struct {
             },
             .subbl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), @intFromBool(!self.st0.c), true),
             .subcul_acc_loc32 => {
-                // Conditional subtract step of 32-bit unsigned division: ACC:P
-                // holds remainder:quotient, shifted left by one per step.
-                const den = try self.readLoc32(i.loc);
-                const shifted = @as(u64, self.acc) << 1 | self.p >> 31;
-                if (shifted >= den) {
-                    self.acc = @truncate(shifted - den);
-                    self.p = self.p << 1 | 1;
-                    self.st0.c = true;
-                } else {
-                    self.acc = @truncate(shifted);
-                    self.p <<= 1;
-                    self.st0.c = false;
-                }
+                // Conditional subtract step of 32-bit unsigned division.
+                self.subculStep(try self.readLoc32(i.loc));
                 self.setNz32(self.acc);
             },
             .sub_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, true),
