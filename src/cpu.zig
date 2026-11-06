@@ -98,7 +98,7 @@ pub const RepeatBlock = struct {
 };
 
 /// Why `step` returned without error.
-pub const Event = enum {
+pub const Event = enum(u1) {
     none,
     /// ESTOP0 software breakpoint. PC already points past it, so execution can
     /// be resumed.
@@ -127,15 +127,15 @@ const Operand = union(enum) {
 
 const Width = enum { w16, w32 };
 
-/// Entry of the decode cache: the instruction decoded from `words` at `pc`.
+/// Entry of the decode cache: the instruction decoded at `pc`, valid while the
+/// page it was fetched from still has generation `gen` (see
+/// `Memory.codeGeneration`). A hooked function entry holds a `.hook`
+/// instruction with the hook index as immediate.
 const DecodedEntry = struct {
-    /// `invalid_pc` while empty.
+    /// `invalid_pc` while empty or when the instruction cannot be cached.
     pc: u32 = invalid_pc,
-    words: [2]u16 = .{ 0, 0 },
+    gen: u32 = 0,
     instr: Instruction = .{ .op = .nop },
-    /// Index in `Cpu.hooks` when `pc` is a hooked function entry. The
-    /// instruction there is then not decoded.
-    hook: ?u16 = null,
 
     const invalid_pc = std.math.maxInt(u32);
 };
@@ -145,6 +145,8 @@ const decode_cache_len = 4096;
 
 pub const Cpu = struct {
     mem: *Memory,
+    /// `mem`'s page generations, kept here to save a dereference per instruction.
+    page_gens: *const [memory.page_count]u32,
     /// Where execution starts after a device reset.
     entry: Address,
     /// Source of device reset requests, polled after every instruction. Without
@@ -189,9 +191,13 @@ pub const Cpu = struct {
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
-    /// Recently decoded instructions. An entry is only used when the words
-    /// fetched at PC are still those it was decoded from, so self-modifying
-    /// code, code copied to RAM and flash programming need no invalidation.
+    /// Set while something must be looked at after every instruction: an armed
+    /// repeat block, or a reset request that may have been posted from outside
+    /// the devices (see `finishSlow`).
+    attention: bool = false,
+    /// Recently decoded instructions. An entry is only used while the memory
+    /// generation of its page is unchanged, so self-modifying code, code
+    /// copied to RAM and flash programming need no explicit invalidation.
     decode_cache: [decode_cache_len]DecodedEntry = @splat(.{}),
     /// Executed instructions, each repetition of an RPT-repeated instruction
     /// included. Kept across device resets, as `cycles`.
@@ -200,7 +206,7 @@ pub const Cpu = struct {
     /// CPU in its reset state (register values from the C28x reference), about
     /// to execute from `entry`.
     pub fn init(mem: *Memory, entry: Address) Cpu {
-        return .{ .mem = mem, .entry = entry, .pc = entry };
+        return .{ .mem = mem, .page_gens = mem.page_gen, .entry = entry, .pc = entry };
     }
 
     /// Device reset: memory and devices reset for the kind of `cause` (see
@@ -214,6 +220,7 @@ pub const Cpu = struct {
         self.mem.reset(cause.kind());
         self.* = .{
             .mem = self.mem,
+            .page_gens = self.page_gens,
             .entry = self.entry,
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
@@ -274,17 +281,21 @@ pub const Cpu = struct {
     // Flags.
 
     fn setNz16(self: *Cpu, v: u16) void {
-        self.st0.n = v & 0x8000 != 0;
-        self.st0.z = v == 0;
+        var st0 = self.st0;
+        st0.n = v & 0x8000 != 0;
+        st0.z = v == 0;
+        self.st0 = st0;
     }
 
     fn setNz32(self: *Cpu, v: u32) void {
-        self.st0.n = v & 0x8000_0000 != 0;
-        self.st0.z = v == 0;
+        var st0 = self.st0;
+        st0.n = v & 0x8000_0000 != 0;
+        st0.z = v == 0;
+        self.st0 = st0;
     }
 
     /// Evaluates a branch/move condition code. Testing V (NOV, OV) clears it.
-    fn condition(self: *Cpu, cond: u4) bool {
+    inline fn condition(self: *Cpu, cond: u4) bool {
         const s = self.st0;
         return switch (cond) {
             0x0 => !s.z, // NEQ
@@ -313,25 +324,30 @@ pub const Cpu = struct {
     /// 32-bit add/subtract on ACC-like values: sets N, Z, C, V, and handles the
     /// overflow counter or saturation depending on OVM. `carry_in` is added by
     /// additions and subtracted (as a borrow) by subtractions.
-    fn addSub32(self: *Cpu, a: u32, b: u32, carry_in: u1, subtract: bool) u32 {
+    inline fn addSub32(self: *Cpu, a: u32, b: u32, carry_in: u1, subtract: bool) u32 {
         const wide: i64 = if (subtract)
             @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b)) - carry_in
         else
             @as(i64, @as(i32, @bitCast(a))) + @as(i32, @bitCast(b)) + carry_in;
         var result: u32 = if (subtract) a -% b -% carry_in else a +% b +% carry_in;
-        self.st0.c = if (subtract) a >= @as(u64, b) + carry_in else @as(u64, a) + b + carry_in > 0xFFFF_FFFF;
+        // Flags updated in a local copy: one store to ST0 instead of one
+        // read-modify-write per flag.
+        var st0 = self.st0;
+        st0.c = if (subtract) a >= @as(u64, b) + carry_in else @as(u64, a) + b + carry_in > 0xFFFF_FFFF;
 
         const positive_overflow = wide > std.math.maxInt(i32);
         const negative_overflow = wide < std.math.minInt(i32);
         if (positive_overflow or negative_overflow) {
-            self.st0.v = true;
-            if (self.st0.ovm) {
+            st0.v = true;
+            if (st0.ovm) {
                 result = if (positive_overflow) 0x7FFF_FFFF else 0x8000_0000;
             } else {
-                self.st0.ovc +%= if (positive_overflow) 1 else -1;
+                st0.ovc +%= if (positive_overflow) 1 else -1;
             }
         }
-        self.setNz32(result);
+        st0.n = result & 0x8000_0000 != 0;
+        st0.z = result == 0;
+        self.st0 = st0;
         return result;
     }
 
@@ -344,11 +360,14 @@ pub const Cpu = struct {
         else
             @as(i64, @as(i32, @bitCast(a))) + @as(i32, @bitCast(b));
         const result: u32 = if (subtract) a -% b else a +% b;
-        self.st0.c = if (subtract) a >= b else @as(u64, a) + b > 0xFFFF_FFFF;
-        if (wide > std.math.maxInt(i32) or wide < std.math.minInt(i32)) self.st0.v = true;
-        if (subtract and !self.st0.c) self.st0.ovc -%= 1;
-        if (!subtract and self.st0.c) self.st0.ovc +%= 1;
-        self.setNz32(result);
+        var st0 = self.st0;
+        st0.c = if (subtract) a >= b else @as(u64, a) + b > 0xFFFF_FFFF;
+        if (wide > std.math.maxInt(i32) or wide < std.math.minInt(i32)) st0.v = true;
+        if (subtract and !st0.c) st0.ovc -%= 1;
+        if (!subtract and st0.c) st0.ovc +%= 1;
+        st0.n = result & 0x8000_0000 != 0;
+        st0.z = result == 0;
+        self.st0 = st0;
         return result;
     }
 
@@ -386,18 +405,23 @@ pub const Cpu = struct {
         else
             @as(i32, @as(i16, @bitCast(a))) + @as(i16, @bitCast(b));
         const result: u16 = if (subtract) a -% b else a +% b;
-        self.st0.c = if (subtract) a >= b else @as(u32, a) + b > 0xFFFF;
-        if (wide > std.math.maxInt(i16) or wide < std.math.minInt(i16)) self.st0.v = true;
-        self.setNz16(result);
+        var st0 = self.st0;
+        st0.c = if (subtract) a >= b else @as(u32, a) + b > 0xFFFF;
+        if (wide > std.math.maxInt(i16) or wide < std.math.minInt(i16)) st0.v = true;
+        st0.n = result & 0x8000 != 0;
+        st0.z = result == 0;
+        self.st0 = st0;
         return result;
     }
 
     /// Compare flags: N from the infinite-precision signed difference, Z on
     /// equality, C cleared on unsigned borrow.
-    fn compare(self: *Cpu, a: i64, b: i64, a_unsigned: u32, b_unsigned: u32) void {
-        self.st0.n = a - b < 0;
-        self.st0.z = a == b;
-        self.st0.c = a_unsigned >= b_unsigned;
+    inline fn compare(self: *Cpu, a: i64, b: i64, a_unsigned: u32, b_unsigned: u32) void {
+        var st0 = self.st0;
+        st0.n = a - b < 0;
+        st0.z = a == b;
+        st0.c = a_unsigned >= b_unsigned;
+        self.st0 = st0;
     }
 
     /// Sign- or zero-extends a 16-bit value depending on SXM.
@@ -586,41 +610,64 @@ pub const Cpu = struct {
     /// Fetches, decodes and executes one instruction. An instruction following
     /// RPT runs all its repetitions in a single step.
     pub fn step(self: *Cpu) Error!Event {
-        const words = try self.mem.fetch(self.pc);
-        self.instructions += 1;
-        const entry = &self.decode_cache[self.pc % decode_cache_len];
-        if (entry.pc != self.pc or entry.words[0] != words[0] or entry.words[1] != words[1]) {
-            const hook = if (self.hooks) |table| table.find(self.pc) else null;
-            entry.* = .{
-                .pc = self.pc,
-                .words = words,
-                .hook = hook,
-                .instr = if (hook != null) .{ .op = .nop } else decode_mod.decode(words[0], words[1]) orelse return error.UnknownOpcode,
-            };
-        }
-        if (entry.hook) |index| return self.finish(try self.callHook(index), 0);
-        const instr = entry.instr;
+        // A reset requested from outside the devices since the last step is
+        // applied at the end of this one.
+        self.attention = true;
+        return self.stepInline();
+    }
 
+    inline fn stepInline(self: *Cpu) Error!Event {
+        const pc = self.pc;
+        const entry = &self.decode_cache[pc % decode_cache_len];
+        if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) try self.decode(entry, pc);
+        self.instructions += 1;
+        const instr = &entry.instr;
+
+        if (self.rptc != null) return self.stepRepeated(instr);
+        return self.finish(try self.execute(instr), 0);
+    }
+
+    /// Executes `instr` after RPT: all repetitions in this step.
+    fn stepRepeated(self: *Cpu, instr: *const Instruction) Error!Event {
+        const count = self.rptc.?;
+        self.rptc = null;
         var extra_cycles: u64 = 0;
-        if (self.rptc) |count| {
-            self.rptc = null;
-            if (instr.op.repeatable()) {
-                // N+1 executions: the first costs the instruction's cycle count,
-                // each repetition one more cycle.
-                if (count == 0 or !try self.repeatKernel(instr, count)) {
-                    for (0..count) |k| {
-                        self.rpt_index = @intCast(k);
-                        _ = try self.execute(instr);
-                    }
+        if (instr.op.repeatable()) {
+            // N+1 executions: the first costs the instruction's cycle count,
+            // each repetition one more cycle.
+            if (count == 0 or !try self.repeatKernel(instr, count)) {
+                for (0..count) |k| {
+                    self.rpt_index = @intCast(k);
+                    _ = try self.execute(instr);
                 }
-                self.rpt_index = count;
-                extra_cycles = count;
-                self.instructions += count;
             }
+            self.rpt_index = count;
+            extra_cycles = count;
+            self.instructions += count;
         }
         const outcome = try self.execute(instr);
         self.rpt_index = 0;
         return self.finish(outcome, extra_cycles);
+    }
+
+    /// Decode cache miss: fills `entry` with the instruction at `pc`.
+    fn decode(self: *Cpu, entry: *DecodedEntry, pc: Address) Error!void {
+        @branchHint(.unlikely);
+        const words = try self.mem.fetch(pc);
+        const hook = if (self.hooks) |table| table.find(pc) else null;
+        const instr: Instruction = if (hook) |index|
+            .{ .op = .hook, .imm = index }
+        else
+            decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return error.UnknownOpcode;
+        // Not cached when it lives outside plain memory, or spans two pages
+        // (only the generation of the first is tracked).
+        const spans_pages = instr.size == 2 and (pc +% 1) % memory.page_words == 0;
+        const gen = self.mem.codeGeneration(pc);
+        entry.* = .{
+            .pc = if (gen == null or spans_pages) DecodedEntry.invalid_pc else pc,
+            .gen = gen orelse 0,
+            .instr = instr,
+        };
     }
 
     /// Whether resolving the loc16/loc32 addressing-mode byte leaves the
@@ -639,7 +686,7 @@ pub const Cpu = struct {
     /// instruction: leaves the state the per-step loop would, and returns true.
     /// Returns false, with no effect, when the per-step loop must run them:
     /// unsupported instruction or operand, device or unmapped memory involved.
-    fn repeatKernel(self: *Cpu, instr: Instruction, count: u8) Error!bool {
+    fn repeatKernel(self: *Cpu, instr: *const Instruction, count: u8) Error!bool {
         if (!self.rpt_kernels) return false;
         switch (instr.op) {
             .subcul_acc_loc32 => {
@@ -748,11 +795,22 @@ pub const Cpu = struct {
         self.setNz32(self.acc);
     }
 
-    /// Ends an instruction: PC moved to `outcome.pc` (through the RPTB loop),
-    /// cycles spent, pending device reset applied.
+    /// Ends an instruction: PC moved to `outcome.pc`, cycles spent. The repeat
+    /// block and pending device resets are only looked at when `attention`
+    /// is set or a device ran.
     inline fn finish(self: *Cpu, outcome: Outcome, extra_cycles: u64) Event {
         const spent = outcome.cycles + extra_cycles;
         self.pc = outcome.pc;
+        self.cycles += spent;
+        self.mem.advance(spent);
+        if (self.attention or self.mem.device_activity) self.finishSlow();
+        return outcome.event;
+    }
+
+    /// Applies the repeat block (PC moved through its loop) and a pending device
+    /// reset.
+    fn finishSlow(self: *Cpu) void {
+        @branchHint(.unlikely);
         if (self.rptb) |*block| {
             if (self.pc == block.end) {
                 if (block.count == 0) {
@@ -763,18 +821,18 @@ pub const Cpu = struct {
                 }
             }
         }
-        self.cycles += spent;
-        self.mem.advance(spent);
+        _ = self.mem.takeDeviceActivity();
+        self.attention = self.rptb != null;
         if (self.reset_controller) |ctl| if (ctl.request) |cause| self.reset(cause);
-        return outcome.event;
     }
 
     /// Steps until PC reaches `target` or `max_cycles` have elapsed (checked
     /// between instructions). Returns the event that stopped execution early, or
     /// `.none`.
     pub fn runUntil(self: *Cpu, target: Address, max_cycles: u64) Error!Event {
+        self.attention = true;
         while (self.pc != target and self.cycles < max_cycles) {
-            const event = try self.step();
+            const event = try @call(.always_inline, stepInline, .{self});
             if (event != .none) return event;
         }
         return .none;
@@ -783,14 +841,17 @@ pub const Cpu = struct {
     /// Steps until `max_cycles` have elapsed (checked between instructions).
     /// Returns the event that stopped execution early, or `.none`.
     pub fn run(self: *Cpu, max_cycles: u64) Error!Event {
+        self.attention = true;
         while (self.cycles < max_cycles) {
-            const event = try @call(.always_inline, step, .{self});
+            const event = try @call(.always_inline, stepInline, .{self});
             if (event != .none) return event;
         }
         return .none;
     }
 
-    const Outcome = struct { pc: Address, cycles: u64, event: Event = .none };
+    /// Packed in one register: `execute` and its error union are then returned
+    /// without going through memory.
+    const Outcome = packed struct(u64) { pc: Address, event: Event = .none, cycles: u41 };
 
     /// Runs the handler of hook `index`, at the entry of the function it
     /// replaces, then returns to the caller as LRETR.
@@ -800,22 +861,133 @@ pub const Cpu = struct {
         const high = try self.pop16();
         const low = try self.pop16();
         self.rpc = @truncate(@as(u32, high) << 16 | low);
-        return .{ .pc = return_pc, .cycles = cycles };
+        return .{ .pc = return_pc, .cycles = @intCast(cycles) };
     }
 
-    /// Executes a decoded instruction located at PC. Leaves PC and the cycle
+    /// Handlers of the most frequent instructions, run first by `execute`.
+    /// They live apart so that the run loop can inline them and skip the call
+    /// into the large `execute`. Null for any other instruction.
+    inline fn executeHot(self: *Cpu, i: *const Instruction) Error!?Outcome {
+        const next: Address = self.pc +% i.size;
+        var new_pc = next;
+        var cyc: u64 = 1;
+
+        switch (i.op) {
+            .subb_acc_imm8 => self.acc = self.addSub32(self.acc, i.imm, 0, true),
+            .cmpl_acc_loc32 => {
+                const v = try self.readLoc32(i.loc);
+                self.compare(@as(i32, @bitCast(self.acc)), @as(i32, @bitCast(v)), self.acc, v);
+            },
+            .movb_acc_imm8 => {
+                self.acc = i.imm;
+                self.setNz32(self.acc);
+            },
+            .movl_acc_loc32 => {
+                self.acc = try self.readLoc32(i.loc);
+                self.setNz32(self.acc);
+            },
+            .movl_loc32_acc => try self.store32(try self.resolve(i.loc, .w32), self.acc),
+            .mov_ax_loc16 => {
+                const x = try self.readLoc16(i.loc);
+                self.setAx(i.reg, x);
+                self.setNz16(x);
+            },
+            .cmpb_ax_imm8 => {
+                const v = self.getAx(i.reg);
+                self.compare(@as(i16, @bitCast(v)), i.imm, v, i.imm);
+            },
+            .movb_ax_imm8 => {
+                self.setAx(i.reg, @truncate(i.imm));
+                self.st0.n = false;
+                self.st0.z = i.imm == 0;
+            },
+            .mov_loc16_imm16 => try self.store16(try self.resolve(i.loc, .w16), @truncate(i.imm)),
+            .mov_loc16_zero => try self.store16(try self.resolve(i.loc, .w16), 0),
+            .tbit_loc16_bit => {
+                const v = try self.readLoc16(i.loc);
+                self.st0.tc = (v >> @intCast(i.imm)) & 1 != 0;
+            },
+            .movb_loc16_imm8_cond => {
+                // The addressing mode is applied whether the condition holds or not.
+                const op = try self.resolve(i.loc, .w16);
+                if (self.condition(i.cond)) try self.store16(op, @truncate(i.imm));
+            },
+            // Auxiliary registers.
+            .movl_xarn_loc32 => self.xar[i.reg] = try self.readLoc32(i.loc),
+            .movl_loc32_xarn => try self.store32(try self.resolve(i.loc, .w32), self.xar[i.reg]),
+            .movl_xarn_imm22, .movb_xarn_imm8 => self.xar[i.reg] = i.imm,
+            .movz_arn_loc16 => self.xar[i.reg] = try self.readLoc16(i.loc),
+            .movl_loc32_p => try self.store32(try self.resolve(i.loc, .w32), self.p),
+            // SP, DP.
+            .addb_sp_imm7 => self.sp +%= @intCast(i.imm),
+            .subb_sp_imm7 => self.sp -%= @intCast(i.imm),
+            .movw_dp_imm16 => self.dp = @truncate(i.imm),
+            .lcr_imm22, .lcr_xarn => {
+                try self.push16(@truncate(self.rpc));
+                try self.push16(@truncate(self.rpc >> 16));
+                self.rpc = next;
+                new_pc = if (i.op == .lcr_imm22) @truncate(i.imm) else @truncate(self.xar[i.reg]);
+                cyc = 4;
+            },
+            .lretr => {
+                new_pc = self.rpc;
+                const high = try self.pop16();
+                const low = try self.pop16();
+                self.rpc = @truncate(@as(u32, high) << 16 | low);
+                cyc = 4;
+            },
+            .b_cond, .bf_cond => {
+                const taken = self.condition(i.cond);
+                if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
+                // BF always costs 4 cycles; B costs 7 when taken, 4 otherwise.
+                cyc = if (i.op == .b_cond and taken) 7 else 4;
+            },
+            .sb_cond => {
+                const taken = self.condition(i.cond);
+                if (taken) new_pc = self.relative(@as(i8, @bitCast(@as(u8, @truncate(i.imm)))));
+                // The reference gives 7 cycles for a taken branch, except for UNC (4).
+                cyc = if (taken and i.cond != 0xF) 7 else 4;
+            },
+            .banz => {
+                const taken = self.ar(i.reg) != 0;
+                if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
+                self.setAr(i.reg, self.ar(i.reg) -% 1);
+                cyc = if (taken) 4 else 2;
+            },
+            .sbf_cond => {
+                if (self.condition(i.cond)) new_pc = self.relative(@as(i8, @bitCast(@as(u8, @truncate(i.imm)))));
+                cyc = 4;
+            },
+            .rpt_imm8 => self.rptc = @truncate(i.imm),
+            .nop => _ = try self.resolve(i.loc, .w16),
+            else => return null,
+        }
+
+        return .{ .pc = new_pc, .cycles = @intCast(cyc) };
+    }
+
+    inline fn execute(self: *Cpu, i: *const Instruction) Error!Outcome {
+        return try self.executeHot(i) orelse self.executeRest(i);
+    }
+
+    /// Executes a decoded instruction located at PC, other than those of `executeHot`. Leaves PC and the cycle
     /// counter untouched: returns the next PC and the cycles spent instead.
-    fn execute(self: *Cpu, i: Instruction) Error!Outcome {
+    fn executeRest(self: *Cpu, i: *const Instruction) Error!Outcome {
         const next: Address = self.pc +% i.size;
         var new_pc = next;
         var cyc: u64 = 1;
         var event: Event = .none;
 
         switch (i.op) {
+            .subb_acc_imm8, .cmpl_acc_loc32, .movb_acc_imm8, .movl_acc_loc32, .movl_loc32_acc, .mov_ax_loc16,
+            .cmpb_ax_imm8, .movb_ax_imm8, .mov_loc16_imm16, .mov_loc16_zero, .tbit_loc16_bit,
+            .movb_loc16_imm8_cond, .movl_xarn_loc32, .movl_loc32_xarn, .movl_xarn_imm22, .movb_xarn_imm8,
+            .movz_arn_loc16, .movl_loc32_p, .addb_sp_imm7, .subb_sp_imm7, .movw_dp_imm16, .lcr_imm22,
+            .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz, .sbf_cond, .rpt_imm8, .nop
+            => unreachable, // Handled by `executeHot`.
             // ACC arithmetic.
             .add_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, false),
             .addb_acc_imm8 => self.acc = self.addSub32(self.acc, i.imm, 0, false),
-            .subb_acc_imm8 => self.acc = self.addSub32(self.acc, i.imm, 0, true),
             .addl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), 0, false),
             .subl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), 0, true),
             .subl_loc32_acc => {
@@ -830,10 +1002,6 @@ pub const Cpu = struct {
                 self.subcuStep(try self.readLoc16(i.loc));
                 self.setNz32(self.acc);
             },
-            .cmpl_acc_loc32 => {
-                const v = try self.readLoc32(i.loc);
-                self.compare(@as(i32, @bitCast(self.acc)), @as(i32, @bitCast(v)), self.acc, v);
-            },
             .mov_acc_imm16_shift => {
                 self.acc = self.extend16(@truncate(i.imm)) << i.shift;
                 self.setNz32(self.acc);
@@ -843,20 +1011,11 @@ pub const Cpu = struct {
                 self.acc = v << i.shift;
                 self.setNz32(self.acc);
             },
-            .movb_acc_imm8 => {
-                self.acc = i.imm;
-                self.setNz32(self.acc);
-            },
             .movu_acc_loc16 => {
                 self.acc = try self.readLoc16(i.loc);
                 self.st0.n = false;
                 self.st0.z = self.acc == 0;
             },
-            .movl_acc_loc32 => {
-                self.acc = try self.readLoc32(i.loc);
-                self.setNz32(self.acc);
-            },
-            .movl_loc32_acc => try self.store32(try self.resolve(i.loc, .w32), self.acc),
             .mpyu_acc_t_loc16 => {
                 const x = try self.readLoc16(i.loc);
                 self.acc = @as(u32, self.t()) * x;
@@ -1175,11 +1334,6 @@ pub const Cpu = struct {
                 const v = self.getAx(i.reg);
                 self.compare(@as(i16, @bitCast(v)), @as(i16, @bitCast(x)), v, x);
             },
-            .mov_ax_loc16 => {
-                const x = try self.readLoc16(i.loc);
-                self.setAx(i.reg, x);
-                self.setNz16(x);
-            },
             .and_ax_loc16_imm16 => {
                 const x = try self.readLoc16(i.loc);
                 const r = x & @as(u16, @truncate(i.imm));
@@ -1195,15 +1349,6 @@ pub const Cpu = struct {
                 const r = if (i.op == .andb_ax_imm8) v & @as(u16, @truncate(i.imm)) else v | @as(u16, @truncate(i.imm));
                 self.setAx(i.reg, r);
                 self.setNz16(r);
-            },
-            .cmpb_ax_imm8 => {
-                const v = self.getAx(i.reg);
-                self.compare(@as(i16, @bitCast(v)), i.imm, v, i.imm);
-            },
-            .movb_ax_imm8 => {
-                self.setAx(i.reg, @truncate(i.imm));
-                self.st0.n = false;
-                self.st0.z = i.imm == 0;
             },
             .lsl_ax_imm => {
                 const v: u32 = self.getAx(i.reg);
@@ -1247,22 +1392,11 @@ pub const Cpu = struct {
                 try self.write16(op, r);
                 self.setNz16(r);
             },
-            .mov_loc16_imm16 => try self.store16(try self.resolve(i.loc, .w16), @truncate(i.imm)),
-            .mov_loc16_zero => try self.store16(try self.resolve(i.loc, .w16), 0),
             .inc_loc16 => {
                 const op = try self.resolve(i.loc, .w16);
                 try self.write16(op, self.addSub16(try self.read16(op), 1, false));
             },
-            .tbit_loc16_bit => {
-                const v = try self.readLoc16(i.loc);
-                self.st0.tc = (v >> @intCast(i.imm)) & 1 != 0;
-            },
             .mov_loc16_arn => try self.store16(try self.resolve(i.loc, .w16), self.ar(i.reg)),
-            .movb_loc16_imm8_cond => {
-                // The addressing mode is applied whether the condition holds or not.
-                const op = try self.resolve(i.loc, .w16);
-                if (self.condition(i.cond)) try self.store16(op, @truncate(i.imm));
-            },
             .mov_loc16_acc_shift => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.acc << i.shift)),
             .movh_loc16_p => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.productShifted() >> 16)),
             .mov_abs16_loc16 => {
@@ -1276,12 +1410,7 @@ pub const Cpu = struct {
                 cyc = 2;
             },
 
-            // Auxiliary registers.
-            .movl_xarn_loc32 => self.xar[i.reg] = try self.readLoc32(i.loc),
-            .movl_loc32_xarn => try self.store32(try self.resolve(i.loc, .w32), self.xar[i.reg]),
-            .movl_xarn_imm22, .movb_xarn_imm8 => self.xar[i.reg] = i.imm,
             .movb_arn_imm8 => self.setAr(i.reg, @truncate(i.imm)),
-            .movz_arn_loc16 => self.xar[i.reg] = try self.readLoc16(i.loc),
             .addb_xarn_imm7 => self.xar[i.reg] +%= i.imm,
             .subb_xarn_imm7 => self.xar[i.reg] -%= i.imm,
 
@@ -1290,17 +1419,12 @@ pub const Cpu = struct {
             .mov_ph_loc16 => try self.write16(.{ .reg16 = .ph }, try self.readLoc16(i.loc)),
             .mov_t_loc16 => try self.write16(.{ .reg16 = .th }, try self.readLoc16(i.loc)),
             .movl_p_loc32 => self.p = try self.readLoc32(i.loc),
-            .movl_loc32_p => try self.store32(try self.resolve(i.loc, .w32), self.p),
             .movl_p_acc => self.p = self.acc,
 
-            // SP, DP.
-            .addb_sp_imm7 => self.sp +%= @intCast(i.imm),
-            .subb_sp_imm7 => self.sp -%= @intCast(i.imm),
             .asp => {
                 self.st1.spa = self.sp & 1 != 0;
                 if (self.st1.spa) self.sp +%= 1;
             },
-            .movw_dp_imm16 => self.dp = @truncate(i.imm),
             .movz_dp_imm10 => self.dp = @truncate(i.imm),
 
             // Status and modes.
@@ -1345,52 +1469,16 @@ pub const Cpu = struct {
                 new_pc = @truncate(i.imm);
                 cyc = 4;
             },
-            .lcr_imm22, .lcr_xarn => {
-                try self.push16(@truncate(self.rpc));
-                try self.push16(@truncate(self.rpc >> 16));
-                self.rpc = next;
-                new_pc = if (i.op == .lcr_imm22) @truncate(i.imm) else @truncate(self.xar[i.reg]);
-                cyc = 4;
-            },
-            .lretr => {
-                new_pc = self.rpc;
-                const high = try self.pop16();
-                const low = try self.pop16();
-                self.rpc = @truncate(@as(u32, high) << 16 | low);
-                cyc = 4;
-            },
-            .b_cond, .bf_cond => {
-                const taken = self.condition(i.cond);
-                if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
-                // BF always costs 4 cycles; B costs 7 when taken, 4 otherwise.
-                cyc = if (i.op == .b_cond and taken) 7 else 4;
-            },
-            .sb_cond => {
-                const taken = self.condition(i.cond);
-                if (taken) new_pc = self.relative(@as(i8, @bitCast(@as(u8, @truncate(i.imm)))));
-                // The reference gives 7 cycles for a taken branch, except for UNC (4).
-                cyc = if (taken and i.cond != 0xF) 7 else 4;
-            },
-            .banz => {
-                const taken = self.ar(i.reg) != 0;
-                if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
-                self.setAr(i.reg, self.ar(i.reg) -% 1);
-                cyc = if (taken) 4 else 2;
-            },
-            .sbf_cond => {
-                if (self.condition(i.cond)) new_pc = self.relative(@as(i8, @bitCast(@as(u8, @truncate(i.imm)))));
-                cyc = 4;
-            },
             .rptb_loc16, .rptb_imm16 => {
                 // The block is executed count + 1 times. Cycle counts as given for
                 // the FPU instruction set: 1 cycle with an immediate count, 4 with
                 // a loc16 count.
                 const count: u16 = if (i.op == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16(i.loc);
                 self.rptb = .{ .start = next, .end = next +% @as(Address, @truncate(i.imm & 0x7F)), .count = count };
+                self.attention = true;
                 cyc = if (i.op == .rptb_imm16) 1 else 4;
             },
-            .rpt_imm8 => self.rptc = @truncate(i.imm),
-            .nop => _ = try self.resolve(i.loc, .w16),
+            .hook => return self.callHook(@intCast(i.imm)),
             .estop0 => {
                 event = .software_breakpoint;
                 cyc = 4;
@@ -1707,7 +1795,7 @@ pub const Cpu = struct {
             .vmov32_mem32_vcrc => try self.write32(try self.resolve(i.loc, .w32), self.vcrc),
         }
 
-        return .{ .pc = new_pc, .cycles = cyc, .event = event };
+        return .{ .pc = new_pc, .cycles = @intCast(cyc), .event = event };
     }
 
     /// CRC-32 (polynomial 0x04C11DB7) of one byte, most significant bit first.

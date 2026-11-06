@@ -311,6 +311,58 @@ test "code rewritten at the same address runs the new instruction" {
     try t.expectEqual(2, b.cpu.instructions);
 }
 
+test "code rewritten by 32-bit stores, programming and block copies runs the new instruction" {
+    // ADDB ACC,#1 at 0x8000 and 0x8001.
+    var b = try Bench.init(&.{ 0x0901, 0x0901 });
+    defer b.deinit();
+    try b.exec(1, 1);
+    try b.exec(1, 1);
+    try t.expectEqual(2, b.cpu.acc);
+    // SUBB ACC,#1 twice, through one 32-bit store.
+    try b.mem.write32(code_base, 0x1901_1901);
+    b.cpu.pc = code_base;
+    try b.exec(1, 1);
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    // Decoded again after the rewrite, then rewritten once more.
+    try b.mem.write16(code_base, 0x0901);
+    b.cpu.pc = code_base;
+    try b.exec(1, 1);
+    try t.expectEqual(1, b.cpu.acc);
+    // Flash programming goes through program16.
+    try b.mem.program16(0x080000, 0x0901);
+    b.cpu.pc = 0x080000;
+    try b.exec(1, 1);
+    try b.mem.program16(0x080000, 0x1901);
+    b.cpu.pc = 0x080000;
+    try b.exec(1, 1);
+    try t.expectEqual(1, b.cpu.acc);
+    // Block copy over decoded code (PWRITE kernel path).
+    b.cpu.pc = code_base;
+    try b.exec(1, 1);
+    const copy = b.mem.plainWords(code_base, 1, .write).?;
+    copy[0] = 0x1901;
+    b.cpu.pc = code_base;
+    try b.exec(1, 1);
+    try t.expectEqual(1, b.cpu.acc);
+}
+
+test "two-word instruction spanning a page boundary follows rewrites of its second word" {
+    // ADD ACC,#imm16<<#0 at the last word of a page.
+    const at: Address = code_base + memory.page_words - 1;
+    var b = try Bench.init(&.{});
+    defer b.deinit();
+    try b.mem.write16(at, 0xFF10);
+    try b.mem.write16(at + 1, 0x0001);
+    b.cpu.pc = at;
+    try b.exec(1, 2);
+    try t.expectEqual(1, b.cpu.acc);
+    try b.mem.write16(at + 1, 0x0005);
+    b.cpu.pc = at;
+    try b.exec(1, 2);
+    try t.expectEqual(6, b.cpu.acc);
+}
+
 test "ADD ACC,#16bit<<#0..15" {
     // ADD ACC,#3<<10 ; ADD ACC,#0xFFFF<<8
     var b = try Bench.init(&.{ 0xFF1A, 0x0003, 0xFF18, 0xFFFF });

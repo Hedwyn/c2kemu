@@ -19,6 +19,10 @@
 //! A device reset (`reset`) brings attached devices back to their reset state;
 //! RAM is only cleared by a power-on reset.
 //!
+//! The CPU's decoded-instruction cache is kept valid by a write generation per
+//! page (`codeGeneration`): pages holding decoded code leave the plain-write
+//! fast path, so the first write to them bumps their generation.
+//!
 //! Devices are not advanced after every instruction: a device state only changes
 //! on its own at the time the device announced, or on an access. CPU cycles are
 //! accumulated until the earliest announced change, and passed on to every device
@@ -138,7 +142,7 @@ pub const f28p65x_cpu1 = [_]Region{
 /// Granularity of the address-to-region lookup table. Every region boundary must
 /// be a multiple of it.
 pub const page_words: usize = 0x40;
-const page_count = address_space_words / page_words;
+pub const page_count = address_space_words / page_words;
 const no_region: u8 = 0xFF;
 
 comptime {
@@ -173,6 +177,17 @@ pub const Mapping = struct {
     }
 };
 
+/// `page_access` bits.
+const plain_read: u8 = 1;
+const plain_write: u8 = 2;
+/// The page holds decoded code: writes go through the slow path, which bumps
+/// the page generation.
+const code_page: u8 = 4;
+
+comptime {
+    std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
+}
+
 const no_device: u8 = 0xFF;
 /// Several devices share the page: lookups scan the whole device list.
 const multi_device: u8 = 0xFE;
@@ -185,6 +200,14 @@ pub const Memory = struct {
     devices: std.ArrayList(Mapping),
     /// Device index for each page, `no_device` or `multi_device`.
     page_device: *[page_count]u8,
+    /// Fast-path permissions of each page (`plain_read`, `plain_write`,
+    /// `code_page`): mapped, no device and, for writes, CPU-writable and not
+    /// holding decoded code.
+    page_access: *[page_count]u8,
+    /// Bumped whenever the words of a page holding decoded code change.
+    page_gen: *[page_count]u32,
+    /// Set whenever a device ran or was accessed (see `takeDeviceActivity`).
+    device_activity: bool = false,
     /// CPU cycles accounted for by `advance` since `init`.
     elapsed: u64 = 0,
     /// Earliest `Mapping.due_at`: when devices must next be advanced.
@@ -217,15 +240,36 @@ pub const Memory = struct {
         }
 
         const page_device = try gpa.create([page_count]u8);
+        errdefer gpa.destroy(page_device);
         @memset(page_device, no_device);
 
-        return .{
+        const page_access = try gpa.create([page_count]u8);
+        errdefer gpa.destroy(page_access);
+        @memset(page_access, 0);
+        const page_gen = try gpa.create([page_count]u32);
+        @memset(page_gen, 0);
+
+        var memory: Memory = .{
             .regions = regions,
             .words = words,
             .page_region = page_region,
             .devices = .empty,
             .page_device = page_device,
+            .page_access = page_access,
+            .page_gen = page_gen,
         };
+        for (0..page_count) |page| memory.refreshAccess(page);
+        return memory;
+    }
+
+    fn refreshAccess(self: *Memory, page: usize) void {
+        const index = self.page_region[page];
+        var flags: u8 = self.page_access[page] & code_page;
+        if (index != no_region and self.page_device[page] == no_device) {
+            flags |= plain_read;
+            if (self.regions[index].kind.cpuWritable() and flags & code_page == 0) flags |= plain_write;
+        }
+        self.page_access[page] = flags;
     }
 
     pub fn deinit(self: *Memory, gpa: std.mem.Allocator) void {
@@ -233,6 +277,8 @@ pub const Memory = struct {
         gpa.destroy(self.page_region);
         self.devices.deinit(gpa);
         gpa.destroy(self.page_device);
+        gpa.destroy(self.page_access);
+        gpa.destroy(self.page_gen);
         self.* = undefined;
     }
 
@@ -257,6 +303,7 @@ pub const Memory = struct {
         for (self.page_device[first .. last + 1]) |*slot| {
             slot.* = if (slot.* == no_device) index else multi_device;
         }
+        for (first..last + 1) |page| self.refreshAccess(page);
     }
 
     /// Accounts for `cycles` CPU cycles, spent by the last instruction. Devices
@@ -277,6 +324,7 @@ pub const Memory = struct {
     /// device state change is due.
     fn syncDevices(self: *Memory) void {
         @branchHint(.cold);
+        self.device_activity = true;
         for (self.devices.items) |*mapping| self.syncDevice(mapping);
         for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
         self.updateNextChange();
@@ -313,8 +361,12 @@ pub const Memory = struct {
                 .ram => kind == .power_on,
                 .flash, .rom, .otp => false,
             };
-            if (cleared) @memset(self.words[region.start..region.end()], 0);
+            if (cleared) {
+                @memset(self.words[region.start..region.end()], 0);
+                self.bumpGenerations(region.start, region.len);
+            }
         }
+        self.device_activity = true;
         for (self.devices.items) |*mapping| {
             mapping.synced_at = self.elapsed;
             if (mapping.device.vtable.reset) |reset_fn| reset_fn(mapping.device.ctx, kind);
@@ -328,6 +380,7 @@ pub const Memory = struct {
     /// rescheduled alone: the hot path of firmware polling a status register.
     fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         @branchHint(.cold);
+        self.device_activity = true;
         if (m.device.vtable.read_needs_sync) |needs_sync| {
             if (!needs_sync(offset)) return m.device.read(offset, width);
         }
@@ -348,6 +401,38 @@ pub const Memory = struct {
         m.device.write(offset, value, width);
         for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
         self.updateNextChange();
+    }
+
+    /// Whether a device ran or was accessed since the last call: what may have
+    /// changed device outputs the CPU polls (e.g. reset requests).
+    pub inline fn takeDeviceActivity(self: *Memory) bool {
+        const activity = self.device_activity;
+        self.device_activity = false;
+        return activity;
+    }
+
+    /// Generation of the page holding `addr`, for code decoded from it, or null
+    /// when the page is not plain memory (code there is never cached). Marks
+    /// the page as holding decoded code: until a write changes it, the
+    /// returned generation stays current.
+    pub fn codeGeneration(self: *Memory, addr: Address) ?u32 {
+        const page = addr / page_words;
+        const flags = self.page_access[page];
+        if (flags & plain_read == 0) return null;
+        self.page_access[page] = (flags | code_page) & ~plain_write;
+        return self.page_gen[page];
+    }
+
+    /// The words of the page changed: code decoded from it is stale.
+    fn codeWritten(self: *Memory, page: usize) void {
+        @branchHint(.cold);
+        self.page_gen[page] +%= 1;
+        self.page_access[page] &= ~code_page;
+        self.refreshAccess(page);
+    }
+
+    fn bumpGenerations(self: *Memory, start: usize, len: usize) void {
+        for (start / page_words..(start + len + page_words - 1) / page_words) |page| self.page_gen[page] +%= 1;
     }
 
     /// Registers `memory.ignored_write_addr` and `memory.ignored_writes` on `bus`
@@ -398,6 +483,7 @@ pub const Memory = struct {
     /// the loader and flash programming put data into flash, OTP or ROM.
     pub fn program16(self: *Memory, addr: Address, value: u16) Error!void {
         try self.check(addr);
+        self.page_gen[addr / page_words] +%= 1;
         self.words[addr] = value;
     }
 
@@ -413,23 +499,33 @@ pub const Memory = struct {
             if (self.page_device[page] != no_device or index == no_region) return null;
             if (access == .write and !self.regions[index].kind.cpuWritable()) return null;
         }
+        if (access == .write) {
+            page = addr / page_words;
+            while (page <= last) : (page += 1) {
+                if (self.page_access[page] & code_page != 0) self.codeWritten(page);
+            }
+        }
         return self.words[addr..][0..len];
     }
 
-    /// Instruction fetch: the word at `addr` and the next one, read as by
-    /// `read16`, the next one 0 when unmapped (one-word instructions may end a
-    /// region). Code in plain memory skips the device lookup.
-    pub fn fetch(self: *Memory, addr: Address) Error![2]u16 {
+    /// Instruction fetch: the word at `addr` in the low half and the next one in
+    /// the high half, read as by `read16`, the next one 0 when unmapped
+    /// (one-word instructions may end a region). Code in plain memory skips the
+    /// device lookup.
+    pub fn fetch(self: *Memory, addr: Address) Error!u32 {
         const page = addr / page_words;
-        const next = addr +% 1;
-        if (self.page_device[page] == no_device and self.page_region[page] != no_region and next / page_words == page)
-            return .{ self.words[addr], self.words[next] };
-        return .{ try self.read16(addr), self.read16(next) catch 0 };
+        if (self.page_access[page] & plain_read != 0 and addr % page_words != page_words - 1) {
+            const pair: *align(2) const u32 = @ptrCast(&self.words[addr]);
+            return pair.*;
+        }
+        const lo: u32 = try self.read16(addr);
+        const hi: u32 = self.read16(addr +% 1) catch 0;
+        return hi << 16 | lo;
     }
 
     pub inline fn read16(self: *Memory, addr: Address) Error!u16 {
         const page = addr / page_words;
-        if (self.page_device[page] == no_device and self.page_region[page] != no_region) return self.words[addr];
+        if (self.page_access[page] & plain_read != 0) return self.words[addr];
         return self.read16Slow(addr);
     }
 
@@ -441,19 +537,25 @@ pub const Memory = struct {
     }
 
     pub inline fn write16(self: *Memory, addr: Address, value: u16) Error!void {
-        const page = addr / page_words;
-        const index = self.page_region[page];
-        if (self.page_device[page] == no_device and index != no_region and self.regions[index].kind.cpuWritable()) {
+        if (self.page_access[addr / page_words] & plain_write != 0) {
             self.words[addr] = value;
             return;
         }
         return self.write16Slow(addr, value);
     }
 
+    /// A CPU write to plain memory at `addr` is about to land: code decoded
+    /// from its page becomes stale.
+    inline fn noteWrite(self: *Memory, addr: Address) void {
+        const page = addr / page_words;
+        if (self.page_access[page] & code_page != 0) self.codeWritten(page);
+    }
+
     fn write16Slow(self: *Memory, addr: Address, value: u16) Error!void {
         @branchHint(.cold);
         if (!try self.checkWrite(addr)) return;
         if (self.deviceAt(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
+        self.noteWrite(addr);
         self.words[addr] = value;
     }
 
@@ -461,8 +563,7 @@ pub const Memory = struct {
     /// half lives at the even address.
     pub inline fn read32(self: *Memory, addr: Address) Error!u32 {
         const lo_addr = addr & ~@as(Address, 1);
-        const page = lo_addr / page_words;
-        if (self.page_device[page] == no_device and self.page_region[page] != no_region)
+        if (self.page_access[lo_addr / page_words] & plain_read != 0)
             return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
         return self.read32Slow(lo_addr);
     }
@@ -476,9 +577,7 @@ pub const Memory = struct {
 
     pub inline fn write32(self: *Memory, addr: Address, value: u32) Error!void {
         const lo_addr = addr & ~@as(Address, 1);
-        const page = lo_addr / page_words;
-        const index = self.page_region[page];
-        if (self.page_device[page] == no_device and index != no_region and self.regions[index].kind.cpuWritable()) {
+        if (self.page_access[lo_addr / page_words] & plain_write != 0) {
             self.words[lo_addr] = @truncate(value);
             self.words[lo_addr + 1] = @truncate(value >> 16);
             return;
@@ -490,6 +589,7 @@ pub const Memory = struct {
         @branchHint(.cold);
         if (!try self.checkWrite(lo_addr)) return;
         if (self.deviceAt(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
+        self.noteWrite(lo_addr);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);
     }

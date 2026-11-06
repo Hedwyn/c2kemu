@@ -55,7 +55,6 @@ kanban-plugin: board
 
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M6.4 Scenario runner]] #M6
-- [ ] [[M7.4 Step and memory restructure]] #M7
 - [ ] [[M7.5 Block-threaded interpreter]] #M7
 - [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M7.7 JIT x86-64]] #M7
@@ -66,6 +65,7 @@ kanban-plugin: board
 - [ ] [[M3.2 ISA extension]] #M3
 - [ ] [[M7.2 Hot path inlining]] #M7
 - [ ] [[M7.3 RPT kernels]] #M7
+- [ ] [[M7.4 Step and memory restructure]] #M7
 
 ## Done
 

@@ -53,7 +53,10 @@ pub fn restore(mem: *Memory, bytes: []const u8) RestoreError!void {
     try check(mem, bytes);
     var it: RecordIterator = .{ .bytes = bytes };
     while (it.next() catch unreachable) |record| {
-        for (0..record.len) |i| mem.words[record.start + i] = std.mem.readInt(u16, record.data[i * 2 ..][0..2], .little);
+        for (0..record.len) |i| {
+            const word = std.mem.readInt(u16, record.data[i * 2 ..][0..2], .little);
+            mem.program16(@intCast(record.start + i), word) catch unreachable;
+        }
     }
 }
 

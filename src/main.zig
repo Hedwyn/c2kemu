@@ -392,7 +392,7 @@ pub fn main(init: std.process.Init) !void {
         try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
         if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
         if (mem.fetch(cpu.pc)) |words| {
-            try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words[0], words[1] });
+            try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
         } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });
         for (bus_logs.items) |log| log.finish() catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};

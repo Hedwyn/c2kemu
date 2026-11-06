@@ -19,6 +19,8 @@
 const std = @import("std");
 
 pub const Op = enum {
+    /// Not an instruction: a hooked function entry, `Instruction.imm` is the hook index.
+    hook,
     // ACC (32-bit) arithmetic and moves.
     add_acc_imm16_shift, // ADD ACC,#16bit<<#0..15
     addb_acc_imm8, // ADDB ACC,#8bit
@@ -290,6 +292,7 @@ pub const Op = enum {
     /// TI mnemonic, as printed by `dis2000`.
     pub fn mnemonic(op: Op) []const u8 {
         return switch (op) {
+            .hook => "HOOK",
             .add_acc_imm16_shift, .add_ax_loc16, .add_loc16_imm16s => "ADD",
             .addb_acc_imm8, .addb_ax_imm8s, .addb_xarn_imm7, .addb_sp_imm7 => "ADDB",
             .subb_acc_imm8, .subb_xarn_imm7, .subb_sp_imm7 => "SUBB",
