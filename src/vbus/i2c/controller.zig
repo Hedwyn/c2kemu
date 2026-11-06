@@ -16,8 +16,12 @@
 //! bytes (0 = 65536) towards SAR in the TRX direction. When the count is
 //! exhausted, STP set ends it with a stop (SCD, BB and MST cleared); STP clear
 //! leaves the bus held with ARDY set, for a repeated start or a later STP. In
-//! repeat mode (RM = 1), bytes go on until STP is set. ARDY clears when the
-//! next transfer starts. A NACK (address or
+//! repeat mode (RM = 1), bytes go on until STP is set; a transmitter then still
+//! sends the data already written to DXR (or the FIFO) before the stop. ARDY clears when the
+//! next transfer starts. STT set during a transfer stays pending (set in MDR):
+//! the repeated start goes out once the bytes in flight are done, i.e. when a
+//! write runs out of data, after the current byte of a read, or when the count
+//! runs out. Its direction is TRX at that time. A NACK (address or
 //! written byte) sets NACK and ends with a stop if STP is set, holds the bus
 //! otherwise. The controller NACKs the last byte of a read ending with a stop.
 //!
@@ -263,17 +267,25 @@ pub const Controller = struct {
         const mdr = self.regs.get("MDR");
         if (mdr & mdr_irs == 0) return self.moduleReset();
         if (value & mdr_stt != 0) {
-            self.regs.set("MDR", mdr & ~@as(u32, mdr_stt));
-            // Target mode and starts during a step are not modelled.
-            if (mdr & mdr_mst != 0 and (self.step == .idle or self.step == .hold)) self.beginTransfer();
+            // Target mode is not modelled.
+            if (mdr & mdr_mst == 0) return self.regs.set("MDR", mdr & ~@as(u32, mdr_stt));
+            switch (self.step) {
+                .idle, .hold => self.repeatedStart(),
+                // Pending until the bytes in flight are done.
+                .address, .byte => {},
+                .stalled => self.continueTransfer(),
+                .stop, .stuck => self.regs.set("MDR", mdr & ~@as(u32, mdr_stt)),
+            }
         } else if (value & mdr_stp != 0) {
             switch (self.step) {
                 .hold => self.beginStop(),
                 // Nothing to stop.
                 .idle => self.regs.set("MDR", mdr & ~@as(u32, mdr_stp)),
-                // Taken into account when the count runs out (or at the next
-                // byte in repeat mode).
-                .address, .byte, .stalled, .stop, .stuck => {},
+                // Repeat mode transmitter waiting for data: nothing left to send.
+                .stalled => if (mdr & mdr_rm != 0 and self.direction == .write) self.beginStop(),
+                // Taken into account when the count runs out (or once the
+                // pending data is out in repeat mode).
+                .address, .byte, .stop, .stuck => {},
             }
         }
     }
@@ -364,12 +376,17 @@ pub const Controller = struct {
             self.remaining -= 1;
             if (self.remaining == 0) {
                 if (mdr & mdr_stp != 0) return self.beginStop();
+                if (self.startPending()) return self.repeatedStart();
                 self.setStatus(str_ardy, true);
                 self.step = .hold;
                 return;
             }
         } else if (mdr & mdr_stp != 0) {
-            return self.beginStop();
+            // Repeat mode: a transmitter first sends the data already written
+            // (DXR or FIFO), a receiver stops after the current byte.
+            if (self.direction == .read) return self.beginStop();
+            if (self.tx_shift == null) self.tx_shift = self.takeTxData();
+            if (self.tx_shift == null) return self.beginStop();
         }
         self.nextByte();
     }
@@ -378,13 +395,26 @@ pub const Controller = struct {
         if (self.direction == .write) {
             if (self.tx_shift == null) self.tx_shift = self.takeTxData();
             if (self.tx_shift == null) {
+                if (self.startPending()) return self.repeatedStart();
                 self.setStatus(str_xsmt, false);
                 self.step = .stalled;
                 return;
             }
             self.setStatus(str_xsmt, true);
+        } else if (self.startPending()) {
+            return self.repeatedStart();
         }
         self.startStep(.byte, 9);
+    }
+
+    fn startPending(self: *const Controller) bool {
+        return self.regs.get("MDR") & mdr_stt != 0;
+    }
+
+    /// Start, or repeated start, of a transfer in the direction TRX selects.
+    fn repeatedStart(self: *Controller) void {
+        self.regs.set("MDR", self.regs.get("MDR") & ~@as(u32, mdr_stt));
+        self.beginTransfer();
     }
 
     fn nacked(self: *Controller) void {
@@ -691,6 +721,65 @@ test "random read: hold with ARDY, repeated start, RSFULL stall, NACKed last byt
     try testing.expectEqual(true, f.tap.events[2].start.repeated);
     try testing.expectEqual(i2c.Event{ .byte = .{ .value = 0x11, .direction = .read, .acked = true } }, f.tap.events[3]);
     try testing.expectEqual(i2c.Event{ .byte = .{ .value = 0x22, .direction = .read, .acked = false } }, f.tap.events[4]);
+}
+
+test "repeat mode: STT during a write is a pending repeated start" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.target.data[0x40] = 0x11;
+    f.target.data[0x41] = 0x22;
+
+    // As i2c EEPROM drivers do: word address written in repeat mode, then the
+    // direction switched and STT set while the address byte is still going out.
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm);
+    f.set("DXR", 0x40);
+    f.mdrOr(mdr_stt);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_rm);
+    f.mdrOr(mdr_stt);
+    try testing.expect(f.get("MDR") & mdr_stt != 0);
+    // Address and data byte, then the repeated start once the data ran out.
+    f.run(20_000 + 18_000);
+    try testing.expectEqual(0, f.get("MDR") & mdr_stt);
+    try f.expectStatus(str_bb, str_ardy | str_scd);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_rrdy, 0);
+    try testing.expectEqual(0x11, f.get("DRR"));
+    f.mdrOr(mdr_stp);
+    f.run(18_000 + 2_000);
+    try f.expectStatus(str_scd | str_rrdy, str_bb);
+    try testing.expectEqual(0x22, f.get("DRR"));
+
+    // start w, byte, repeated start r, 2 bytes, stop.
+    try testing.expectEqual(6, f.tap.count);
+    try testing.expectEqual(i2c.Event{ .start = .{ .address = 0x50, .direction = .read, .repeated = true, .response = .ack } }, f.tap.events[2]);
+}
+
+test "repeat mode: STP after the last DXR write sends it before the stop" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    // Page write as i2c EEPROM drivers do: last byte written, STP set at once.
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm);
+    f.set("DXR", 0x30);
+    f.mdrOr(mdr_stt);
+    f.set("DXR", 0xA1);
+    f.mdrOr(mdr_stp);
+    f.run(20_000 + 18_000 + 18_000 + 2_000);
+    try f.expectStatus(str_scd, str_bb);
+    try testing.expectEqual(0xA1, f.target.data[0x30]);
+
+    // Stalled for data when STP comes: stop right away.
+    f.set("STR", str_scd);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm);
+    f.set("DXR", 0x31);
+    f.mdrOr(mdr_stt);
+    f.run(20_000 + 18_000);
+    try testing.expectEqual(std.math.maxInt(u64), f.ctl.cyclesUntilChange());
+    f.mdrOr(mdr_stp);
+    f.run(2_000);
+    try f.expectStatus(str_scd, str_bb);
 }
 
 test "address NACK: stop with STP, hold without" {

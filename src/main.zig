@@ -388,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
+        if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
         if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
         if (mem.fetch(cpu.pc)) |words| {
@@ -495,7 +496,7 @@ const Run = struct {
                 try cpu.run(slice_end);
             if (self.pacer) |pacer| try pacer.pace(self.time.nowPs());
             for (self.can_bridges) |bridge| {
-                if (try bridge.node.poll(self.time.nowPs()) != 0) self.mem.requestSync();
+                if (try bridge.node.poll(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }) != 0) self.mem.requestSync();
                 if (bridge.node.err) |err| return err;
                 if (bridge.node.stats.fd_dropped != 0 and !fd_warned) {
                     fd_warned = true;
@@ -546,7 +547,6 @@ const CanBridge = struct {
         });
         if (stats.unacked != 0) try out.print(", {d} unacknowledged", .{stats.unacked});
         if (stats.fd_dropped != 0) try out.print(", {d} FD frames not forwarded", .{stats.fd_dropped});
-        if (stats.overflows != 0) try out.print(", {d} host frames lost (queue full)", .{stats.overflows});
         try out.print("\n", .{});
     }
 };
@@ -573,7 +573,7 @@ fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals,
     };
     bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));
     try controller.attachBus(arena, &bridge.bus);
-    _ = try bridge.bus.attach(arena, .of(emu.vbus.can_bridge.HostBridge, &bridge.node));
+    try bridge.node.attach(arena, &bridge.bus);
     return bridge;
 }
 

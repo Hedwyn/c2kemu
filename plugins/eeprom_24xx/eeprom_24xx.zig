@@ -95,22 +95,28 @@ const Eeprom = struct {
     }
 
     /// Loads the backing file, creating it when missing. Error message on
-    /// failure.
-    fn load(self: *Eeprom, path: []const u8) ?[:0]const u8 {
+    /// failure, naming the file, formatted into `buffer`.
+    fn load(self: *Eeprom, path: []const u8, buffer: []u8) ?[:0]const u8 {
         const cwd = std.Io.Dir.cwd();
         var file = cwd.openFile(io(), path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
-                cwd.writeFile(io(), .{ .sub_path = path, .data = self.data }) catch return "cannot create the backing file";
+                cwd.writeFile(io(), .{ .sub_path = path, .data = self.data }) catch |create_err|
+                    return fileError(buffer, "cannot create the backing file", path, create_err);
                 return null;
             },
-            else => return "cannot open the backing file",
+            else => return fileError(buffer, "cannot open the backing file", path, err),
         };
         defer file.close(io());
-        const length = file.length(io()) catch return "cannot read the backing file";
-        if (length != self.data.len) return "backing file size does not match the part";
-        const count = file.readPositionalAll(io(), self.data, 0) catch return "cannot read the backing file";
-        if (count != self.data.len) return "cannot read the backing file";
+        const length = file.length(io()) catch |err| return fileError(buffer, "cannot read the backing file", path, err);
+        if (length != self.data.len) return std.mem.printSentinel(buffer, "backing file '{s}' size does not match the part ({d} bytes, {d} expected)", .{ path, length, self.data.len }, 0) catch "backing file size does not match the part";
+        const count = file.readPositionalAll(io(), self.data, 0) catch |err| return fileError(buffer, "cannot read the backing file", path, err);
+        if (count != self.data.len) return fileError(buffer, "cannot read the backing file", path, error.EndOfStream);
         return null;
+    }
+
+    fn fileError(buffer: []u8, what: [:0]const u8, path: []const u8, err: anyerror) [:0]const u8 {
+        // Relative paths are resolved against the emulator's working directory.
+        return std.mem.printSentinel(buffer, "{s} '{s}' ({t}, relative to the working directory)", .{ what, path, err }, 0) catch what;
     }
 
     fn save(self: *Eeprom) bool {
@@ -182,7 +188,8 @@ fn create(host: *const c2k.Host, _: c2k.Role) callconv(.c) ?*anyopaque {
         .write_cycle_ps = @as(u64, @intCast(write_cycle_us)) * 1_000_000,
         .write_protect = write_protect,
     };
-    if (self.file) |path| if (self.load(path)) |message| {
+    var message_buffer: [512]u8 = undefined;
+    if (self.file) |path| if (self.load(path, &message_buffer)) |message| {
         destroy(self);
         return reject(host, message);
     };

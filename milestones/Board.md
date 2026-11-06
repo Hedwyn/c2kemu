@@ -11,7 +11,7 @@ kanban-plugin: board
 - [ ] ISA: ISR / fault-only forms left after the bootloader pass: `IRET`, `NASP`, `PUSH/POP RB`, `ITRAP0`, `ABORTI` (fault handlers of production firmware; needed with the PIE item) #later
 - [ ] DCAN (CANA) controller model on the CAN bus model: today a stub that only completes `CAN_initModule`, for firmware talking on DCAN #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
-- [ ] Production bootloader acceptance run: EEPROM plugin with hardware info records so the firmware reports a real module identity, then flash an application over CAN and check it persists (`--flash_image`) #M6
+- [ ] Production bootloader acceptance run: flash an application over CAN and check it persists (`--flash_image`) and is started on the next run #M6
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
 - [ ] Boot ROM emulation + other boot modes #later
 - [ ] CPU2 + IPC #later
@@ -64,6 +64,8 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] I2C: repeat-mode transmitter sends the data already in DXR/FIFO before a requested stop, and stops at once when stalled for data (EEPROM page writes lost their last byte) #M4
+- [x] I2C: STT set during a transfer is a pending repeated start (EEPROM drivers writing the word address in repeat mode, then switching to read); production bootloader reads its hardware info records from the `eeprom_24xx` plugin #M4
 - [x] Production dual-bank bootloader (sealed hex) runs primary loader -> slot A -> live on vcan0: X1CNT counter, VCU CRC-32 subset, production ISA forms (`PUSH/POP ST0/ST1`, IER/IFR masks and moves, `DEC`, `NOT AX`, `ASR AX`, shifts by T, `CMP loc16,#imm`, `MIN/MAX`, `FFC`, `LB *XAR7`, `MOV32 STF`, `PUSH/POP AR1H:AR0H`), erased flash/OTP at start, DCAN init stub, fault exit prints PC and opcode words #M3
 
 - [x] [[M1.1 ELF loader and memory map]] #M1
