@@ -2,18 +2,25 @@
 //! host (SocketCAN `vcan0`, a USB adapter), so that firmware talks to real
 //! tools and ECUs.
 //!
+//! Host sockets belong to the host I/O thread (`host_io.zig`), never to the
+//! emulation thread: the two exchange frames through bounded rings (`Link`).
+//! The I/O thread reads the host interface (`readHost`) and sends the frames
+//! of the virtual bus at their due wall time (`sendDue`); the emulation thread
+//! only drains and fills rings, including while it waits.
+//!
 //! Host traffic runs on wall-clock time. With `timing` set (real-time modes
 //! `lazy` and `accurate`), frames are converted between the two clock domains
 //! through the wall clock map of the pacer:
-//! * host frames, read by `poll` between CPU slices, are due at the emulated
+//! * host frames, taken from the RX ring by `poll` between CPU slices, are due at the emulated
 //!   time of their kernel receive timestamp: queued until then, the bus
 //!   delivering them at that exact time (`Bus.scheduleDelivery`), or delivered
 //!   at once when already past;
 //! * frames from the virtual bus are due on the wall clock at their emulated
-//!   end of frame (plus `tx_delay_ps`): the whole emulation freezes until then,
-//!   so that it never runs ahead of a frame already sent to the outside world.
+//!   end of frame (plus `tx_delay_ps`): they are pushed to the TX ring with
+//!   that time, and the whole emulation freezes until then, so that it never
+//!   runs ahead of a frame already sent to the outside world.
 //! Without `timing` (`fast`), host frames are delivered at the emulated time of
-//! the poll that reads them, and frames are sent as soon as they end. Frames
+//! the poll that takes them, and frames are sent as soon as they end. Frames
 //! handled past their due time are counted, and told to `Timing.on_lag` except
 //! `lazy` run-ahead (emulated time ahead of the map is that mode's design).
 //!
@@ -34,8 +41,19 @@ const std = @import("std");
 const Io = std.Io;
 const can = @import("bus.zig");
 const pacing = @import("../../pacing.zig");
+const Ring = @import("../../util/root.zig").Ring;
 
 const Frame = can.Frame;
+
+/// Frames the rings hold, per direction. Hosts send up to a few frames per
+/// millisecond, and the emulation thread drains the RX ring at least every
+/// millisecond.
+pub const ring_capacity = 4096;
+const lag_ring_capacity = 256;
+
+/// Sending later than this past the due time (or the push) counts as late TX:
+/// below, the I/O thread is only reading the clock.
+const late_tolerance_ns = 1000;
 
 /// Frame read from the host interface.
 pub const Received = struct {
@@ -56,10 +74,13 @@ pub const Host = struct {
         /// Next frame received by the host interface, null when none is
         /// waiting. Never blocks.
         receive_handler: *const fn (ctx: *anyopaque) anyerror!?Received,
+        /// File descriptor the I/O thread waits readable on, null when the
+        /// interface has none (the thread then polls it).
+        fd_handler: *const fn (ctx: *anyopaque) ?std.posix.fd_t,
     };
 
     /// Wraps `ptr`, whose type provides public `send(*T, *const Frame) !void`
-    /// and `receive(*T) !?Received`.
+    /// and `receive(*T) !?Received`, and optionally `pollFd(*T) ?fd_t`.
     pub fn of(comptime T: type, ptr: *T) Host {
         const gen = struct {
             fn sendFn(ctx: *anyopaque, frame: *const Frame) anyerror!void {
@@ -72,7 +93,13 @@ pub const Host = struct {
                 return self.receive();
             }
 
-            const vtable: VTable = .{ .send_handler = sendFn, .receive_handler = receiveFn };
+            fn fdFn(ctx: *anyopaque) ?std.posix.fd_t {
+                if (!@hasDecl(T, "pollFd")) return null;
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pollFd();
+            }
+
+            const vtable: VTable = .{ .send_handler = sendFn, .receive_handler = receiveFn, .fd_handler = fdFn };
         };
         return .{ .ctx = ptr, .vtable = &gen.vtable };
     }
@@ -89,8 +116,80 @@ pub const Timing = struct {
     /// the end of frame itself is always past on the wall clock.
     tx_delay_ps: u64 = 0,
     /// Told about host frames delivered (`accurate`) or sent past their due
-    /// time.
+    /// time. Called on the I/O thread only: lags found by the emulation thread
+    /// reach it through a ring.
     on_lag: ?pacing.LagHandler = null,
+};
+
+/// Frame for the host interface.
+pub const Outgoing = struct {
+    frame: Frame,
+    /// Wall time to send it at, null: at once.
+    due: ?Io.Timestamp,
+    /// Wall time it was pushed at (with `due`). A frame pushed past its due
+    /// time is late by that much (the emulation lagged); the wake-up of the I/O
+    /// thread comes on top, as the response delay of any frame sent in
+    /// `accurate` mode. Pushed in time, it is late if sent past `due`.
+    pushed: Io.Timestamp = .zero,
+    /// Emulated end of frame.
+    end_ps: u64,
+};
+
+/// What the emulation thread and the I/O thread of a bridge share.
+pub const Link = struct {
+    /// Host to emulation.
+    rx: Ring(Received) = .empty,
+    /// Emulation to host.
+    tx: Ring(Outgoing) = .empty,
+    /// Emulation to I/O thread: host frames handled late, for `Timing.on_lag`.
+    lags: Ring(pacing.Lag) = .empty,
+    /// Wakes the I/O thread when a frame is pushed to `tx`.
+    waker: ?*Waker = null,
+    /// `@intFromError` of the first host interface error, 0 when none.
+    io_error: std.atomic.Value(u16) = .init(0),
+
+    fn init(gpa: std.mem.Allocator) !Link {
+        // One slot of a ring stays free.
+        const rx = try gpa.alloc(Received, ring_capacity + 1);
+        errdefer gpa.free(rx);
+        const tx = try gpa.alloc(Outgoing, ring_capacity + 1);
+        errdefer gpa.free(tx);
+        const lags = try gpa.alloc(pacing.Lag, lag_ring_capacity + 1);
+        return .{ .rx = .init(rx), .tx = .init(tx), .lags = .init(lags) };
+    }
+
+    fn deinit(self: *Link, gpa: std.mem.Allocator) void {
+        gpa.free(self.rx.buffer);
+        gpa.free(self.tx.buffer);
+        gpa.free(self.lags.buffer);
+    }
+};
+
+/// Wakes the I/O thread out of its wait. It announces it sleeps (`sleeping`)
+/// and checks the TX rings again before: a producer pushing a frame then
+/// reading `sleeping` cannot both miss each other, and the thread is only woken
+/// (one syscall) when it sleeps. Both sides access `sleeping` with
+/// read-modify-write operations, which order the ring accesses around them.
+pub const Waker = struct {
+    /// Eventfd the I/O thread waits readable on.
+    fd: std.posix.fd_t,
+    sleeping: std.atomic.Value(u32) = .init(0),
+
+    /// Producer, after pushing a frame.
+    pub fn wake(self: *Waker) void {
+        if (self.sleeping.fetchAdd(0, .seq_cst) == 0) return;
+        const one: u64 = 1;
+        _ = std.os.linux.write(self.fd, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+
+    /// I/O thread, before the last check of the rings.
+    pub fn announceSleep(self: *Waker) void {
+        _ = self.sleeping.swap(1, .seq_cst);
+    }
+
+    pub fn announceWake(self: *Waker) void {
+        self.sleeping.store(0, .monotonic);
+    }
 };
 
 pub const HostBridge = struct {
@@ -102,11 +201,16 @@ pub const HostBridge = struct {
     bus: ?*can.Bus = null,
     id: can.NodeId = 0,
     gpa: std.mem.Allocator = undefined,
+    link: Link = .{},
+    /// Host frames taken from the RX ring, not handled yet.
+    rx_stage: std.ArrayList(Received) = .empty,
     /// Host frames waiting for their due time, by due time from `rx_head` on.
     rx_queue: std.ArrayList(Pending) = .empty,
     rx_head: usize = 0,
+    /// Written by the emulation thread, except `to_host`, `late_tx` and
+    /// `max_late_tx_ps`, written by the I/O thread: read both once it stopped.
     stats: Stats = .{},
-    /// First host send error, or wait canceled. Frames are no longer
+    /// Wait canceled on the emulation thread. Frames are no longer
     /// forwarded afterwards.
     err: ?anyerror = null,
 
@@ -136,6 +240,10 @@ pub const HostBridge = struct {
         /// the largest lateness.
         late_tx: u64 = 0,
         max_late_tx_ps: u64 = 0,
+        /// Frames dropped because a ring was full: host frames (RX), frames
+        /// of the virtual bus (TX). Filled by `statsSnapshot`.
+        rx_overflow: u64 = 0,
+        tx_overflow: u64 = 0,
     };
 
     pub fn init(host: Host) HostBridge {
@@ -144,22 +252,120 @@ pub const HostBridge = struct {
 
     pub fn deinit(self: *HostBridge) void {
         self.rx_queue.deinit(self.gpa);
+        self.rx_stage.deinit(self.gpa);
+        self.link.deinit(self.gpa);
     }
 
     /// Attaches the bridge to `bus`. The bridge must not move afterwards.
     pub fn attach(self: *HostBridge, gpa: std.mem.Allocator, bus: *can.Bus) !void {
+        self.link = try .init(gpa);
+        errdefer self.link.deinit(gpa);
         self.id = try bus.attach(gpa, .of(HostBridge, self));
         self.bus = bus;
         self.gpa = gpa;
     }
 
-    /// Reads every frame the host received since the last poll, at `now`:
+    /// First error of the host interface (I/O thread) or of a wait.
+    pub fn failure(self: *const HostBridge) ?anyerror {
+        if (self.err) |err| return err;
+        const code = self.link.io_error.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
+    }
+
+    /// `stats` with the ring overflows filled.
+    pub fn statsSnapshot(self: *const HostBridge) Stats {
+        var snapshot = self.stats;
+        snapshot.rx_overflow = self.link.rx.overflows();
+        snapshot.tx_overflow = self.link.tx.overflows();
+        return snapshot;
+    }
+
+    // I/O thread side.
+
+    /// Reads every frame the host interface has received into the RX ring
+    /// (full: dropped and counted). Never blocks. Returns the number read.
+    pub fn readHost(self: *HostBridge) usize {
+        if (self.link.io_error.load(.monotonic) != 0) return 0;
+        var count: usize = 0;
+        while (true) {
+            const received = self.host.vtable.receive_handler(self.host.ctx) catch |err| {
+                self.link.io_error.store(@intFromError(err), .release);
+                break;
+            } orelse break;
+            _ = self.link.rx.pushShared(received);
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Sends the frames of the TX ring due at `now`. Returns the wall time the
+    /// next frame is due at, null when the ring is empty.
+    pub fn sendDue(self: *HostBridge, now: Io.Timestamp) ?Io.Timestamp {
+        while (self.link.tx.frontShared()) |outgoing| {
+            if (outgoing.due) |due| if (due.nanoseconds > now.nanoseconds) return due;
+            self.sendFront(now);
+        }
+        return null;
+    }
+
+    /// Sends what is left in the TX ring, due or not.
+    pub fn flushTx(self: *HostBridge, now: Io.Timestamp) void {
+        while (self.link.tx.frontShared() != null) self.sendFront(now);
+    }
+
+    fn sendFront(self: *HostBridge, now: Io.Timestamp) void {
+        const outgoing = self.link.tx.frontShared().?.*;
+        self.link.tx.discardShared();
+        if (self.link.io_error.load(.monotonic) != 0) return;
+        if (outgoing.due) |due| {
+            const lateness_ns = due.durationTo(if (outgoing.pushed.nanoseconds > due.nanoseconds) outgoing.pushed else now).nanoseconds;
+            if (lateness_ns > late_tolerance_ns) {
+                const lateness_ps: u64 = @intCast(lateness_ns * 1000);
+                self.stats.late_tx += 1;
+                self.stats.max_late_tx_ps = @max(self.stats.max_late_tx_ps, lateness_ps);
+                if (self.timing) |timing| if (timing.on_lag) |on_lag| on_lag.call(.{ .direction = .tx, .lateness_ps = lateness_ps, .now_ps = outgoing.end_ps });
+            }
+        }
+        self.host.vtable.send_handler(self.host.ctx, &outgoing.frame) catch |err| {
+            self.link.io_error.store(@intFromError(err), .release);
+            return;
+        };
+        self.stats.to_host += 1;
+    }
+
+    /// Hands the lags the emulation thread found to `Timing.on_lag`.
+    pub fn reportLags(self: *HostBridge) void {
+        while (self.link.lags.popShared()) |lag| {
+            if (self.timing) |timing| if (timing.on_lag) |on_lag| on_lag.call(lag);
+        }
+    }
+
+    // Emulation thread side.
+
+    /// Moves the frames of the RX ring to `rx_stage`: keeps the ring from
+    /// overflowing while the emulation thread waits. Never touches the bus.
+    pub fn drainRx(self: *HostBridge) !void {
+        while (true) {
+            const received = self.link.rx.readableShared();
+            if (received.len == 0) return;
+            try self.rx_stage.appendSlice(self.gpa, received);
+            self.link.rx.releaseShared(received.len);
+        }
+    }
+
+    fn reportLag(self: *HostBridge, timing: Timing, lag: pacing.Lag) void {
+        if (timing.on_lag != null) _ = self.link.lags.pushShared(lag);
+    }
+
+    /// Takes every frame the host received since the last poll, at `now`:
     /// delivered to the other nodes of the bus, or queued until their due
-    /// time. Returns the number of frames read: when non-zero, devices on the
+    /// time. Returns the number of frames taken: when non-zero, devices on the
     /// bus must be synchronized.
     pub fn poll(self: *HostBridge, now: can.Time) !usize {
-        var count: usize = 0;
-        while (try self.host.vtable.receive_handler(self.host.ctx)) |received| : (count += 1) {
+        try self.drainRx();
+        defer self.rx_stage.clearRetainingCapacity();
+        const count = self.rx_stage.items.len;
+        for (self.rx_stage.items) |received| {
             const timing = self.timing orelse {
                 self.deliver(now, &received.frame);
                 continue;
@@ -182,7 +388,7 @@ pub const HostBridge = struct {
                 else => {
                     self.stats.late_rx += 1;
                     self.stats.max_late_rx_ps = @max(self.stats.max_late_rx_ps, lateness_ps);
-                    if (timing.on_lag) |on_lag| on_lag.call(.{ .direction = .rx, .lateness_ps = lateness_ps, .now_ps = now.ps });
+                    self.reportLag(timing, .{ .direction = .rx, .lateness_ps = lateness_ps, .now_ps = now.ps });
                 },
             };
             self.deliver(now, &received.frame);
@@ -238,23 +444,22 @@ pub const HostBridge = struct {
             self.stats.fd_dropped += 1;
             return;
         }
-        if (self.err != null) return;
-        if (self.timing) |timing| {
-            const lateness_ps = timing.pacer.waitForPs(now.ps + timing.tx_delay_ps) catch |err| {
-                self.err = err;
-                return;
-            };
-            if (lateness_ps != 0) {
-                self.stats.late_tx += 1;
-                self.stats.max_late_tx_ps = @max(self.stats.max_late_tx_ps, lateness_ps);
-                if (timing.on_lag) |on_lag| on_lag.call(.{ .direction = .tx, .lateness_ps = lateness_ps, .now_ps = now.ps });
-            }
-        }
-        self.host.vtable.send_handler(self.host.ctx, frame) catch |err| {
-            self.err = err;
+        if (self.failure() != null) return;
+        const timing = self.timing orelse {
+            if (self.link.tx.pushShared(.{ .frame = frame.*, .due = null, .end_ps = now.ps })) self.wakeIo();
             return;
         };
-        self.stats.to_host += 1;
+        const due_ps = now.ps + timing.tx_delay_ps;
+        if (self.link.tx.pushShared(.{ .frame = frame.*, .due = timing.pacer.clock.wallAt(due_ps), .pushed = .now(timing.pacer.io, .awake), .end_ps = now.ps })) self.wakeIo();
+        // The I/O thread sends the frame at its due time: emulated time must
+        // not pass it before.
+        _ = timing.pacer.waitForPs(due_ps) catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn wakeIo(self: *HostBridge) void {
+        if (self.link.waker) |waker| waker.wake();
     }
 };
 
@@ -324,11 +529,15 @@ test "host frames delivered at the poll time, bus frames forwarded to the host" 
     const incoming = [_]Frame{ .classic(0x100, false, &.{1}), .classic(0x12345678, true, &.{ 2, 3 }) };
     var host: TestHost = .{ .incoming = incoming[0..1] };
     var bridge: HostBridge = .init(.of(TestHost, &host));
+    defer bridge.deinit();
     var echo: EchoNode = .{};
     try bridge.attach(testing.allocator, &bus);
     _ = try bus.attach(testing.allocator, .of(EchoNode, &echo));
 
+    _ = bridge.readHost();
+
     try testing.expectEqual(1, try bridge.poll(.{ .cycle = 0, .ps = 1_000_000 }));
+    _ = bridge.readHost();
     try testing.expectEqual(0, try bridge.poll(.{ .cycle = 0, .ps = 2_000_000 }));
     // Received at the poll time, the echo then goes through arbitration.
     try testing.expectEqual(1, echo.received_len);
@@ -336,9 +545,11 @@ test "host frames delivered at the poll time, bus frames forwarded to the host" 
     bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
 
     host.incoming = incoming[1..2];
+    _ = bridge.readHost();
     try testing.expectEqual(1, try bridge.poll(.{ .cycle = 0, .ps = 2_000_000_000 }));
     try testing.expectEqual(2_000_000_000, echo.received_ps[1]);
     bus.advance(.{ .cycle = 0, .ps = 3_000_000_000 });
+    bridge.flushTx(.zero);
 
     try testing.expectEqual(2, bridge.stats.from_host);
     try testing.expectEqual(2, host.sent_len);
@@ -375,9 +586,12 @@ test "host frame bursts beyond the virtual bus bandwidth are all delivered at on
     for (&burst, 0..) |*frame, i| frame.* = .classic(0x18AB00A2, true, &.{ @truncate(i), 0, 0, 0, 0, 0, 3, 0 });
     var host: TestHost = .{ .incoming = &burst };
     var bridge: HostBridge = .init(.of(TestHost, &host));
+    defer bridge.deinit();
     var counter: CountingNode = .{};
     try bridge.attach(testing.allocator, &bus);
     _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+    _ = bridge.readHost();
 
     try testing.expectEqual(burst.len, try bridge.poll(.{ .cycle = 0, .ps = 5_000_000 }));
     try testing.expectEqual(burst.len, counter.received);
@@ -394,11 +608,13 @@ test "FD frames not forwarded, unacknowledged host frames delivered to nobody" {
     const incoming = [_]Frame{.classic(0x100, false, &.{1})};
     var host: TestHost = .{ .incoming = &incoming };
     var bridge: HostBridge = .init(.of(TestHost, &host));
+    defer bridge.deinit();
     var echo: EchoNode = .{};
     try bridge.attach(testing.allocator, &bus);
     const echo_id = try bus.attach(testing.allocator, .of(EchoNode, &echo));
 
     bus.setFault(echo_id, .no_ack);
+    _ = bridge.readHost();
     _ = try bridge.poll(.{ .cycle = 0, .ps = 0 });
     try testing.expectEqual(1, bridge.stats.unacked);
     try testing.expectEqual(0, echo.received_len);
@@ -407,6 +623,7 @@ test "FD frames not forwarded, unacknowledged host frames delivered to nobody" {
     echo.pending = .{ .id = 0x300, .fd = true, .dlc = 9 };
     echo.ready_ps = 2_000_000_000;
     bus.advance(.{ .cycle = 0, .ps = 3_000_000_000 });
+    bridge.flushTx(.zero);
     try testing.expectEqual(1, bridge.stats.fd_dropped);
     try testing.expectEqual(0, host.sent_len);
 }
@@ -432,6 +649,8 @@ test "timed RX: host frames delivered at the emulated time of their receive time
         var counter: CountingNode = .{};
         try bridge.attach(testing.allocator, &bus);
         _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+        _ = bridge.readHost();
 
         try testing.expectEqual(3, try bridge.poll(.{ .cycle = 0, .ps = 900_000_000 }));
         try testing.expectEqual(0, counter.received);
@@ -481,6 +700,8 @@ test "timed RX: frames already past due delivered at once, run-ahead (lazy) or l
         try bridge.attach(testing.allocator, &bus);
         _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
 
+        _ = bridge.readHost();
+
         try testing.expectEqual(3, try bridge.poll(.{ .cycle = 0, .ps = 5_000_000_000 }));
         try testing.expectEqual(2, counter.received);
         try testing.expectEqual(5_000_000_000, counter.last_ps);
@@ -493,6 +714,7 @@ test "timed RX: frames already past due delivered at once, run-ahead (lazy) or l
             // Run-ahead is not lag.
             try testing.expectEqual(0, lags.len);
         } else {
+            bridge.reportLags();
             try testing.expectEqual(2, stats.late_rx);
             try testing.expectEqual(4_000_000_000, stats.max_late_rx_ps);
             try testing.expectEqual(0, stats.run_ahead);
@@ -520,6 +742,8 @@ test "timed RX: queued frames kept in due time order" {
     try bridge.attach(testing.allocator, &bus);
     _ = try bus.attach(testing.allocator, .of(EchoNode, &echo));
 
+    _ = bridge.readHost();
+
     _ = try bridge.poll(.{ .cycle = 0, .ps = 0 });
     try testing.expectEqual(2_000_000_000, bus.nextDeliveryPs());
     bus.advance(.{ .cycle = 0, .ps = 3_500_000_000 });
@@ -537,6 +761,8 @@ test "fast: stamped host frames delivered at the poll time" {
     var counter: CountingNode = .{};
     try bridge.attach(testing.allocator, &bus);
     _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+    _ = bridge.readHost();
 
     _ = try bridge.poll(.{ .cycle = 0, .ps = 1_000_000 });
     try testing.expectEqual(1, counter.received);
@@ -570,7 +796,7 @@ const TxBench = struct {
     }
 };
 
-test "timed TX: sending freezes until the end of frame (+ tx delay) on the wall clock" {
+test "timed TX: the emulation freezes until the end of frame (+ tx delay) on the wall clock, the frame is due then" {
     const io = testing.io;
     for ([_]u64{ 0, 2_000_000_000 }) |tx_delay_ps| {
         // Emulated time 0 is 2 ms ahead.
@@ -582,6 +808,9 @@ test "timed TX: sending freezes until the end of frame (+ tx delay) on the wall 
         const due = pacer.clock.wallAt(bench.endPs() + tx_delay_ps);
 
         bench.bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+        // The emulation waited for the due time; sending is up to the I/O thread.
+        try testing.expectEqual(0, host.sent_len);
+        try testing.expectEqual(null, bench.bridge.sendDue(due));
         try testing.expectEqual(1, host.sent_len);
         try testing.expect(host.sent_at[0].nanoseconds >= due.nanoseconds);
         try testing.expectEqual(1, pacer.wait_count);
@@ -590,7 +819,7 @@ test "timed TX: sending freezes until the end of frame (+ tx delay) on the wall 
     }
 }
 
-test "timed TX: frames past due on the wall clock sent at once, counted late" {
+test "timed TX: frames past due on the wall clock are sent at once, counted late" {
     const io = testing.io;
     // Emulated time 0 was 1 s ago.
     var pacer = testPacer(Io.Timestamp.now(io, .awake).subDuration(.fromSeconds(1)));
@@ -602,8 +831,9 @@ test "timed TX: frames past due on the wall clock sent at once, counted late" {
     const end_ps = bench.endPs();
 
     bench.bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
-    try testing.expectEqual(1, host.sent_len);
     try testing.expectEqual(0, pacer.wait_count);
+    try testing.expectEqual(null, bench.bridge.sendDue(.now(io, .awake)));
+    try testing.expectEqual(1, host.sent_len);
     try testing.expectEqual(1, bench.bridge.stats.late_tx);
     try testing.expect(bench.bridge.stats.max_late_tx_ps > 900_000_000_000);
     try testing.expectEqual(1, lags.len);

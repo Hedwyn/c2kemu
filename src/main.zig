@@ -402,6 +402,11 @@ pub fn main(init: std.process.Init) !void {
         .real_time_mode = real_time_mode,
         .paced_slice_ps = paced_slice_ps,
     };
+    // Lag warnings are written by the I/O thread: own writer, so that it does not
+    // share `out` with the emulation thread. One write per warning.
+    var lag_buffer: [512]u8 = undefined;
+    var lag_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
+    for (bridges.items) |bridge| bridge.lag_log.out = &lag_file_writer.interface;
     if (real_time_mode != .fast) for (bridges.items) |bridge| {
         bridge.node.timing = .{
             .pacer = &pacer,
@@ -413,8 +418,16 @@ pub fn main(init: std.process.Init) !void {
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
     pacer = .start(io, time.nowPs());
+    var drain: BridgeDrain = .{ .bridges = bridges.items };
+    pacer.idle_hook = .of(BridgeDrain, &drain);
+    const host_nodes = try arena.alloc(*emu.vbus.can_bridge.HostBridge, bridges.items.len);
+    for (bridges.items, host_nodes) |bridge, *node| node.* = &bridge.node;
+    var host_io: emu.vbus.can_host_io.HostIo = try .init(io, arena, host_nodes);
+    defer host_io.deinit();
+    if (bridges.items.len != 0) try host_io.start();
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
+        host_io.stop();
         run_state.stop(.fault);
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
@@ -428,6 +441,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     const wall_ns = wall_start.untilNow(io, .awake).toNanoseconds();
+    host_io.stop();
     run_state.stop(reason);
     for (bus_logs.items) |log| try log.finish();
     for (backends) |backend| try backend.finish(time.nowPs());
@@ -534,7 +548,7 @@ const Run = struct {
             };
             for (self.can_bridges) |bridge| {
                 if (try bridge.node.poll(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }) != 0) self.mem.requestSync();
-                if (bridge.node.err) |err| return err;
+                if (bridge.node.failure()) |err| return err;
                 if (bridge.node.stats.fd_dropped != 0 and !fd_warned) {
                     fd_warned = true;
                     try self.out.print("can {s}: FD frames are not forwarded to {s}\n", .{ bridge.bus.name, bridge.interface });
@@ -572,6 +586,15 @@ const Run = struct {
     }
 };
 
+/// Idle work of the pacer: takes host frames in while the emulation waits.
+const BridgeDrain = struct {
+    bridges: []const *CanBridge,
+
+    pub fn onIdle(self: *BridgeDrain) void {
+        for (self.bridges) |bridge| bridge.node.drainRx() catch {};
+    }
+};
+
 /// MCAN module bridged to a host SocketCAN interface: the module and the
 /// bridge are the nodes of a virtual CAN bus.
 const CanBridge = struct {
@@ -583,7 +606,7 @@ const CanBridge = struct {
     lag_log: emu.pacing.LagLog,
 
     fn writeReport(self: *const CanBridge, out: *Io.Writer) !void {
-        const stats = self.node.stats;
+        const stats = self.node.statsSnapshot();
         try out.print("can {s} <-> {s}: {d} frames to host, {d} from host", .{
             self.bus.name,
             self.interface,
@@ -596,6 +619,8 @@ const CanBridge = struct {
         try writeLateness(out, "host frames delivered late, emulation ahead of the wall clock", stats.run_ahead, stats.max_run_ahead_ps);
         try writeLateness(out, "host frames read past their due time", stats.late_rx, stats.max_late_rx_ps);
         try writeLateness(out, "frames sent to the host past their due time", stats.late_tx, stats.max_late_tx_ps);
+        if (stats.rx_overflow != 0) try out.print("  {d} host frames lost, RX ring full\n", .{stats.rx_overflow});
+        if (stats.tx_overflow != 0) try out.print("  {d} frames not sent to the host, TX ring full\n", .{stats.tx_overflow});
     }
 
     /// `<count> <what> (max <lateness>)`, nothing when `count` is 0.

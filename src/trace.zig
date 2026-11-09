@@ -23,6 +23,7 @@
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const Ringbuf = @import("util/root.zig").Ring;
 const timebase = @import("timebase.zig");
 const TimeBase = timebase.TimeBase;
 
@@ -57,46 +58,10 @@ pub const Event = struct {
 };
 
 /// Ring buffer of events between the bus (writer) and a subscriber (reader).
-/// Holds up to `events.len - 1` events: `write_index == read_index` means
-/// empty, one slot is kept free so that a full ring is distinguishable.
-pub const Ring = struct {
-    events: []Event,
-    /// Next slot to read, owned by the reader.
-    read_index: usize = 0,
-    /// Next slot to write, owned by the bus.
-    write_index: usize = 0,
-    /// Events lost because the ring was full.
-    dropped: u64 = 0,
-
-    pub fn init(events: []Event) Ring {
-        std.debug.assert(events.len >= 2);
-        return .{ .events = events };
-    }
-
-    /// Oldest unread events that are contiguous in memory; empty when the ring
-    /// is. Events wrapping around show up on the next call, after `release`.
-    pub fn readable(self: *const Ring) []const Event {
-        const end = if (self.write_index >= self.read_index) self.write_index else self.events.len;
-        return self.events[self.read_index..end];
-    }
-
-    /// Marks the first `count` events of `readable` as read.
-    pub fn release(self: *Ring, count: usize) void {
-        std.debug.assert(count <= self.readable().len);
-        self.read_index += count;
-        if (self.read_index == self.events.len) self.read_index = 0;
-    }
-
-    pub fn isEmpty(self: *const Ring) bool {
-        return self.read_index == self.write_index;
-    }
-};
+pub const Ring = Ringbuf(Event);
 
 /// Called by the bus when a subscriber's ring is full, to empty it.
-pub const Drain = struct {
-    ctx: *anyopaque,
-    func: *const fn (ctx: *anyopaque, ring: *Ring) anyerror!void,
-};
+pub const Drain = Ring.Drain;
 
 pub const Registration = struct {
     ring: *Ring,
@@ -177,15 +142,7 @@ pub const Bus = struct {
         const event: Event = .{ .cycle = cycle, .time_ps = time_ps, .signal = id, .value = value };
         for (self.entries.items) |*entry| {
             if (!entry.selected.isSet(id)) continue;
-            const ring = entry.ring;
-            var next = ring.write_index + 1;
-            if (next == ring.events.len) next = 0;
-            if (next == ring.read_index and !drain(entry)) {
-                ring.dropped += 1;
-                continue;
-            }
-            ring.events[ring.write_index] = event;
-            ring.write_index = next;
+            _ = entry.ring.pushDraining(event, &entry.drain_handler, &entry.err);
         }
     }
 
@@ -193,21 +150,6 @@ pub const Bus = struct {
     pub fn firstError(self: *const Bus) ?anyerror {
         for (self.entries.items) |entry| if (entry.err) |e| return e;
         return null;
-    }
-
-    /// Lets the subscriber of a full ring empty it. Returns whether there is
-    /// room for one more event.
-    fn drain(entry: *Entry) bool {
-        if (entry.err != null) return false;
-        const d = entry.drain_handler orelse return false;
-        d.func(d.ctx, entry.ring) catch |e| {
-            entry.err = e;
-            return false;
-        };
-        const ring = entry.ring;
-        var next = ring.write_index + 1;
-        if (next == ring.events.len) next = 0;
-        return next != ring.read_index;
     }
 };
 

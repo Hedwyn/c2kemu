@@ -141,6 +141,21 @@ pub fn build(b: *std.Build) void {
     bench_cmd.addPassthruArgs();
     bench_step.dependOn(&bench_cmd.step);
 
+    // Ring benchmark, always optimized: `zig build ring-bench`.
+    const ring_bench_exe = b.addExecutable(.{
+        .name = "ring_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ring_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "c2000_emulator", .module = bench_lib }},
+        }),
+    });
+    const ring_bench_step = b.step("ring-bench", "Report ring throughput (trace bus, two threads)");
+    const ring_bench_cmd = b.addRunArtifact(ring_bench_exe);
+    ring_bench_cmd.has_side_effects = true;
+    ring_bench_step.dependOn(&ring_bench_cmd.step);
+
     const audit_tests = b.addTest(.{ .root_module = audit_mod });
     const run_audit_tests = b.addRunArtifact(audit_tests);
     run_audit_tests.has_side_effects = true;

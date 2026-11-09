@@ -14,7 +14,9 @@
 //! needs to keep up.
 //!
 //! Host bridges also freeze the emulation (`waitForPs`) until frames they send
-//! are due on the wall clock; in `lazy` mode, these are the only waits.
+//! are due on the wall clock; in `lazy` mode, these are the only waits. Waits
+//! call the `idle_hook` regularly, so that the emulation thread keeps taking
+//! host frames in while it waits.
 //!
 //! A host frame handled after its due time (`Lag`) means the host sees wrong
 //! timing. Nothing recovers from it, but bridges report it to a `LagHandler`;
@@ -86,6 +88,30 @@ pub const LagHandler = struct {
         self.on_lag(self.ctx, lag);
     }
 };
+
+/// Work done during waits, e.g. draining host frame rings.
+pub const IdleHook = struct {
+    ctx: *anyopaque,
+    on_idle: *const fn (ctx: *anyopaque) void,
+
+    /// Wraps `ptr`, whose type provides public `onIdle(*T) void`.
+    pub fn of(comptime T: type, ptr: *T) IdleHook {
+        const gen = struct {
+            fn onIdleFn(ctx: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.onIdle();
+            }
+        };
+        return .{ .ctx = ptr, .on_idle = gen.onIdleFn };
+    }
+
+    pub fn call(self: IdleHook) void {
+        self.on_idle(self.ctx);
+    }
+};
+
+/// Time between two calls of the idle hook during a wait.
+const idle_period: Io.Duration = .fromMilliseconds(1);
 
 /// Default lag handler: warnings on `out`. The first late frame after a
 /// second without any is reported at once; later ones are summed up, at most
@@ -189,6 +215,8 @@ pub const Pacer = struct {
     waited_ns: u64 = 0,
     wait_error_total_ns: u64 = 0,
     max_wait_error_ns: u64 = 0,
+    /// Called at least every `idle_period` during waits.
+    idle_hook: ?IdleHook = null,
 
     /// Anchors the wall clock map at `now_ps`. Lowers the timer slack of the
     /// calling thread (Linux) so that short sleeps wake up on time.
@@ -241,7 +269,15 @@ pub const Pacer = struct {
     /// Sleeps until `spin_margin` before `deadline`, then busy-waits.
     fn waitUntil(self: *Pacer, wall: Io.Timestamp, deadline: Io.Timestamp) Io.Cancelable!void {
         const wake = deadline.subDuration(spin_margin);
-        if (wake.nanoseconds > wall.nanoseconds) try wake.withClock(.awake).wait(self.io);
+        if (self.idle_hook) |hook| {
+            var now = wall;
+            while (now.nanoseconds < wake.nanoseconds) {
+                const step = now.addDuration(idle_period);
+                try (if (step.nanoseconds < wake.nanoseconds) step else wake).withClock(.awake).wait(self.io);
+                hook.call();
+                now = .now(self.io, .awake);
+            }
+        } else if (wake.nanoseconds > wall.nanoseconds) try wake.withClock(.awake).wait(self.io);
         var now: Io.Timestamp = .now(self.io, .awake);
         while (now.nanoseconds < deadline.nanoseconds) : (now = .now(self.io, .awake)) std.atomic.spinLoopHint();
         const wait_error_ns: u64 = @intCast(deadline.durationTo(now).nanoseconds);
@@ -339,4 +375,20 @@ test "short waits end within tens of microseconds of the deadline" {
     }
     try std.testing.expect(pacer.wait_count > 0);
     try std.testing.expect(pacer.wait_error_total_ns / pacer.wait_count < 50_000);
+}
+
+test "waits call the idle hook about every millisecond" {
+    const Counter = struct {
+        calls: u32 = 0,
+
+        pub fn onIdle(self: *@This()) void {
+            self.calls += 1;
+        }
+    };
+    var counter: Counter = .{};
+    var pacer: Pacer = .start(std.testing.io, 0);
+    pacer.idle_hook = .of(Counter, &counter);
+    try pacer.pace(20_000_000_000); // 20 ms
+    try std.testing.expect(counter.calls >= 10);
+    try std.testing.expect(counter.calls <= 21);
 }

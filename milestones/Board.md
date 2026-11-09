@@ -52,9 +52,9 @@ kanban-plugin: board
 - [ ] RPT kernels: `RPT || VCRC32L/H` (not `repeatable()` yet), RPT block `MOV` fill/copy forms, MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`: not in the ISA subset) #M7
 - [ ] Production bootloader: `boxupdater flash` over vcan0 fails with `flash_error` on the first segment (0x00086000), check flash API / flash programming path #later
 - [ ] Real time: host stalls longer than the slice send frames late (~3 % of the production bootloader's frames on a desktop, wait error up to 2 ms), and slices of 500 us - 1 ms lag by tens of ms on hosts down-clocking idle cores (core seen at 1.8 GHz instead of 4.3): try `/dev/cpu_dma_latency`, SCHED_FIFO when permitted, longer busy-waits, core pinning of the emulation thread #M8
+- [ ] Real time: remaining blocking calls on the emulation thread in paced runs: `out` prints (FD notice, export notices), live export / VCD / pin log flushes per slice, lag-free `Run.slices` stdout #M8
 ## Todo
 
-- [ ] [[M8.5 Host I/O thread]] #M8
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M6.4 Scenario runner]] #M6
 - [ ] [[M7.5 Block-threaded interpreter]] #M7
@@ -62,6 +62,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M8.5 Host IO thread]] #M8
 - [ ] [[M8.4 Real-time timing validation]] #M8
 - [ ] [[M8.1 Wall clock map and pacing]] #M8
 - [ ] [[M7.6 Peripheral polling cost]] #M7

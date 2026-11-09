@@ -26,6 +26,11 @@ pub const SocketCan = struct {
         socketcan.closeSocketCan(self.fd);
     }
 
+    /// Descriptor the host I/O thread waits readable on.
+    pub fn pollFd(self: *SocketCan) ?std.posix.fd_t {
+        return self.fd;
+    }
+
     /// Classic frames only.
     pub fn send(self: *SocketCan, frame: *const Frame) !void {
         const host_frame = toHost(frame);
