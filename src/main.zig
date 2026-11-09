@@ -212,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
     if (params.options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
+            const bridge = openCanBridge(io, out, arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
                 try out.print("--can {s}: {s}\n", .{ spec, switch (err) {
                     error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
                     error.UnknownModule => "unknown module, expected MCANA or MCANB",
@@ -414,6 +414,7 @@ pub fn main(init: std.process.Init) !void {
             .pacer = &pacer,
             .mode = real_time_mode,
             .tx_delay_ps = if (real_time_mode == .accurate) paced_slice_ps else 0,
+            .on_lag = bridge.lag_log.handler(),
         };
     };
     catchInterrupt();
@@ -450,19 +451,26 @@ pub fn main(init: std.process.Init) !void {
             emulated_s / wall_s,
         });
     }
-    for (bridges.items) |bridge| try bridge.writeReport(out);
+    for (bridges.items) |bridge| {
+        bridge.lag_log.finish();
+        if (bridge.lag_log.err) |err| return err;
+        try bridge.writeReport(out);
+    }
     if (run.pacer) |p| {
         try out.print("real time ({t}, slices of ", .{real_time_mode});
         try emu.timebase.formatSeconds(run.paced_slice_ps, out);
+        try out.print(", latency budget ", .{});
+        try emu.timebase.formatSeconds(realtime_latency_ps, out);
         try out.print("): ", .{});
         try p.writeReport(time.nowPs(), out);
         try out.print("\n", .{});
-        if (p.late_slices != 0) {
+        // Only `accurate` paces slices.
+        if (real_time_mode == .accurate) {
             try out.print("{d} slices behind real time by more than ", .{p.late_slices});
             try emu.timebase.formatSeconds(p.tolerance_ps, out);
-            try out.print(" (max ", .{});
+            try out.print(", max lag ", .{});
             try emu.timebase.formatSeconds(p.max_lag_ps, out);
-            try out.print(")\n", .{});
+            try out.print("\n", .{});
         }
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
@@ -580,6 +588,8 @@ const CanBridge = struct {
     interface: []const u8,
     socket: emu.vbus.can_socketcan.SocketCan,
     node: emu.vbus.can_bridge.HostBridge,
+    /// Warnings on frames handled late.
+    lag_log: emu.pacing.LagLog,
 
     fn writeReport(self: *const CanBridge, out: *Io.Writer) !void {
         const stats = self.node.stats;
@@ -608,7 +618,7 @@ const CanBridge = struct {
 
 /// Opens the bridge of `spec`, `<module>:<interface>`.
 /// `timestamps`: host frames stamped with their kernel receive time.
-fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool) !*CanBridge {
+fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
@@ -620,12 +630,14 @@ fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals,
     else
         return error.UnknownModule;
     if (controller.bus != null) return error.ModuleInUse;
+    const bus_name = if (controller.instance == .a) "MCANA" else "MCANB";
     const bridge = try arena.create(CanBridge);
     bridge.* = .{
-        .bus = .init(if (controller.instance == .a) "MCANA" else "MCANB", .{}),
+        .bus = .init(bus_name, .{}),
         .interface = interface,
         .socket = try .open(interface, timestamps),
         .node = undefined,
+        .lag_log = .{ .io = io, .out = out, .name = if (controller.instance == .a) "can MCANA" else "can MCANB" },
     };
     bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));
     try controller.attachBus(arena, &bridge.bus);

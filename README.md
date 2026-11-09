@@ -307,8 +307,13 @@ follows it:
   emulator and the host run on unrelated clocks (warning printed).
 
 When the emulator is slower than real time, emulated time falls behind; the
-drift, the number of late slices and the real-time load (share of wall-clock
-time not spent waiting: the headroom left to keep up) are printed after the run.
+drift, the number of late slices, the largest lag and the real-time load (share
+of wall-clock time not spent waiting: the headroom left to keep up) are printed
+after the run. Host frames handled past their due time (sent after it on the
+wall clock, or delivered after it in emulated time in `accurate` mode) have
+wrong timing as seen by the host: they are counted in the run report, and
+warned about as they happen (the first one at once, then at most one summary per
+second while frames stay late).
 Without `--max_cycles` / `--max_time`, a run with `--can` lasts until Ctrl-C.
 
 ## Plugins

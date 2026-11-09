@@ -13,7 +13,9 @@
 //!   end of frame (plus `tx_delay_ps`): the whole emulation freezes until then,
 //!   so that it never runs ahead of a frame already sent to the outside world.
 //! Without `timing` (`fast`), host frames are delivered at the emulated time of
-//! the poll that reads them, and frames are sent as soon as they end.
+//! the poll that reads them, and frames are sent as soon as they end. Frames
+//! handled past their due time are counted, and told to `Timing.on_lag` except
+//! `lazy` run-ahead (emulated time ahead of the map is that mode's design).
 //!
 //! Host frames already went over the host bus, bandwidth included: they are
 //! delivered outside arbitration (`Bus.deliver`), never queued behind virtual
@@ -86,6 +88,9 @@ pub const Timing = struct {
     /// mode, one slice: emulated time runs up to one slice behind the map, so
     /// the end of frame itself is always past on the wall clock.
     tx_delay_ps: u64 = 0,
+    /// Told about host frames delivered (`accurate`) or sent past their due
+    /// time.
+    on_lag: ?pacing.LagHandler = null,
 };
 
 pub const HostBridge = struct {
@@ -177,6 +182,7 @@ pub const HostBridge = struct {
                 else => {
                     self.stats.late_rx += 1;
                     self.stats.max_late_rx_ps = @max(self.stats.max_late_rx_ps, lateness_ps);
+                    if (timing.on_lag) |on_lag| on_lag.call(.{ .direction = .rx, .lateness_ps = lateness_ps, .now_ps = now.ps });
                 },
             };
             self.deliver(now, &received.frame);
@@ -241,6 +247,7 @@ pub const HostBridge = struct {
             if (lateness_ps != 0) {
                 self.stats.late_tx += 1;
                 self.stats.max_late_tx_ps = @max(self.stats.max_late_tx_ps, lateness_ps);
+                if (timing.on_lag) |on_lag| on_lag.call(.{ .direction = .tx, .lateness_ps = lateness_ps, .now_ps = now.ps });
             }
         }
         self.host.vtable.send_handler(self.host.ctx, frame) catch |err| {
@@ -448,15 +455,27 @@ test "timed RX: host frames delivered at the emulated time of their receive time
     }
 }
 
+/// Lag handler recording what it is told.
+const LagRecorder = struct {
+    lags: [8]pacing.Lag = undefined,
+    len: usize = 0,
+
+    pub fn onLag(self: *LagRecorder, lag: pacing.Lag) void {
+        self.lags[self.len] = lag;
+        self.len += 1;
+    }
+};
+
 test "timed RX: frames already past due delivered at once, run-ahead (lazy) or lag (accurate)" {
     for ([_]pacing.Mode{ .lazy, .accurate }) |mode| {
+        var lags: LagRecorder = .{};
         var bus: can.Bus = .init("MCANA", .{});
         defer bus.deinit(testing.allocator);
         var pacer = testPacer(.zero);
         const incoming = [_]Frame{ .classic(0x100, false, &.{1}), .classic(0x101, false, &.{2}), .classic(0x102, false, &.{3}) };
         var host: TestHost = .{ .incoming = &incoming, .stamps_ns = &.{ 1_000_000, 2_000_000, 7_000_000 } };
         var bridge: HostBridge = .init(.of(TestHost, &host));
-        bridge.timing = .{ .pacer = &pacer, .mode = mode };
+        bridge.timing = .{ .pacer = &pacer, .mode = mode, .on_lag = .of(LagRecorder, &lags) };
         defer bridge.deinit();
         var counter: CountingNode = .{};
         try bridge.attach(testing.allocator, &bus);
@@ -471,10 +490,18 @@ test "timed RX: frames already past due delivered at once, run-ahead (lazy) or l
             try testing.expectEqual(2, stats.run_ahead);
             try testing.expectEqual(4_000_000_000, stats.max_run_ahead_ps);
             try testing.expectEqual(0, stats.late_rx);
+            // Run-ahead is not lag.
+            try testing.expectEqual(0, lags.len);
         } else {
             try testing.expectEqual(2, stats.late_rx);
             try testing.expectEqual(4_000_000_000, stats.max_late_rx_ps);
             try testing.expectEqual(0, stats.run_ahead);
+            try testing.expectEqual(2, lags.len);
+            for (lags.lags[0..2], [_]u64{ 4_000_000_000, 3_000_000_000 }) |lag, lateness_ps| {
+                try testing.expectEqual(.rx, lag.direction);
+                try testing.expectEqual(lateness_ps, lag.lateness_ps);
+                try testing.expectEqual(5_000_000_000, lag.now_ps);
+            }
         }
     }
 }
@@ -568,13 +595,19 @@ test "timed TX: frames past due on the wall clock sent at once, counted late" {
     // Emulated time 0 was 1 s ago.
     var pacer = testPacer(Io.Timestamp.now(io, .awake).subDuration(.fromSeconds(1)));
     var host: TestHost = .{};
+    var lags: LagRecorder = .{};
     var bench: TxBench = undefined;
-    try bench.init(&host, .{ .pacer = &pacer, .mode = .lazy });
+    try bench.init(&host, .{ .pacer = &pacer, .mode = .lazy, .on_lag = .of(LagRecorder, &lags) });
     defer bench.deinit();
+    const end_ps = bench.endPs();
 
     bench.bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
     try testing.expectEqual(1, host.sent_len);
     try testing.expectEqual(0, pacer.wait_count);
     try testing.expectEqual(1, bench.bridge.stats.late_tx);
     try testing.expect(bench.bridge.stats.max_late_tx_ps > 900_000_000_000);
+    try testing.expectEqual(1, lags.len);
+    try testing.expectEqual(.tx, lags.lags[0].direction);
+    try testing.expectEqual(bench.bridge.stats.max_late_tx_ps, lags.lags[0].lateness_ps);
+    try testing.expectEqual(end_ps, lags.lags[0].now_ps);
 }

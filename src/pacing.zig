@@ -16,6 +16,10 @@
 //! Host bridges also freeze the emulation (`waitForPs`) until frames they send
 //! are due on the wall clock; in `lazy` mode, these are the only waits.
 //!
+//! A host frame handled after its due time (`Lag`) means the host sees wrong
+//! timing. Nothing recovers from it, but bridges report it to a `LagHandler`;
+//! `LagLog`, the default one, writes rate-limited warnings.
+//!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
 
@@ -43,6 +47,131 @@ pub const Mode = enum {
     /// Emulated time kept within one slice of the wall clock map. The default
     /// with a host interface.
     accurate,
+};
+
+/// Host frame handled after its due time.
+pub const Lag = struct {
+    direction: Direction,
+    /// How far past its due time the frame was handled: emulated time (RX),
+    /// wall time (TX).
+    lateness_ps: u64,
+    /// Emulated time it was handled at.
+    now_ps: u64,
+
+    pub const Direction = enum {
+        /// Received from the host, delivered after its due emulated time.
+        rx,
+        /// Sent to the host after its due wall-clock time.
+        tx,
+    };
+};
+
+/// Hook told about every host frame handled late.
+pub const LagHandler = struct {
+    ctx: *anyopaque,
+    on_lag: *const fn (ctx: *anyopaque, lag: Lag) void,
+
+    /// Wraps `ptr`, whose type provides public `onLag(*T, Lag) void`.
+    pub fn of(comptime T: type, ptr: *T) LagHandler {
+        const gen = struct {
+            fn onLagFn(ctx: *anyopaque, lag: Lag) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.onLag(lag);
+            }
+        };
+        return .{ .ctx = ptr, .on_lag = gen.onLagFn };
+    }
+
+    pub fn call(self: LagHandler, lag: Lag) void {
+        self.on_lag(self.ctx, lag);
+    }
+};
+
+/// Default lag handler: warnings on `out`. The first late frame after a
+/// second without any is reported at once; later ones are summed up, at most
+/// one summary per second while frames stay late.
+pub const LagLog = struct {
+    io: Io,
+    out: *Io.Writer,
+    /// Prefix of every warning, e.g. `can MCANA`.
+    name: []const u8,
+    last_warning: ?Io.Timestamp = null,
+    last_lag: ?Io.Timestamp = null,
+    /// Late frames since the last warning, by direction, and the largest
+    /// lateness among them.
+    pending: std.EnumArray(Lag.Direction, u64) = .initFill(0),
+    pending_max_ps: u64 = 0,
+    /// First output error. Warnings are lost, the run goes on.
+    err: ?Io.Writer.Error = null,
+
+    const period: Io.Duration = .fromSeconds(1);
+
+    pub fn handler(self: *LagLog) LagHandler {
+        return .of(LagLog, self);
+    }
+
+    pub fn onLag(self: *LagLog, lag: Lag) void {
+        self.record(lag, .now(self.io, .awake));
+    }
+
+    fn record(self: *LagLog, lag: Lag, wall: Io.Timestamp) void {
+        if (periodElapsed(self.last_warning, wall)) {
+            self.finish();
+            self.last_warning = wall;
+            if (periodElapsed(self.last_lag, wall)) {
+                self.last_lag = wall;
+                self.output(writeLag, .{ self, lag });
+                return;
+            }
+        }
+        self.last_lag = wall;
+        self.pending.getPtr(lag.direction).* += 1;
+        self.pending_max_ps = @max(self.pending_max_ps, lag.lateness_ps);
+    }
+
+    /// Writes the summary of the late frames not reported yet, if any.
+    pub fn finish(self: *LagLog) void {
+        if (self.pending.get(.rx) + self.pending.get(.tx) == 0) return;
+        self.output(writeSummary, .{self});
+        self.pending = .initFill(0);
+        self.pending_max_ps = 0;
+    }
+
+    fn periodElapsed(since: ?Io.Timestamp, wall: Io.Timestamp) bool {
+        const start = since orelse return true;
+        return start.durationTo(wall).nanoseconds >= period.nanoseconds;
+    }
+
+    fn output(self: *LagLog, comptime writeFn: anytype, args: anytype) void {
+        @call(.auto, writeFn, args) catch |err| {
+            self.err = self.err orelse err;
+            return;
+        };
+        self.out.flush() catch |err| {
+            self.err = self.err orelse err;
+        };
+    }
+
+    fn writeLag(self: *LagLog, lag: Lag) Io.Writer.Error!void {
+        try self.out.print("warning: {s}: {s} ", .{ self.name, switch (lag.direction) {
+            .rx => "host frame delivered",
+            .tx => "frame sent to the host",
+        } });
+        try timebase.formatSeconds(lag.lateness_ps, self.out);
+        try self.out.writeAll(" past its due time (emulated ");
+        try timebase.formatSeconds(lag.now_ps, self.out);
+        try self.out.writeAll(")\n");
+    }
+
+    fn writeSummary(self: *LagLog) Io.Writer.Error!void {
+        try self.out.print("warning: {s}: {d} frames sent to the host, {d} host frames delivered past their due time since the last warning (max ", .{
+            self.name,
+            self.pending.get(.tx),
+            self.pending.get(.rx),
+        });
+        try timebase.formatSeconds(self.pending_max_ps, self.out);
+        try self.out.writeAll(")\n");
+    }
 };
 
 pub const Pacer = struct {
@@ -123,7 +252,7 @@ pub const Pacer = struct {
         self.max_wait_error_ns = @max(self.max_wait_error_ns, wait_error_ns);
     }
 
-    /// `emulated <s>, wall clock <s>[, latency budget <s>], drift <s>`, then
+    /// `emulated <s>, wall clock <s>, drift <s>`, then
     /// the real-time load and wait error.
     pub fn writeReport(self: *const Pacer, now_ps: u64, writer: *Io.Writer) Io.Writer.Error!void {
         const wall: Io.Timestamp = .now(self.io, .awake);
@@ -134,10 +263,6 @@ pub const Pacer = struct {
         try timebase.formatSeconds(emulated_ps, writer);
         try writer.writeAll(", wall clock ");
         try timebase.formatSeconds(wall_ns * ps_per_ns, writer);
-        if (self.clock.latency_ps != 0) {
-            try writer.writeAll(", latency budget ");
-            try timebase.formatSeconds(self.clock.latency_ps, writer);
-        }
         try writer.writeAll(", drift ");
         if (drift_ps < 0) try writer.writeAll("-");
         try timebase.formatSeconds(@intCast(@abs(drift_ps)), writer);
@@ -176,6 +301,42 @@ test "latency budget delays the wall time an emulated time is reached" {
     try pacer.pace(1_000_000_000);
     try std.testing.expect(start.untilNow(io, .awake).nanoseconds >= 4 * std.time.ns_per_ms);
     try std.testing.expectEqual(0, pacer.late_slices);
+}
+
+test "lag log: first late frame at once, then one summary per second while frames stay late" {
+    var buffer: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&buffer);
+    var log: LagLog = .{ .io = std.testing.io, .out = &out, .name = "can MCANA" };
+    const ms = std.time.ns_per_ms;
+    log.record(.{ .direction = .tx, .lateness_ps = 2_000_000_000, .now_ps = 5_000_000_000 }, .fromNanoseconds(0));
+    log.record(.{ .direction = .tx, .lateness_ps = 3_000_000_000, .now_ps = 6_000_000_000 }, .fromNanoseconds(400 * ms));
+    log.record(.{ .direction = .rx, .lateness_ps = 1_000_000, .now_ps = 6_000_000_000 }, .fromNanoseconds(800 * ms));
+    try std.testing.expectEqualStrings(
+        "warning: can MCANA: frame sent to the host 0.002000000000 s past its due time (emulated 0.005000000000 s)\n",
+        out.buffered(),
+    );
+    out.end = 0;
+    // Still late a second after the first warning: summary.
+    log.record(.{ .direction = .tx, .lateness_ps = 1_000_000_000, .now_ps = 7_000_000_000 }, .fromNanoseconds(1200 * ms));
+    try std.testing.expectEqualStrings(
+        "warning: can MCANA: 1 frames sent to the host, 1 host frames delivered past their due time since the last warning (max 0.003000000000 s)\n",
+        out.buffered(),
+    );
+    out.end = 0;
+    log.finish();
+    try std.testing.expectEqualStrings(
+        "warning: can MCANA: 1 frames sent to the host, 0 host frames delivered past their due time since the last warning (max 0.001000000000 s)\n",
+        out.buffered(),
+    );
+    out.end = 0;
+    // A second without late frames: the next one is reported at once.
+    log.record(.{ .direction = .rx, .lateness_ps = 4_000_000, .now_ps = 9_000_000_000 }, .fromNanoseconds(3000 * ms));
+    try std.testing.expectEqualStrings(
+        "warning: can MCANA: host frame delivered 0.000004000000 s past its due time (emulated 0.009000000000 s)\n",
+        out.buffered(),
+    );
+    log.finish();
+    try std.testing.expectEqual(null, log.err);
 }
 
 test "short waits end within tens of microseconds of the deadline" {
