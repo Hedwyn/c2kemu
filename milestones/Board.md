@@ -57,9 +57,12 @@ kanban-plugin: board
 - [ ] [[M6.4 Scenario runner]] #M6
 - [ ] [[M7.5 Block-threaded interpreter]] #M7
 - [ ] [[M7.7 JIT x86-64]] #M7
+- [ ] [[M8.3 Lag reporting]] #M8
+- [ ] [[M8.4 Real-time timing validation]] #M8
 
 ## In progress
 
+- [ ] [[M8.1 Wall clock map and pacing]] #M8
 - [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M3.1 ISA coverage audit]] #M3
 - [ ] [[M3.2 ISA extension]] #M3
@@ -71,6 +74,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M8.2 Timed host CAN traffic]] #M8
 - [x] [[M7.1 Throughput baseline and profiling]] #M7
 - [x] I2C: repeat-mode transmitter sends the data already in DXR/FIFO before a requested stop, and stops at once when stalled for data (EEPROM page writes lost their last byte) #M4
 - [x] I2C: STT set during a transfer is a pending repeated start (EEPROM drivers writing the word address in repeat mode, then switching to read); production bootloader reads its hardware info records from the `eeprom_24xx` plugin #M4

@@ -42,9 +42,10 @@ const default_max_cycles: u64 = 400_000_000;
 /// between chunks (5 ms of emulated time at 200 MHz).
 const slice_cycles: u64 = 1_000_000;
 
-/// Slices of runs paced to real time, between host CAN interface polls
-/// (100 us of emulated time at 200 MHz).
-const paced_slice_cycles: u64 = 20_000;
+/// Slices of runs paced to real time (`accurate` mode), between host CAN
+/// interface polls, without `--real_time_resolution`. In emulated time:
+/// SYSCLK goes from 10 MHz out of reset to 200 MHz.
+const default_paced_slice_ps: u64 = 100_000_000;
 
 /// Signals exported to VCD without `--vcd_signals`: pins, and markers, which
 /// only exist when requested.
@@ -72,6 +73,9 @@ const Options = struct {
     can: ?[]const u8 = null,
     load: ?[]const u8 = null,
     flash_image: ?[]const u8 = null,
+    real_time_mode: ?emu.pacing.Mode = null,
+    real_time_resolution: ?[]const u8 = null,
+    realtime_latency: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -95,7 +99,10 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
     .{ .name = "load", .help = "Other program image loaded after the program, ELF or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
-    .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time" },
+    .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
+    .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
+    .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
+    .{ .name = "realtime_latency", .help = "Runs paced to real time: emulated time kept this far behind the wall clock, e.g. 500us (default: 0)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -133,6 +140,17 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     } else null;
+    const realtime_latency_ps: u64 = if (params.options.realtime_latency) |text| emu.timebase.parseDuration(text) catch {
+        try out.print("invalid --realtime_latency {s}: expected a number with a unit, s, ms, us or ns (e.g. 500us)\n", .{text});
+        try out.flush();
+        return;
+    } else 0;
+    const paced_slice_ps: u64 = if (params.options.real_time_resolution) |text| emu.timebase.parseDuration(text) catch 0 else default_paced_slice_ps;
+    if (paced_slice_ps == 0) {
+        try out.print("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)\n", .{params.options.real_time_resolution.?});
+        try out.flush();
+        return;
+    }
     const max_cycles: ?u64 = if (params.options.max_cycles) |count|
         (if (count == 0) null else count)
     else if (max_time_ps == null and params.options.can == null) default_max_cycles else null;
@@ -194,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
     if (params.options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(arena, &periph, spec) catch |err| {
+            const bridge = openCanBridge(arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
                 try out.print("--can {s}: {s}\n", .{ spec, switch (err) {
                     error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
                     error.UnknownModule => "unknown module, expected MCANA or MCANB",
@@ -208,6 +226,13 @@ pub fn main(init: std.process.Init) !void {
             };
             try bridges.append(arena, bridge);
         }
+    }
+    const real_time_mode: emu.pacing.Mode = params.options.real_time_mode orelse
+        if (bridges.items.len != 0) .accurate else .fast;
+    switch (real_time_mode) {
+        .fast => if (bridges.items.len != 0) try out.print("warning: real-time mode fast with --can: the emulator and the host run on unrelated clocks\n", .{}),
+        .lazy => {},
+        .accurate => if (params.options.real_time_mode == null) try out.print("real-time mode: accurate (host CAN interface attached)\n", .{}),
     }
     if (params.options.flash_image) |path| {
         if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20))) |bytes| {
@@ -380,11 +405,20 @@ pub fn main(init: std.process.Init) !void {
         .reset_controller = &periph.reset_controller,
         .mem = &mem,
         .can_bridges = bridges.items,
-        .pacer = if (bridges.items.len != 0) &pacer else null,
+        .pacer = if (real_time_mode != .fast) &pacer else null,
+        .real_time_mode = real_time_mode,
+        .paced_slice_ps = paced_slice_ps,
+    };
+    if (real_time_mode != .fast) for (bridges.items) |bridge| {
+        bridge.node.timing = .{
+            .pacer = &pacer,
+            .mode = real_time_mode,
+            .tx_delay_ps = if (real_time_mode == .accurate) paced_slice_ps else 0,
+        };
     };
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
-    pacer = .start(io, time.nowPs());
+    pacer = .start(io, time.nowPs(), realtime_latency_ps);
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
@@ -418,7 +452,9 @@ pub fn main(init: std.process.Init) !void {
     }
     for (bridges.items) |bridge| try bridge.writeReport(out);
     if (run.pacer) |p| {
-        try out.print("real time: ", .{});
+        try out.print("real time ({t}, slices of ", .{real_time_mode});
+        try emu.timebase.formatSeconds(run.paced_slice_ps, out);
+        try out.print("): ", .{});
         try p.writeReport(time.nowPs(), out);
         try out.print("\n", .{});
         if (p.late_slices != 0) {
@@ -458,8 +494,11 @@ const Run = struct {
     /// Told when host CAN frames are queued between slices.
     mem: *emu.memory.Memory,
     can_bridges: []const *CanBridge,
-    /// Set when the run is paced to real time.
+    /// Set when the run follows the wall clock (real-time mode not `fast`).
     pacer: ?*emu.pacing.Pacer,
+    real_time_mode: emu.pacing.Mode,
+    /// Slice length of runs following the wall clock, in emulated time.
+    paced_slice_ps: u64,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -474,7 +513,6 @@ const Run = struct {
     /// between slices.
     fn slices(self: Run, limits: Limits) !emu.probes.StopReason {
         const cpu = self.cpu;
-        const cycles_per_slice = if (self.pacer != null) paced_slice_cycles else slice_cycles;
         var fd_warned = false;
         const reason: emu.probes.StopReason = while (true) {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
@@ -482,19 +520,19 @@ const Run = struct {
             if (interrupt_requested.load(.monotonic)) break .interrupted;
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
-            var slice_end = cpu.cycles +| cycles_per_slice;
+            var slice_end = cpu.cycles +| slice_cycles;
+            if (self.pacer != null) slice_end = @min(slice_end, self.time.cycleAt(self.time.nowPs() + self.paced_slice_ps));
             if (limits.cycles) |max| slice_end = @min(slice_end, max);
             // Exact unless SYSCLK changes within the slice: the time limit is
             // then checked again after it.
             if (limits.time_ps) |max| slice_end = @min(slice_end, self.time.cycleAt(max));
             if (self.resets.nextPs()) |reset_ps| slice_end = @min(slice_end, self.time.cycleAt(reset_ps));
-            const event = if (self.markers) |markers|
-                try markers.run(cpu, slice_end, limits.stop_at)
-            else if (limits.stop_at) |target|
-                try cpu.runUntil(target, slice_end)
-            else
-                try cpu.run(slice_end);
-            if (self.pacer) |pacer| try pacer.pace(self.time.nowPs());
+            // Host frames due within the slice have arrived once the wall
+            // clock reaches its end: they are read before it runs.
+            if (self.pacer) |pacer| switch (self.real_time_mode) {
+                .accurate => try pacer.pace(self.time.psAt(slice_end)),
+                else => pacer.refresh(),
+            };
             for (self.can_bridges) |bridge| {
                 if (try bridge.node.poll(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }) != 0) self.mem.requestSync();
                 if (bridge.node.err) |err| return err;
@@ -503,6 +541,12 @@ const Run = struct {
                     try self.out.print("can {s}: FD frames are not forwarded to {s}\n", .{ bridge.bus.name, bridge.interface });
                 }
             }
+            const event = if (self.markers) |markers|
+                try markers.run(cpu, slice_end, limits.stop_at)
+            else if (limits.stop_at) |target|
+                try cpu.runUntil(target, slice_end)
+            else
+                try cpu.run(slice_end);
             if (self.pin_log) |log| try log.flush();
             for (self.bus_logs) |log| try log.flush();
             try self.flushBackends();
@@ -548,11 +592,23 @@ const CanBridge = struct {
         if (stats.unacked != 0) try out.print(", {d} unacknowledged", .{stats.unacked});
         if (stats.fd_dropped != 0) try out.print(", {d} FD frames not forwarded", .{stats.fd_dropped});
         try out.print("\n", .{});
+        try writeLateness(out, "host frames delivered late, emulation ahead of the wall clock", stats.run_ahead, stats.max_run_ahead_ps);
+        try writeLateness(out, "host frames read past their due time", stats.late_rx, stats.max_late_rx_ps);
+        try writeLateness(out, "frames sent to the host past their due time", stats.late_tx, stats.max_late_tx_ps);
+    }
+
+    /// `<count> <what> (max <lateness>)`, nothing when `count` is 0.
+    fn writeLateness(out: *Io.Writer, what: []const u8, count: u64, max_ps: u64) !void {
+        if (count == 0) return;
+        try out.print("  {d} {s} (max ", .{ count, what });
+        try emu.timebase.formatSeconds(max_ps, out);
+        try out.print(")\n", .{});
     }
 };
 
 /// Opens the bridge of `spec`, `<module>:<interface>`.
-fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8) !*CanBridge {
+/// `timestamps`: host frames stamped with their kernel receive time.
+fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
@@ -568,7 +624,7 @@ fn openCanBridge(arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals,
     bridge.* = .{
         .bus = .init(if (controller.instance == .a) "MCANA" else "MCANB", .{}),
         .interface = interface,
-        .socket = try .open(interface),
+        .socket = try .open(interface, timestamps),
         .node = undefined,
     };
     bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));

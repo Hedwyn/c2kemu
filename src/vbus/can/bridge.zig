@@ -2,17 +2,24 @@
 //! host (SocketCAN `vcan0`, a USB adapter), so that firmware talks to real
 //! tools and ECUs.
 //!
-//! Frames from the virtual bus are sent to the host at the end of their
-//! transmission. Host frames are picked up by `poll`, called by the run loop
-//! between CPU slices, and delivered to the other nodes at the emulated time of
-//! the poll: host traffic runs on wall-clock time, so the run must be paced to
-//! real time for both sides to agree on timing.
+//! Host traffic runs on wall-clock time. With `timing` set (real-time modes
+//! `lazy` and `accurate`), frames are converted between the two clock domains
+//! through the wall clock map of the pacer:
+//! * host frames, read by `poll` between CPU slices, are due at the emulated
+//!   time of their kernel receive timestamp: queued until then, the bus
+//!   delivering them at that exact time (`Bus.scheduleDelivery`), or delivered
+//!   at once when already past;
+//! * frames from the virtual bus are due on the wall clock at their emulated
+//!   end of frame (plus `tx_delay_ps`): the whole emulation freezes until then,
+//!   so that it never runs ahead of a frame already sent to the outside world.
+//! Without `timing` (`fast`), host frames are delivered at the emulated time of
+//! the poll that reads them, and frames are sent as soon as they end.
 //!
 //! Host frames already went over the host bus, bandwidth included: they are
-//! delivered at once (`Bus.deliver`), never queued behind virtual bus time.
-//! Otherwise, an emulator running behind real time would compress host traffic
-//! into less emulated time than the virtual bus needs to carry it, and lose
-//! frames that the host bus carried fine.
+//! delivered outside arbitration (`Bus.deliver`), never queued behind virtual
+//! bus time. Otherwise, an emulator running behind real time would compress host
+//! traffic into less emulated time than the virtual bus needs to carry it, and
+//! lose frames that the host bus carried fine.
 //!
 //! Host frames were already acknowledged on the host bus: each one is delivered
 //! once, acknowledged or not. The host interface carries classic frames only;
@@ -22,9 +29,19 @@
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const Io = std.Io;
 const can = @import("bus.zig");
+const pacing = @import("../../pacing.zig");
 
 const Frame = can.Frame;
+
+/// Frame read from the host interface.
+pub const Received = struct {
+    frame: Frame,
+    /// Kernel receive time (CLOCK_REALTIME), null when the interface does not
+    /// stamp frames.
+    timestamp: ?Io.Timestamp = null,
+};
 
 /// Type-erased host CAN interface.
 pub const Host = struct {
@@ -36,11 +53,11 @@ pub const Host = struct {
         send_handler: *const fn (ctx: *anyopaque, frame: *const Frame) anyerror!void,
         /// Next frame received by the host interface, null when none is
         /// waiting. Never blocks.
-        receive_handler: *const fn (ctx: *anyopaque) anyerror!?Frame,
+        receive_handler: *const fn (ctx: *anyopaque) anyerror!?Received,
     };
 
     /// Wraps `ptr`, whose type provides public `send(*T, *const Frame) !void`
-    /// and `receive(*T) !?Frame`.
+    /// and `receive(*T) !?Received`.
     pub fn of(comptime T: type, ptr: *T) Host {
         const gen = struct {
             fn sendFn(ctx: *anyopaque, frame: *const Frame) anyerror!void {
@@ -48,7 +65,7 @@ pub const Host = struct {
                 return self.send(frame);
             }
 
-            fn receiveFn(ctx: *anyopaque) anyerror!?Frame {
+            fn receiveFn(ctx: *anyopaque) anyerror!?Received {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 return self.receive();
             }
@@ -59,14 +76,39 @@ pub const Host = struct {
     }
 };
 
+/// Conversion of host frames between the wall clock and emulated time.
+pub const Timing = struct {
+    pacer: *pacing.Pacer,
+    /// `lazy` or `accurate`: tells host frames read past their due time apart,
+    /// run-ahead (`lazy`) or lag (`accurate`).
+    mode: pacing.Mode,
+    /// Added to the end of frame of frames sent to the host. In `accurate`
+    /// mode, one slice: emulated time runs up to one slice behind the map, so
+    /// the end of frame itself is always past on the wall clock.
+    tx_delay_ps: u64 = 0,
+};
+
 pub const HostBridge = struct {
     host: Host,
+    /// Null: host frames delivered at the poll reading them, frames sent at
+    /// once (real-time mode `fast`).
+    timing: ?Timing = null,
     /// Virtual bus and node of the bridge on it, set by `attach`.
     bus: ?*can.Bus = null,
     id: can.NodeId = 0,
+    gpa: std.mem.Allocator = undefined,
+    /// Host frames waiting for their due time, by due time from `rx_head` on.
+    rx_queue: std.ArrayList(Pending) = .empty,
+    rx_head: usize = 0,
     stats: Stats = .{},
-    /// First host send error. Frames are no longer forwarded afterwards.
+    /// First host send error, or wait canceled. Frames are no longer
+    /// forwarded afterwards.
     err: ?anyerror = null,
+
+    const Pending = struct {
+        due_ps: u64,
+        frame: Frame,
+    };
 
     pub const Stats = struct {
         /// Virtual bus frames sent to the host.
@@ -77,30 +119,103 @@ pub const HostBridge = struct {
         fd_dropped: u64 = 0,
         /// Host frames nobody acknowledged on the virtual bus.
         unacked: u64 = 0,
+        /// `lazy`: host frames read after emulated time ran past their due
+        /// time, delivered at once, and the largest lateness.
+        run_ahead: u64 = 0,
+        max_run_ahead_ps: u64 = 0,
+        /// `accurate`: host frames read past their due time (lag), delivered
+        /// at once, and the largest lateness.
+        late_rx: u64 = 0,
+        max_late_rx_ps: u64 = 0,
+        /// Frames sent to the host after their due time on the wall clock, and
+        /// the largest lateness.
+        late_tx: u64 = 0,
+        max_late_tx_ps: u64 = 0,
     };
 
     pub fn init(host: Host) HostBridge {
         return .{ .host = host };
     }
 
+    pub fn deinit(self: *HostBridge) void {
+        self.rx_queue.deinit(self.gpa);
+    }
+
     /// Attaches the bridge to `bus`. The bridge must not move afterwards.
     pub fn attach(self: *HostBridge, gpa: std.mem.Allocator, bus: *can.Bus) !void {
         self.id = try bus.attach(gpa, .of(HostBridge, self));
         self.bus = bus;
+        self.gpa = gpa;
     }
 
-    /// Delivers every frame the host received since the last poll to the
-    /// other nodes of the bus, at `now`. Returns the number of frames
-    /// delivered: when non-zero, devices on the bus must be synchronized.
+    /// Reads every frame the host received since the last poll, at `now`:
+    /// delivered to the other nodes of the bus, or queued until their due
+    /// time. Returns the number of frames read: when non-zero, devices on the
+    /// bus must be synchronized.
     pub fn poll(self: *HostBridge, now: can.Time) !usize {
-        const bus = self.bus.?;
         var count: usize = 0;
-        while (try self.host.vtable.receive_handler(self.host.ctx)) |frame| {
-            if (!bus.deliver(now, self.id, &frame)) self.stats.unacked += 1;
-            self.stats.from_host += 1;
-            count += 1;
+        while (try self.host.vtable.receive_handler(self.host.ctx)) |received| : (count += 1) {
+            const timing = self.timing orelse {
+                self.deliver(now, &received.frame);
+                continue;
+            };
+            const timestamp = received.timestamp orelse {
+                self.deliver(now, &received.frame);
+                continue;
+            };
+            const due_ps = timing.pacer.clock.virtualAtRealtime(timestamp);
+            if (due_ps > now.ps) {
+                try self.enqueue(due_ps, &received.frame);
+                continue;
+            }
+            const lateness_ps = now.ps - due_ps;
+            if (lateness_ps != 0) switch (timing.mode) {
+                .lazy => {
+                    self.stats.run_ahead += 1;
+                    self.stats.max_run_ahead_ps = @max(self.stats.max_run_ahead_ps, lateness_ps);
+                },
+                else => {
+                    self.stats.late_rx += 1;
+                    self.stats.max_late_rx_ps = @max(self.stats.max_late_rx_ps, lateness_ps);
+                },
+            };
+            self.deliver(now, &received.frame);
         }
         return count;
+    }
+
+    /// Host frames queued, waiting for their due time.
+    pub fn queuedLen(self: *const HostBridge) usize {
+        return self.rx_queue.items.len - self.rx_head;
+    }
+
+    fn enqueue(self: *HostBridge, due_ps: u64, frame: *const Frame) !void {
+        try self.rx_queue.append(self.gpa, .{ .due_ps = due_ps, .frame = frame.* });
+        // Receive timestamps only go back on a wall clock step.
+        const items = self.rx_queue.items;
+        var i = items.len - 1;
+        while (i > self.rx_head and items[i - 1].due_ps > due_ps) : (i -= 1) std.mem.swap(Pending, &items[i - 1], &items[i]);
+        self.bus.?.scheduleDelivery(due_ps);
+    }
+
+    fn deliver(self: *HostBridge, now: can.Time, frame: *const Frame) void {
+        if (!self.bus.?.deliver(now, self.id, frame)) self.stats.unacked += 1;
+        self.stats.from_host += 1;
+    }
+
+    /// Delivers the queued host frames due by `now`.
+    pub fn onDeliveryDue(self: *HostBridge, now: can.Time) void {
+        while (self.rx_head < self.rx_queue.items.len) {
+            const pending = self.rx_queue.items[self.rx_head];
+            if (pending.due_ps > now.ps) {
+                self.bus.?.scheduleDelivery(pending.due_ps);
+                return;
+            }
+            self.rx_head += 1;
+            self.deliver(now, &pending.frame);
+        }
+        self.rx_queue.clearRetainingCapacity();
+        self.rx_head = 0;
     }
 
     /// Host frames are delivered by `poll`, never through arbitration.
@@ -112,12 +227,22 @@ pub const HostBridge = struct {
         unreachable;
     }
 
-    pub fn onRx(self: *HostBridge, _: can.Time, frame: *const Frame) void {
+    pub fn onRx(self: *HostBridge, now: can.Time, frame: *const Frame) void {
         if (frame.fd) {
             self.stats.fd_dropped += 1;
             return;
         }
         if (self.err != null) return;
+        if (self.timing) |timing| {
+            const lateness_ps = timing.pacer.waitForPs(now.ps + timing.tx_delay_ps) catch |err| {
+                self.err = err;
+                return;
+            };
+            if (lateness_ps != 0) {
+                self.stats.late_tx += 1;
+                self.stats.max_late_tx_ps = @max(self.stats.max_late_tx_ps, lateness_ps);
+            }
+        }
         self.host.vtable.send_handler(self.host.ctx, frame) catch |err| {
             self.err = err;
             return;
@@ -131,18 +256,31 @@ const testing = std.testing;
 /// Host interface recording what it is sent and receiving from a list.
 const TestHost = struct {
     incoming: []const Frame = &.{},
+    /// Receive timestamps of `incoming` (CLOCK_REALTIME), in nanoseconds;
+    /// frames are not stamped when empty.
+    stamps_ns: []const i96 = &.{},
+    /// Records the wall time of each send when set.
+    io: ?Io = null,
     sent: [8]Frame = undefined,
+    sent_at: [8]Io.Timestamp = undefined,
     sent_len: usize = 0,
 
     pub fn send(self: *TestHost, frame: *const Frame) !void {
         self.sent[self.sent_len] = frame.*;
+        if (self.io) |io| self.sent_at[self.sent_len] = .now(io, .awake);
         self.sent_len += 1;
     }
 
-    pub fn receive(self: *TestHost) !?Frame {
+    pub fn receive(self: *TestHost) !?Received {
         if (self.incoming.len == 0) return null;
         defer self.incoming = self.incoming[1..];
-        return self.incoming[0];
+        defer if (self.stamps_ns.len != 0) {
+            self.stamps_ns = self.stamps_ns[1..];
+        };
+        return .{
+            .frame = self.incoming[0],
+            .timestamp = if (self.stamps_ns.len != 0) .fromNanoseconds(self.stamps_ns[0]) else null,
+        };
     }
 };
 
@@ -264,4 +402,179 @@ test "FD frames not forwarded, unacknowledged host frames delivered to nobody" {
     bus.advance(.{ .cycle = 0, .ps = 3_000_000_000 });
     try testing.expectEqual(1, bridge.stats.fd_dropped);
     try testing.expectEqual(0, host.sent_len);
+}
+
+/// Pacer whose wall clock map is anchored at monotonic time `anchor_wall`
+/// (emulated time 0), CLOCK_REALTIME equal to CLOCK_MONOTONIC: host frames
+/// stamped `t` ns are due at `t - anchor_wall` ns of emulated time.
+fn testPacer(anchor_wall: Io.Timestamp) pacing.Pacer {
+    return .{ .io = testing.io, .clock = .{ .anchor_wall = anchor_wall, .anchor_ps = 0 } };
+}
+
+test "timed RX: host frames delivered at the emulated time of their receive timestamps" {
+    for ([_]pacing.Mode{ .lazy, .accurate }) |mode| {
+        var bus: can.Bus = .init("MCANA", .{});
+        defer bus.deinit(testing.allocator);
+        var pacer = testPacer(.zero);
+        const incoming = [_]Frame{ .classic(0x100, false, &.{1}), .classic(0x101, false, &.{2}), .classic(0x102, false, &.{3}) };
+        // 1 ms, 1 ms + 1 us, 1 ms + 3 us: a burst read at a single poll.
+        var host: TestHost = .{ .incoming = &incoming, .stamps_ns = &.{ 1_000_000, 1_001_000, 1_003_000 } };
+        var bridge: HostBridge = .init(.of(TestHost, &host));
+        bridge.timing = .{ .pacer = &pacer, .mode = mode };
+        defer bridge.deinit();
+        var counter: CountingNode = .{};
+        try bridge.attach(testing.allocator, &bus);
+        _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+        try testing.expectEqual(3, try bridge.poll(.{ .cycle = 0, .ps = 900_000_000 }));
+        try testing.expectEqual(0, counter.received);
+        try testing.expectEqual(3, bridge.queuedLen());
+        try testing.expectEqual(1_000_000_000, bus.nextDeliveryPs());
+
+        bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+        try testing.expectEqual(1, counter.received);
+        try testing.expectEqual(1_000_000_000, counter.last_ps);
+        try testing.expectEqual(1_001_000_000, bus.nextDeliveryPs());
+        bus.advance(.{ .cycle = 0, .ps = 1_002_000_000 });
+        try testing.expectEqual(2, counter.received);
+        try testing.expectEqual(1_001_000_000, counter.last_ps);
+        bus.advance(.{ .cycle = 0, .ps = 5_000_000_000 });
+        try testing.expectEqual(3, counter.received);
+        try testing.expectEqual(1_003_000_000, counter.last_ps);
+        try testing.expectEqual(null, bus.nextDeliveryPs());
+        try testing.expectEqual(0, bridge.queuedLen());
+        try testing.expectEqual(3, bridge.stats.from_host);
+        try testing.expectEqual(0, bridge.stats.run_ahead + bridge.stats.late_rx);
+    }
+}
+
+test "timed RX: frames already past due delivered at once, run-ahead (lazy) or lag (accurate)" {
+    for ([_]pacing.Mode{ .lazy, .accurate }) |mode| {
+        var bus: can.Bus = .init("MCANA", .{});
+        defer bus.deinit(testing.allocator);
+        var pacer = testPacer(.zero);
+        const incoming = [_]Frame{ .classic(0x100, false, &.{1}), .classic(0x101, false, &.{2}), .classic(0x102, false, &.{3}) };
+        var host: TestHost = .{ .incoming = &incoming, .stamps_ns = &.{ 1_000_000, 2_000_000, 7_000_000 } };
+        var bridge: HostBridge = .init(.of(TestHost, &host));
+        bridge.timing = .{ .pacer = &pacer, .mode = mode };
+        defer bridge.deinit();
+        var counter: CountingNode = .{};
+        try bridge.attach(testing.allocator, &bus);
+        _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+        try testing.expectEqual(3, try bridge.poll(.{ .cycle = 0, .ps = 5_000_000_000 }));
+        try testing.expectEqual(2, counter.received);
+        try testing.expectEqual(5_000_000_000, counter.last_ps);
+        try testing.expectEqual(1, bridge.queuedLen());
+        const stats = bridge.stats;
+        if (mode == .lazy) {
+            try testing.expectEqual(2, stats.run_ahead);
+            try testing.expectEqual(4_000_000_000, stats.max_run_ahead_ps);
+            try testing.expectEqual(0, stats.late_rx);
+        } else {
+            try testing.expectEqual(2, stats.late_rx);
+            try testing.expectEqual(4_000_000_000, stats.max_late_rx_ps);
+            try testing.expectEqual(0, stats.run_ahead);
+        }
+    }
+}
+
+test "timed RX: queued frames kept in due time order" {
+    var bus: can.Bus = .init("MCANA", .{});
+    defer bus.deinit(testing.allocator);
+    var pacer = testPacer(.zero);
+    const incoming = [_]Frame{ .classic(0x100, false, &.{}), .classic(0x101, false, &.{}), .classic(0x102, false, &.{}) };
+    // Second stamp before the first: wall clock stepped back.
+    var host: TestHost = .{ .incoming = &incoming, .stamps_ns = &.{ 3_000_000, 2_000_000, 4_000_000 } };
+    var bridge: HostBridge = .init(.of(TestHost, &host));
+    bridge.timing = .{ .pacer = &pacer, .mode = .accurate };
+    defer bridge.deinit();
+    var echo: EchoNode = .{};
+    try bridge.attach(testing.allocator, &bus);
+    _ = try bus.attach(testing.allocator, .of(EchoNode, &echo));
+
+    _ = try bridge.poll(.{ .cycle = 0, .ps = 0 });
+    try testing.expectEqual(2_000_000_000, bus.nextDeliveryPs());
+    bus.advance(.{ .cycle = 0, .ps = 3_500_000_000 });
+    try testing.expectEqual(2, echo.received_len);
+    try testing.expectEqualSlices(u64, &.{ 2_000_000_000, 3_000_000_000 }, echo.received_ps[0..2]);
+}
+
+test "fast: stamped host frames delivered at the poll time" {
+    var bus: can.Bus = .init("MCANA", .{});
+    defer bus.deinit(testing.allocator);
+    const incoming = [_]Frame{.classic(0x100, false, &.{1})};
+    var host: TestHost = .{ .incoming = &incoming, .stamps_ns = &.{9_000_000} };
+    var bridge: HostBridge = .init(.of(TestHost, &host));
+    defer bridge.deinit();
+    var counter: CountingNode = .{};
+    try bridge.attach(testing.allocator, &bus);
+    _ = try bus.attach(testing.allocator, .of(CountingNode, &counter));
+
+    _ = try bridge.poll(.{ .cycle = 0, .ps = 1_000_000 });
+    try testing.expectEqual(1, counter.received);
+    try testing.expectEqual(1_000_000, counter.last_ps);
+    try testing.expectEqual(null, bus.nextDeliveryPs());
+}
+
+/// Bus with a bridge (timing from `pacer`, sending to `host`) and a node
+/// sending one frame at emulated time 0.
+const TxBench = struct {
+    bus: can.Bus,
+    bridge: HostBridge,
+    sender: EchoNode,
+
+    fn init(self: *TxBench, host: *TestHost, timing: Timing) !void {
+        self.* = .{ .bus = .init("MCANA", .{}), .bridge = .init(.of(TestHost, host)), .sender = .{} };
+        self.bridge.timing = timing;
+        try self.bridge.attach(testing.allocator, &self.bus);
+        _ = try self.bus.attach(testing.allocator, .of(EchoNode, &self.sender));
+        self.sender.pending = .classic(0x200, false, &.{ 1, 2 });
+    }
+
+    fn deinit(self: *TxBench) void {
+        self.bridge.deinit();
+        self.bus.deinit(testing.allocator);
+    }
+
+    /// End of frame of the frame sent.
+    fn endPs(self: *const TxBench) u64 {
+        return self.bus.frameDurationPs(&self.sender.pending.?);
+    }
+};
+
+test "timed TX: sending freezes until the end of frame (+ tx delay) on the wall clock" {
+    const io = testing.io;
+    for ([_]u64{ 0, 2_000_000_000 }) |tx_delay_ps| {
+        // Emulated time 0 is 2 ms ahead.
+        var pacer = testPacer(Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(2)));
+        var host: TestHost = .{ .io = io };
+        var bench: TxBench = undefined;
+        try bench.init(&host, .{ .pacer = &pacer, .mode = .accurate, .tx_delay_ps = tx_delay_ps });
+        defer bench.deinit();
+        const due = pacer.clock.wallAt(bench.endPs() + tx_delay_ps);
+
+        bench.bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+        try testing.expectEqual(1, host.sent_len);
+        try testing.expect(host.sent_at[0].nanoseconds >= due.nanoseconds);
+        try testing.expectEqual(1, pacer.wait_count);
+        try testing.expectEqual(0, bench.bridge.stats.late_tx);
+        try testing.expectEqual(1, bench.bridge.stats.to_host);
+    }
+}
+
+test "timed TX: frames past due on the wall clock sent at once, counted late" {
+    const io = testing.io;
+    // Emulated time 0 was 1 s ago.
+    var pacer = testPacer(Io.Timestamp.now(io, .awake).subDuration(.fromSeconds(1)));
+    var host: TestHost = .{};
+    var bench: TxBench = undefined;
+    try bench.init(&host, .{ .pacer = &pacer, .mode = .lazy });
+    defer bench.deinit();
+
+    bench.bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+    try testing.expectEqual(1, host.sent_len);
+    try testing.expectEqual(0, pacer.wait_count);
+    try testing.expectEqual(1, bench.bridge.stats.late_tx);
+    try testing.expect(bench.bridge.stats.max_late_tx_ps > 900_000_000_000);
 }

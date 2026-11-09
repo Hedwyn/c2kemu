@@ -280,15 +280,36 @@ zig build -Doptimize=ReleaseFast
 cansend vcan0 12345678#DEADBEEF     # candump vcan0 shows the echo, 12345679#DEADBEEF
 ```
 
-The virtual bus runs at 500 kbit/s. Host frames enter the virtual bus at the
-emulated time they are picked up, and are polled every 100 us of emulated time.
-Classic frames only: FD frames of the virtual bus are not forwarded.
+The virtual bus runs at 500 kbit/s. Classic frames only: FD frames of the
+virtual bus are not forwarded.
 
-Host traffic runs on wall-clock time, so the run is paced to real time: emulated
-time never gets ahead of the wall clock. When the emulator is slower than real
-time, emulated time falls behind; the drift and the number of late slices are
-printed after the run. Without `--max_cycles` / `--max_time`, the run lasts
-until Ctrl-C.
+Host traffic runs on wall-clock time. `--real_time_mode` sets how emulated time
+follows it:
+
+* `accurate` (default with `--can`): before each slice of emulated time
+  (`--real_time_resolution`, default `100us`), the emulator waits until the wall
+  clock reaches the end of the slice, then polls the host and runs the slice.
+  Emulated time stays within one slice behind the wall clock, plus an optional
+  latency budget (`--realtime_latency`, default 0). Host frames enter the
+  virtual bus at the emulated time of their kernel receive timestamp; frames
+  sent to the host leave one slice after their end of frame (the emulation
+  freezes until then), so a host round trip takes one slice more than on
+  hardware.
+* `lazy`: the emulator runs as fast as it can, and freezes only until frames it
+  sends to the host are due on the wall clock (end of frame). It reads the host
+  every `--real_time_resolution` of emulated time. Host frames are
+  timed as in `accurate` mode while the emulator is behind the wall clock;
+  ahead of it, they are delivered as soon as they are read, late by how far it
+  ran ahead (reported after the run). Suited to firmware mostly sending.
+* `fast` (default without `--can`): no pacing, the emulator runs as fast as it
+  can. Host frames enter the virtual bus when they are read (every million
+  cycles, 5 ms at 200 MHz), frames are sent as soon as they end. With `--can`, the
+  emulator and the host run on unrelated clocks (warning printed).
+
+When the emulator is slower than real time, emulated time falls behind; the
+drift, the number of late slices and the real-time load (share of wall-clock
+time not spent waiting: the headroom left to keep up) are printed after the run.
+Without `--max_cycles` / `--max_time`, a run with `--can` lasts until Ctrl-C.
 
 ## Plugins
 

@@ -439,6 +439,7 @@ pub const Controller = struct {
             // Arbitrations are decided once time is past them.
             const bus_ps = bus.nextEventPs() orelse if (bus.nextStartPs()) |start_ps| start_ps + 1 else null;
             if (bus_ps) |ps| next_ps = ps;
+            if (bus.nextDeliveryPs()) |ps| next_ps = @min(next_ps orelse ps, ps);
         }
         if (self.recovery_end_ps) |ps| next_ps = @min(next_ps orelse ps, ps);
         if (self.timeoutExpiryPs()) |ps| next_ps = @min(next_ps orelse ps, ps);

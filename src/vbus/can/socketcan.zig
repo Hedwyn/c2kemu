@@ -7,12 +7,19 @@
 const std = @import("std");
 const socketcan = @import("socketcan");
 const Frame = @import("frame.zig").Frame;
+const Received = @import("bridge.zig").Received;
 
 pub const SocketCan = struct {
     fd: std.posix.socket_t,
+    /// Frames come with their kernel receive timestamp.
+    timestamps: bool,
 
-    pub fn open(interface: []const u8) !SocketCan {
-        return .{ .fd = try socketcan.openSocketCan(interface, .{}) };
+    /// `timestamps`: stamps received frames with their kernel receive time.
+    pub fn open(interface: []const u8, timestamps: bool) !SocketCan {
+        return .{
+            .fd = try socketcan.openSocketCan(interface, .{ .enable_timestamps = timestamps }),
+            .timestamps = timestamps,
+        };
     }
 
     pub fn close(self: *SocketCan) void {
@@ -26,14 +33,22 @@ pub const SocketCan = struct {
     }
 
     /// `canRecv` blocks: the socket is polled first.
-    pub fn receive(self: *SocketCan) !?Frame {
+    pub fn receive(self: *SocketCan) !?Received {
         while (true) {
             var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             if (try std.posix.poll(&fds, 0) == 0) return null;
+            if (self.timestamps) {
+                const stamped = try socketcan.canRecvTimestamped(self.fd);
+                // Only received when requested at opening.
+                if (stamped.frame.isError()) continue;
+                return .{
+                    .frame = fromHost(&stamped.frame),
+                    .timestamp = .fromNanoseconds(@intCast(stamped.timestamp.ns_since_epoch)),
+                };
+            }
             const host_frame = try socketcan.canRecv(self.fd);
-            // Only received when requested at opening.
             if (host_frame.isError()) continue;
-            return fromHost(&host_frame);
+            return .{ .frame = fromHost(&host_frame) };
         }
     }
 };
