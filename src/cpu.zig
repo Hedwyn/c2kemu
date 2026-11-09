@@ -13,6 +13,14 @@
 //! PAGE0 = 1), C27x object mode (OBJMODE = 0, always decoded as C28x), EALLOW
 //! protection, FPU64 arithmetic.
 //!
+//! `step` runs one instruction through the decode cache. `run` decodes straight-line code once into blocks,
+//! one handler per instruction specialised at compile time for its operation (and addressing mode for the most
+//! frequent ones), and jumps from handler to handler (tail calls where the backend has them). A block ends at
+//! a branch, an RPT without a repeatable instruction after it, RPTB, ESTOP0, a hook, the end of its page, or as
+//! soon as a device state change is due, a device is accessed or decoded code is overwritten: instruction,
+//! cycle and device-access timing are the same as `step`'s. RPTB loops and instructions following an RPT that
+//! was cut off are stepped.
+//!
 //! Hooked functions (`hooks.zig`) are not executed: their handler runs when PC
 //! reaches their entry point.
 //!
@@ -20,6 +28,7 @@
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
+const builtin = @import("builtin");
 const memory = @import("memory.zig");
 const decode_mod = @import("decode.zig");
 const reset_mod = @import("reset.zig");
@@ -143,6 +152,79 @@ const DecodedEntry = struct {
 /// Decode cache size, in entries (direct-mapped on the PC low bits).
 const decode_cache_len = 4096;
 
+/// Block cache size, in entries (direct-mapped on the PC low bits).
+const block_cache_len = 2048;
+/// Instructions of the block cache, shared by all blocks. The cache is flushed when full.
+const block_pool_len = 8192;
+/// Longest block, in instructions.
+const block_max_len = 32;
+
+/// Runs one instruction of a block, then the following ones (see `Cpu.run`).
+/// `now` is the elapsed cycle count at the start of the instruction `ops[0]`.
+const Handler = *const fn (*Cpu, [*]const BlockOp, u64) BlockExit;
+
+/// How a handler calls the next one: a jump where the backend supports it,
+/// else a plain call (the depth is bounded by `block_max_len`).
+const next_call: std.builtin.CallModifier = if (builtin.zig_backend == .stage2_llvm) .always_tail else .auto;
+
+/// What a block returns. A scalar: an error union would be returned through
+/// memory, which tail calls cannot do. The error itself is in `Cpu.block_error`.
+const BlockExit = enum(u2) { none, software_breakpoint, failed };
+
+/// Addressing-mode classes handlers of the hot instructions are specialised for.
+const LocClass = enum {
+    /// Any loc16/loc32 byte, decoded at run time.
+    any,
+    /// `@6bit`
+    direct,
+    /// `*-SP[6bit]`
+    sp_rel,
+    /// `*+XARn[3bit]`
+    xar_offset,
+
+    fn of(loc: u8) LocClass {
+        return switch (loc >> 6) {
+            0b00 => .direct,
+            0b01 => .sp_rel,
+            0b11 => .xar_offset,
+            else => .any,
+        };
+    }
+};
+
+/// How a block op runs its instruction.
+const BlockKind = enum {
+    plain,
+    /// `RPT #imm8` followed in the block by the instruction it repeats: unlike
+    /// `plain`, it does not end the block.
+    repeat_prefix,
+    /// The instruction after `repeat_prefix`: runs all its repetitions.
+    repeated,
+};
+
+/// Instruction of a decoded block, with the handler specialised for its operation.
+const BlockOp = struct {
+    handler: Handler,
+    pc: Address,
+    /// Position in the block.
+    index: u16,
+    instr: Instruction,
+};
+
+/// Entry of the block cache: the block starting at `pc`, valid while the page
+/// holding it still has generation `gen`.
+const BlockEntry = struct {
+    /// `invalid_pc` while empty.
+    pc: u32 = invalid_pc,
+    gen: u32 = 0,
+    /// Index in the pool of the first `BlockOp`.
+    first: u32 = 0,
+    /// Number of ops, 0 when the instruction at `pc` cannot be run in a block.
+    len: u32 = 0,
+
+    const invalid_pc = std.math.maxInt(u32);
+};
+
 pub const Cpu = struct {
     mem: *Memory,
     /// `mem`'s page generations, kept here to save a dereference per instruction.
@@ -202,6 +284,15 @@ pub const Cpu = struct {
     /// Executed instructions, each repetition of an RPT-repeated instruction
     /// included. Kept across device resets, as `cycles`.
     instructions: u64 = 0,
+    /// Decoded blocks of straight-line code, run by `run` through one handler
+    /// per instruction. Valid as `decode_cache` entries are.
+    block_table: [block_cache_len]BlockEntry = @splat(.{}),
+    block_pool: [block_pool_len]BlockOp = undefined,
+    block_pool_used: u32 = 0,
+    /// `cycles` minus `mem.elapsed` while a block runs.
+    clock_delta: u64 = 0,
+    /// The error that ended the last block, when it returned `.failed`.
+    block_error: Error = error.UnknownOpcode,
 
     /// CPU in its reset state (register values from the C28x reference), about
     /// to execute from `entry`.
@@ -237,6 +328,7 @@ pub const Cpu = struct {
         self.hooks = table;
         // Entries record whether their PC is hooked.
         self.decode_cache = @splat(.{});
+        self.flushBlocks();
     }
 
     // Register halves.
@@ -575,6 +667,29 @@ pub const Cpu = struct {
         }
     }
 
+    /// `resolve` for a `loc` of class `class`.
+    inline fn resolveAs(self: *Cpu, comptime class: LocClass, loc: u8, comptime width: Width) Error!Operand {
+        if (class == .any) return self.resolve(loc, width);
+        if (self.st1.amode) return error.UnsupportedAddressingMode;
+        return switch (class) {
+            .any => unreachable,
+            .direct => blk: {
+                if (self.st1.page0) return error.UnsupportedAddressingMode;
+                break :blk .{ .mem = @truncate(@as(u32, self.dp) << 6 | (loc & 0x3F)) };
+            },
+            .sp_rel => .{ .mem = self.sp -% (loc & 0x3F) },
+            .xar_offset => .{ .mem = @truncate(self.xar[loc & 7] +% ((loc >> 3) & 7)) },
+        };
+    }
+
+    inline fn readLoc16As(self: *Cpu, comptime class: LocClass, loc: u8) Error!u16 {
+        return self.read16(try self.resolveAs(class, loc, .w16));
+    }
+
+    inline fn readLoc32As(self: *Cpu, comptime class: LocClass, loc: u8) Error!u32 {
+        return self.read32(try self.resolveAs(class, loc, .w32));
+    }
+
     inline fn readLoc16(self: *Cpu, loc: u8) Error!u16 {
         return self.read16(try self.resolve(loc, .w16));
     }
@@ -629,36 +744,44 @@ pub const Cpu = struct {
 
     /// Executes `instr` after RPT: all repetitions in this step.
     fn stepRepeated(self: *Cpu, instr: *const Instruction) Error!Event {
+        return self.finish(try self.executeRepeated(null, .any, instr), 0);
+    }
+
+    /// Runs `instr` after RPT: all repetitions, the cycles of which are in the
+    /// outcome. `opcode` is the operation of `instr` when known at compile time.
+    inline fn executeRepeated(self: *Cpu, comptime opcode: ?Op, comptime class: LocClass, instr: *const Instruction) Error!Outcome {
         const count = self.rptc.?;
         self.rptc = null;
         var extra_cycles: u64 = 0;
-        if (instr.op.repeatable()) {
+        if (if (opcode) |o| comptime o.repeatable() else instr.op.repeatable()) {
             // N+1 executions: the first costs the instruction's cycle count,
             // each repetition one more cycle.
             if (count == 0 or !try self.repeatKernel(instr, count)) {
                 for (0..count) |k| {
                     self.rpt_index = @intCast(k);
-                    _ = try self.execute(instr);
+                    _ = try self.executeAs(opcode, class, instr);
                 }
             }
             self.rpt_index = count;
             extra_cycles = count;
             self.instructions += count;
         }
-        const outcome = try self.execute(instr);
+        var outcome = try self.executeAs(opcode, class, instr);
         self.rpt_index = 0;
-        return self.finish(outcome, extra_cycles);
+        outcome.cycles += @intCast(extra_cycles);
+        return outcome;
+    }
+
+    /// `execute`, specialised when the operation is known at compile time.
+    inline fn executeAs(self: *Cpu, comptime opcode: ?Op, comptime class: LocClass, i: *const Instruction) Error!Outcome {
+        const o = opcode orelse return self.execute(i);
+        return if (comptime isHot(o)) self.executeHotOp(o, class, i) else self.executeRestOp(o, i);
     }
 
     /// Decode cache miss: fills `entry` with the instruction at `pc`.
     fn decode(self: *Cpu, entry: *DecodedEntry, pc: Address) Error!void {
         @branchHint(.unlikely);
-        const words = try self.mem.fetch(pc);
-        const hook = if (self.hooks) |table| table.find(pc) else null;
-        const instr: Instruction = if (hook) |index|
-            .{ .op = .hook, .imm = index }
-        else
-            decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return error.UnknownOpcode;
+        const instr = try self.decodeAt(pc);
         // Not cached when it lives outside plain memory, or spans two pages
         // (only the generation of the first is tracked).
         const spans_pages = instr.size == 2 and (pc +% 1) % memory.page_words == 0;
@@ -668,6 +791,14 @@ pub const Cpu = struct {
             .gen = gen orelse 0,
             .instr = instr,
         };
+    }
+
+    /// The instruction at `pc`: a `.hook` one at a hooked address.
+    fn decodeAt(self: *Cpu, pc: Address) Error!Instruction {
+        const words = try self.mem.fetch(pc);
+        const hook = if (self.hooks) |table| table.find(pc) else null;
+        if (hook) |index| return .{ .op = .hook, .imm = index };
+        return decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse error.UnknownOpcode;
     }
 
     /// Whether resolving the loc16/loc32 addressing-mode byte leaves the
@@ -843,10 +974,209 @@ pub const Cpu = struct {
     pub fn run(self: *Cpu, max_cycles: u64) Error!Event {
         self.attention = true;
         while (self.cycles < max_cycles) {
+            // Blocks do not handle repeats (RPT, RPTB): those step.
+            if (!self.attention and self.rptc == null) {
+                if (self.blockAt(self.pc)) |ops| {
+                    const event = try self.runBlock(ops, max_cycles);
+                    if (self.attention or self.mem.device_activity) self.finishSlow();
+                    if (event != .none) return event;
+                    continue;
+                }
+            }
             const event = try @call(.always_inline, stepInline, .{self});
             if (event != .none) return event;
         }
         return .none;
+    }
+
+    // Blocks.
+
+    /// Whether the instruction `opcode` ends a block: it may jump, set up a
+    /// repeat, stop or run host code, so the next instruction is not always the
+    /// following one in memory.
+    fn endsBlock(comptime opcode: Op) bool {
+        return switch (opcode) {
+            .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook => true,
+            else => false,
+        };
+    }
+
+    /// Whether the block ending with `opcode` goes on with the next one without
+    /// returning to `run`: it left no repeat, event or host call to handle there.
+    fn chains(comptime opcode: Op) bool {
+        // Chained plain calls would nest without bound.
+        if (next_call != .always_tail) return false;
+        return switch (opcode) {
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook => false,
+            else => true,
+        };
+    }
+
+    /// Handler running `opcode` in a block. Cycles accumulate in `now` (held in a
+    /// register from one handler to the next); the block ends after a branch or
+    /// when `Memory.exit_at` is reached.
+    fn handlerOf(comptime opcode: Op, comptime kind: BlockKind, comptime class: LocClass) Handler {
+        return &struct {
+            fn run(cpu: *Cpu, ops: [*]const BlockOp, now: u64) BlockExit {
+                const op = &ops[0];
+                // Instruction bodies read the PC, devices the time (the memory's
+                // clock, and the CPU cycle count the time base is made of).
+                cpu.pc = op.pc;
+                cpu.mem.elapsed = now;
+                cpu.cycles = now +% cpu.clock_delta;
+                const outcome = (if (comptime kind == .repeated)
+                    cpu.executeRepeated(opcode, class, &op.instr)
+                else
+                    cpu.executeAs(opcode, class, &op.instr)) catch |err| return cpu.blockFailed(op, now, err);
+                const end = now + outcome.cycles;
+                if (comptime kind != .repeat_prefix and endsBlock(opcode)) {
+                    if (comptime !chains(opcode)) return cpu.blockEnd(outcome.pc, end, op.index + 1, outcome.event);
+                    // Straight on to the block at the target, when it is decoded.
+                    cpu.instructions += op.index + 1;
+                    if (end >= cpu.mem.exit_at) return cpu.blockEnd(outcome.pc, end, 0, .none);
+                    const next = cpu.cachedBlock(outcome.pc) orelse return cpu.blockEnd(outcome.pc, end, 0, .none);
+                    return @call(next_call, next[0].handler, .{ cpu, next, end });
+                }
+                if (end >= cpu.mem.exit_at) return cpu.blockEnd(outcome.pc, end, op.index + 1, .none);
+                return @call(next_call, ops[1].handler, .{ cpu, ops + 1, end });
+            }
+        }.run;
+    }
+
+    /// Handlers by kind and operation. The `.repeat_prefix` and `.repeated`
+    /// ones only exist for the operations they apply to.
+    const handler_table = blk: {
+        @setEvalBranchQuota(1_000_000);
+        const tags = std.meta.tags(Op);
+        const classes = std.meta.tags(LocClass);
+        var table: [std.meta.tags(BlockKind).len][classes.len][tags.len]Handler = undefined;
+        for (tags) |tag| {
+            for (classes) |class| {
+                // Operations without a specialised body share the generic one.
+                const used: LocClass = if (isHot(tag)) class else .any;
+                table[@intFromEnum(BlockKind.plain)][@intFromEnum(class)][@intFromEnum(tag)] = handlerOf(tag, .plain, used);
+                table[@intFromEnum(BlockKind.repeat_prefix)][@intFromEnum(class)][@intFromEnum(tag)] =
+                    if (tag == .rpt_imm8) handlerOf(tag, .repeat_prefix, used) else endHandler;
+                table[@intFromEnum(BlockKind.repeated)][@intFromEnum(class)][@intFromEnum(tag)] =
+                    if (tag.repeatable()) handlerOf(tag, .repeated, used) else endHandler;
+            }
+        }
+        break :blk table;
+    };
+
+    /// Handler of the op closing a block that stops short of a branch.
+    fn endHandler(cpu: *Cpu, ops: [*]const BlockOp, now: u64) BlockExit {
+        return cpu.blockEnd(ops[0].pc, now, ops[0].index, .none);
+    }
+
+    /// Ends the running block: PC and counters brought up to date, devices
+    /// advanced when due. `done` instructions were executed.
+    fn blockEnd(self: *Cpu, pc: Address, now: u64, done: u16, event: Event) BlockExit {
+        self.pc = pc;
+        self.cycles = now +% self.clock_delta;
+        self.instructions += done;
+        self.mem.elapsed = now;
+        self.mem.advance(0);
+        return switch (event) {
+            .none => .none,
+            .software_breakpoint => .software_breakpoint,
+        };
+    }
+
+    /// `op` failed: the instructions before it are accounted for, it is counted
+    /// as `step` does, and PC stays at it.
+    fn blockFailed(self: *Cpu, op: *const BlockOp, now: u64, err: Error) BlockExit {
+        @branchHint(.cold);
+        self.cycles = now +% self.clock_delta;
+        self.instructions += op.index + 1;
+        self.mem.elapsed = now;
+        self.mem.advance(0);
+        self.block_error = err;
+        return .failed;
+    }
+
+    /// The block starting at `pc`, decoded if needed. Null when the
+    /// instruction at `pc` must be stepped.
+    inline fn blockAt(self: *Cpu, pc: Address) ?[*]const BlockOp {
+        const entry = &self.block_table[pc % block_cache_len];
+        if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) self.buildBlock(entry, pc);
+        if (entry.len == 0) return null;
+        return self.block_pool[entry.first..].ptr;
+    }
+
+    /// Like `blockAt`, for a block that is already decoded and valid.
+    inline fn cachedBlock(self: *Cpu, pc: Address) ?[*]const BlockOp {
+        const entry = &self.block_table[pc % block_cache_len];
+        if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words] or entry.len == 0) return null;
+        return self.block_pool[entry.first..].ptr;
+    }
+
+    fn flushBlocks(self: *Cpu) void {
+        self.block_table = @splat(.{});
+        self.block_pool_used = 0;
+    }
+
+    /// Block cache miss: decodes the straight-line code at `pc` up to a branch,
+    /// the end of its page or `block_max_len` instructions into `entry`.
+    fn buildBlock(self: *Cpu, entry: *BlockEntry, pc: Address) void {
+        @branchHint(.unlikely);
+        // Code outside plain memory is not tracked: always stepped.
+        const gen = self.mem.codeGeneration(pc) orelse {
+            entry.* = .{};
+            return;
+        };
+        if (self.block_pool_used + block_max_len + 1 > block_pool_len) self.flushBlocks();
+        const first = self.block_pool_used;
+        const ops = self.block_pool[first..][0 .. block_max_len + 1];
+        var len: u16 = 0;
+        var at = pc;
+        var ended = false;
+        var after_prefix = false;
+        while (len < block_max_len and !ended) {
+            const instr = self.decodeAt(at) catch break;
+            // Only the generation of the first page is tracked.
+            if (instr.size == 2 and (at +% 1) % memory.page_words == 0) break;
+            const kind: BlockKind = if (after_prefix) .repeated else if (self.repeatFollows(at, instr)) .repeat_prefix else .plain;
+            ops[len] = .{ .handler = handler_table[@intFromEnum(kind)][@intFromEnum(LocClass.of(instr.loc))][@intFromEnum(instr.op)], .pc = at, .index = len, .instr = instr };
+            len += 1;
+            after_prefix = kind == .repeat_prefix;
+            ended = kind == .plain and switch (instr.op) {
+                inline else => |opcode| endsBlock(opcode),
+            };
+            at +%= instr.size;
+            if (at % memory.page_words == 0) break;
+        }
+        if (len > 0 and !ended) {
+            ops[len] = .{ .handler = endHandler, .pc = at, .index = len, .instr = .{ .op = .nop } };
+            len += 1;
+        }
+        self.block_pool_used = first + len;
+        entry.* = .{ .pc = pc, .gen = gen, .first = first, .len = len };
+    }
+
+    /// Whether `instr` at `at`, an RPT, is followed in the same page by an
+    /// instruction it can repeat, so that both fit in a block.
+    fn repeatFollows(self: *Cpu, at: Address, instr: Instruction) bool {
+        if (instr.op != .rpt_imm8) return false;
+        const following = at +% 1;
+        if (following % memory.page_words == 0) return false;
+        const next = self.decodeAt(following) catch return false;
+        const spans_pages = next.size == 2 and (following +% 1) % memory.page_words == 0;
+        return !spans_pages and next.op.repeatable();
+    }
+
+    /// Runs the block `ops`, which must be valid, until it ends or `max_cycles`
+    /// is reached.
+    inline fn runBlock(self: *Cpu, ops: [*]const BlockOp, max_cycles: u64) Error!Event {
+        const now = self.mem.elapsed;
+        self.clock_delta = self.cycles -% now;
+        self.mem.exit_at = @min(self.mem.next_change_at, now +| (max_cycles - self.cycles));
+        return switch (ops[0].handler(self, ops, now)) {
+            .none => .none,
+            .software_breakpoint => .software_breakpoint,
+            .failed => self.block_error,
+        };
     }
 
     /// Packed in one register: `execute` and its error union are then returned
@@ -864,18 +1194,42 @@ pub const Cpu = struct {
         return .{ .pc = return_pc, .cycles = @intCast(cycles) };
     }
 
+    /// Whether `executeHotOp` handles `opcode` (the most frequent instructions).
+    fn isHot(comptime opcode: Op) bool {
+        return switch (opcode) {
+            .subb_acc_imm8, .cmpl_acc_loc32, .movb_acc_imm8, .movl_acc_loc32, .movl_loc32_acc, .mov_ax_loc16,
+            .cmpb_ax_imm8, .movb_ax_imm8, .mov_loc16_imm16, .mov_loc16_zero, .tbit_loc16_bit,
+            .movb_loc16_imm8_cond, .movl_xarn_loc32, .movl_loc32_xarn, .movl_xarn_imm22, .movb_xarn_imm8,
+            .movz_arn_loc16, .movl_loc32_p, .addb_sp_imm7, .subb_sp_imm7, .movw_dp_imm16, .lcr_imm22,
+            .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz, .sbf_cond, .rpt_imm8, .nop => true,
+            else => false,
+        };
+    }
+
     /// Handlers of the most frequent instructions, run first by `execute`.
     /// They live apart so that the run loop can inline them and skip the call
     /// into the large `execute`. Null for any other instruction.
     inline fn executeHot(self: *Cpu, i: *const Instruction) Error!?Outcome {
+        @setEvalBranchQuota(100_000);
+        switch (i.op) {
+            inline else => |opcode| {
+                if (comptime !isHot(opcode)) return null;
+                return try self.executeHotOp(opcode, .any, i);
+            },
+        }
+    }
+
+    /// `executeHot` for the hot instruction `opcode`, known at compile time: the
+    /// block handlers (`handlerOf`) get one specialised copy each.
+    inline fn executeHotOp(self: *Cpu, comptime opcode: Op, comptime class: LocClass, i: *const Instruction) Error!Outcome {
         const next: Address = self.pc +% i.size;
         var new_pc = next;
         var cyc: u64 = 1;
 
-        switch (i.op) {
+        switch (opcode) {
             .subb_acc_imm8 => self.acc = self.addSub32(self.acc, i.imm, 0, true),
             .cmpl_acc_loc32 => {
-                const v = try self.readLoc32(i.loc);
+                const v = try self.readLoc32As(class, i.loc);
                 self.compare(@as(i32, @bitCast(self.acc)), @as(i32, @bitCast(v)), self.acc, v);
             },
             .movb_acc_imm8 => {
@@ -883,12 +1237,12 @@ pub const Cpu = struct {
                 self.setNz32(self.acc);
             },
             .movl_acc_loc32 => {
-                self.acc = try self.readLoc32(i.loc);
+                self.acc = try self.readLoc32As(class, i.loc);
                 self.setNz32(self.acc);
             },
-            .movl_loc32_acc => try self.store32(try self.resolve(i.loc, .w32), self.acc),
+            .movl_loc32_acc => try self.store32(try self.resolveAs(class, i.loc, .w32), self.acc),
             .mov_ax_loc16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 self.setAx(i.reg, x);
                 self.setNz16(x);
             },
@@ -901,23 +1255,23 @@ pub const Cpu = struct {
                 self.st0.n = false;
                 self.st0.z = i.imm == 0;
             },
-            .mov_loc16_imm16 => try self.store16(try self.resolve(i.loc, .w16), @truncate(i.imm)),
-            .mov_loc16_zero => try self.store16(try self.resolve(i.loc, .w16), 0),
+            .mov_loc16_imm16 => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(i.imm)),
+            .mov_loc16_zero => try self.store16(try self.resolveAs(class, i.loc, .w16), 0),
             .tbit_loc16_bit => {
-                const v = try self.readLoc16(i.loc);
+                const v = try self.readLoc16As(class, i.loc);
                 self.st0.tc = (v >> @intCast(i.imm)) & 1 != 0;
             },
             .movb_loc16_imm8_cond => {
                 // The addressing mode is applied whether the condition holds or not.
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 if (self.condition(i.cond)) try self.store16(op, @truncate(i.imm));
             },
             // Auxiliary registers.
-            .movl_xarn_loc32 => self.xar[i.reg] = try self.readLoc32(i.loc),
-            .movl_loc32_xarn => try self.store32(try self.resolve(i.loc, .w32), self.xar[i.reg]),
+            .movl_xarn_loc32 => self.xar[i.reg] = try self.readLoc32As(class, i.loc),
+            .movl_loc32_xarn => try self.store32(try self.resolveAs(class, i.loc, .w32), self.xar[i.reg]),
             .movl_xarn_imm22, .movb_xarn_imm8 => self.xar[i.reg] = i.imm,
-            .movz_arn_loc16 => self.xar[i.reg] = try self.readLoc16(i.loc),
-            .movl_loc32_p => try self.store32(try self.resolve(i.loc, .w32), self.p),
+            .movz_arn_loc16 => self.xar[i.reg] = try self.readLoc16As(class, i.loc),
+            .movl_loc32_p => try self.store32(try self.resolveAs(class, i.loc, .w32), self.p),
             // SP, DP.
             .addb_sp_imm7 => self.sp +%= @intCast(i.imm),
             .subb_sp_imm7 => self.sp -%= @intCast(i.imm),
@@ -926,7 +1280,7 @@ pub const Cpu = struct {
                 try self.push16(@truncate(self.rpc));
                 try self.push16(@truncate(self.rpc >> 16));
                 self.rpc = next;
-                new_pc = if (i.op == .lcr_imm22) @truncate(i.imm) else @truncate(self.xar[i.reg]);
+                new_pc = if (opcode == .lcr_imm22) @truncate(i.imm) else @truncate(self.xar[i.reg]);
                 cyc = 4;
             },
             .lretr => {
@@ -940,7 +1294,7 @@ pub const Cpu = struct {
                 const taken = self.condition(i.cond);
                 if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
                 // BF always costs 4 cycles; B costs 7 when taken, 4 otherwise.
-                cyc = if (i.op == .b_cond and taken) 7 else 4;
+                cyc = if (opcode == .b_cond and taken) 7 else 4;
             },
             .sb_cond => {
                 const taken = self.condition(i.cond);
@@ -959,8 +1313,8 @@ pub const Cpu = struct {
                 cyc = 4;
             },
             .rpt_imm8 => self.rptc = @truncate(i.imm),
-            .nop => _ = try self.resolve(i.loc, .w16),
-            else => return null,
+            .nop => _ = try self.resolveAs(class, i.loc, .w16),
+            else => unreachable,
         }
 
         return .{ .pc = new_pc, .cycles = @intCast(cyc) };
@@ -973,12 +1327,23 @@ pub const Cpu = struct {
     /// Executes a decoded instruction located at PC, other than those of `executeHot`. Leaves PC and the cycle
     /// counter untouched: returns the next PC and the cycles spent instead.
     fn executeRest(self: *Cpu, i: *const Instruction) Error!Outcome {
+        @setEvalBranchQuota(100_000);
+        switch (i.op) {
+            inline else => |opcode| {
+                if (comptime isHot(opcode)) unreachable;
+                return self.executeRestOp(opcode, i);
+            },
+        }
+    }
+
+    /// `executeRest` for `opcode`, known at compile time.
+    inline fn executeRestOp(self: *Cpu, comptime opcode: Op, i: *const Instruction) Error!Outcome {
         const next: Address = self.pc +% i.size;
         var new_pc = next;
         var cyc: u64 = 1;
         var event: Event = .none;
 
-        switch (i.op) {
+        switch (opcode) {
             .subb_acc_imm8, .cmpl_acc_loc32, .movb_acc_imm8, .movl_acc_loc32, .movl_loc32_acc, .mov_ax_loc16,
             .cmpb_ax_imm8, .movb_ax_imm8, .mov_loc16_imm16, .mov_loc16_zero, .tbit_loc16_bit,
             .movb_loc16_imm8_cond, .movl_xarn_loc32, .movl_loc32_xarn, .movl_xarn_imm22, .movb_xarn_imm8,
@@ -1040,7 +1405,7 @@ pub const Cpu = struct {
                 const s: u5 = @truncate(self.t());
                 if (s == 0) {
                     self.st0.c = false;
-                } else if (i.op == .lsll_acc_t) {
+                } else if (opcode == .lsll_acc_t) {
                     self.st0.c = (self.acc << (s - 1)) & 0x8000_0000 != 0;
                     self.acc <<= s;
                 } else {
@@ -1101,7 +1466,7 @@ pub const Cpu = struct {
             .sub_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, true),
             .or_acc_loc16, .xor_acc_loc16 => {
                 const x: u32 = try self.readLoc16(i.loc);
-                self.acc = if (i.op == .or_acc_loc16) self.acc | x else self.acc ^ x;
+                self.acc = if (opcode == .or_acc_loc16) self.acc | x else self.acc ^ x;
                 self.setNz32(self.acc);
             },
             .abs_acc => {
@@ -1158,14 +1523,14 @@ pub const Cpu = struct {
 
             // ACC:P.
             .asr64_imm, .asr64_t, .lsl64_imm, .lsl64_t, .lsr64_imm, .lsr64_t => {
-                const s: u6 = switch (i.op) {
+                const s: u6 = switch (opcode) {
                     .asr64_t, .lsl64_t, .lsr64_t => @truncate(self.t()),
                     else => @intCast(i.shift),
                 };
                 const v = self.accP();
                 var result = v;
                 self.st0.c = false;
-                if (s != 0) switch (i.op) {
+                if (s != 0) switch (opcode) {
                     .lsl64_imm, .lsl64_t => {
                         self.st0.c = (v << (s - 1)) & (1 << 63) != 0;
                         result = v << s;
@@ -1250,7 +1615,7 @@ pub const Cpu = struct {
                 // A repeated PREAD/PWRITE walks program memory from XAR7 through a
                 // shadow copy: XAR7 itself is left unchanged.
                 const prog: Address = @truncate(self.xar[7] +% self.rpt_index);
-                if (i.op == .pread) {
+                if (opcode == .pread) {
                     const v = try self.mem.read16(prog);
                     try self.store16(try self.resolve(i.loc, .w16), v);
                 } else {
@@ -1321,7 +1686,7 @@ pub const Cpu = struct {
             .and_ax_loc16, .or_ax_loc16, .xor_ax_loc16 => {
                 const x = try self.readLoc16(i.loc);
                 const v = self.getAx(i.reg);
-                const r = switch (i.op) {
+                const r = switch (opcode) {
                     .and_ax_loc16 => v & x,
                     .or_ax_loc16 => v | x,
                     else => v ^ x,
@@ -1346,7 +1711,7 @@ pub const Cpu = struct {
             },
             .andb_ax_imm8, .orb_ax_imm8 => {
                 const v = self.getAx(i.reg);
-                const r = if (i.op == .andb_ax_imm8) v & @as(u16, @truncate(i.imm)) else v | @as(u16, @truncate(i.imm));
+                const r = if (opcode == .andb_ax_imm8) v & @as(u16, @truncate(i.imm)) else v | @as(u16, @truncate(i.imm));
                 self.setAx(i.reg, r);
                 self.setNz16(r);
             },
@@ -1370,7 +1735,7 @@ pub const Cpu = struct {
             .and_loc16_ax, .or_loc16_ax => {
                 const op = try self.resolve(i.loc, .w16);
                 const x = try self.read16(op);
-                const r = if (i.op == .and_loc16_ax) x & self.getAx(i.reg) else x | self.getAx(i.reg);
+                const r = if (opcode == .and_loc16_ax) x & self.getAx(i.reg) else x | self.getAx(i.reg);
                 try self.write16(op, r);
                 self.setNz16(r);
             },
@@ -1384,7 +1749,7 @@ pub const Cpu = struct {
                 const op = try self.resolve(i.loc, .w16);
                 const x = try self.read16(op);
                 const imm: u16 = @truncate(i.imm);
-                const r = switch (i.op) {
+                const r = switch (opcode) {
                     .and_loc16_imm16 => x & imm,
                     .or_loc16_imm16 => x | imm,
                     else => x ^ imm,
@@ -1429,7 +1794,7 @@ pub const Cpu = struct {
 
             // Status and modes.
             .setc_mode, .clrc_mode => {
-                const set = i.op == .setc_mode;
+                const set = opcode == .setc_mode;
                 const mask: u8 = @truncate(i.imm);
                 var st0: u16 = @bitCast(self.st0);
                 var st1: u16 = @bitCast(self.st1);
@@ -1460,7 +1825,7 @@ pub const Cpu = struct {
             },
             .spm => self.st0.pm = @truncate(i.imm),
             .eallow, .edis => {
-                self.st1.eallow = i.op == .eallow;
+                self.st1.eallow = opcode == .eallow;
                 cyc = 4;
             },
 
@@ -1473,10 +1838,10 @@ pub const Cpu = struct {
                 // The block is executed count + 1 times. Cycle counts as given for
                 // the FPU instruction set: 1 cycle with an immediate count, 4 with
                 // a loc16 count.
-                const count: u16 = if (i.op == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16(i.loc);
+                const count: u16 = if (opcode == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16(i.loc);
                 self.rptb = .{ .start = next, .end = next +% @as(Address, @truncate(i.imm & 0x7F)), .count = count };
                 self.attention = true;
-                cyc = if (i.op == .rptb_imm16) 1 else 4;
+                cyc = if (opcode == .rptb_imm16) 1 else 4;
             },
             .hook => return self.callHook(@intCast(i.imm)),
             .estop0 => {
@@ -1561,7 +1926,7 @@ pub const Cpu = struct {
                 const a = flushDenormal(self.rh[i.reg]);
                 const b = flushDenormal(self.rh[i.reg2]);
                 self.compareF32(a, b);
-                if ((i.op == .maxf32 and a < b) or (i.op == .minf32 and a > b)) self.rh[i.reg] = self.rh[i.reg2];
+                if ((opcode == .maxf32 and a < b) or (opcode == .minf32 and a > b)) self.rh[i.reg] = self.rh[i.reg2];
             },
             .cmpf32_zero => self.compareF32(flushDenormal(self.rh[i.reg]), 0),
             .f32toi16 => {
@@ -1595,12 +1960,12 @@ pub const Cpu = struct {
             => {
                 const b = flushDenormal(self.rh[i.reg2]);
                 const c = flushDenormal(self.rh[i.reg3]);
-                const result = switch (i.op) {
+                const result = switch (opcode) {
                     .mpyf32_mov32_load, .mpyf32_mov32_store => self.arithF32(.mul, b, c),
                     .addf32_mov32_load, .addf32_mov32_store => self.arithF32(.add, b, c),
                     else => self.arithF32(.sub, b, c),
                 };
-                switch (i.op) {
+                switch (opcode) {
                     .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => self.rh[i.reg4] = try self.readLoc32(i.loc),
                     else => try self.write32(try self.resolve(i.loc, .w32), self.rh[i.reg4]),
                 }
@@ -1622,7 +1987,7 @@ pub const Cpu = struct {
                 // Per-unit angle: 1.0 is a full turn.
                 const turns: f64 = flushDenormal(self.rh[i.reg2]);
                 const angle = 2.0 * std.math.pi * (turns - @trunc(turns));
-                const v = if (i.op == .sinpuf32) @sin(angle) else @cos(angle);
+                const v = if (opcode == .sinpuf32) @sin(angle) else @cos(angle);
                 self.rh[i.reg] = self.finishF32(@floatCast(v), v);
             },
             .atanpuf32 => {
@@ -1688,18 +2053,18 @@ pub const Cpu = struct {
             // AX (production firmware set).
             .asr_ax_imm, .asr_ax_t, .lsl_ax_t, .lsr_ax_t => {
                 const v = self.getAx(i.reg);
-                const s: u5 = if (i.op == .asr_ax_imm) i.shift else @truncate(self.t() & 0xF);
+                const s: u5 = if (opcode == .asr_ax_imm) i.shift else @truncate(self.t() & 0xF);
                 var r = v;
                 if (s == 0) {
                     // Shift by T with T(3:0) = 0: value unchanged, C cleared.
                     self.st0.c = false;
-                } else if (i.op == .lsl_ax_t) {
+                } else if (opcode == .lsl_ax_t) {
                     const shifted = @as(u32, v) << s;
                     self.st0.c = shifted & 0x1_0000 != 0;
                     r = @truncate(shifted);
                 } else {
                     self.st0.c = (v >> @intCast(s - 1)) & 1 != 0;
-                    r = if (i.op == .lsr_ax_t)
+                    r = if (opcode == .lsr_ax_t)
                         @truncate(@as(u32, v) >> s)
                     else
                         @bitCast(@as(i16, @truncate(@as(i32, @as(i16, @bitCast(v))) >> s)));
@@ -1719,7 +2084,7 @@ pub const Cpu = struct {
                 const b: i16 = @bitCast(x);
                 // Flags from AX - loc16.
                 _ = self.addSub16(v, x, true);
-                if ((i.op == .min_ax_loc16 and a > b) or (i.op == .max_ax_loc16 and a < b)) self.setAx(i.reg, x);
+                if ((opcode == .min_ax_loc16 and a > b) or (opcode == .max_ax_loc16 and a < b)) self.setAx(i.reg, x);
             },
 
             // loc16 (production firmware set).
@@ -1760,7 +2125,7 @@ pub const Cpu = struct {
             },
             .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
                 const imm: u16 = @truncate(i.imm);
-                switch (i.op) {
+                switch (opcode) {
                     .and_ier_imm16 => self.ier &= imm,
                     .or_ier_imm16 => self.ier |= imm,
                     .and_ifr_imm16 => self.ifr &= imm,
@@ -1788,7 +2153,7 @@ pub const Cpu = struct {
             .vcrcclr => self.vcrc = 0,
             .vcrc32l_1, .vcrc32h_1 => {
                 const v = try self.readLoc16(i.loc);
-                const byte: u8 = @truncate(if (i.op == .vcrc32l_1) v else v >> 8);
+                const byte: u8 = @truncate(if (opcode == .vcrc32l_1) v else v >> 8);
                 self.vcrc = crc32Byte(self.vcrc, byte);
             },
             .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32(i.loc),

@@ -212,6 +212,11 @@ pub const Memory = struct {
     elapsed: u64 = 0,
     /// Earliest `Mapping.due_at`: when devices must next be advanced.
     next_change_at: u64 = 0,
+    /// Elapsed cycle count at which the CPU block being run must end: set by
+    /// the CPU from `next_change_at` and its cycle budget, lowered to 0 as soon
+    /// as a device is accessed or decoded code is overwritten (the instructions
+    /// following in the block may then be stale, or see a changed device).
+    exit_at: u64 = 0,
     /// CPU writes to flash, OTP or ROM, ignored.
     ignored_writes: u32 = 0,
     /// Bus ignored writes are reported on, and their signals.
@@ -381,6 +386,7 @@ pub const Memory = struct {
     fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         @branchHint(.cold);
         self.device_activity = true;
+        self.exit_at = 0;
         if (m.device.vtable.read_needs_sync) |needs_sync| {
             if (!needs_sync(offset)) return m.device.read(offset, width);
         }
@@ -397,6 +403,7 @@ pub const Memory = struct {
     /// all of them are rescheduled.
     fn deviceWrite(self: *Memory, m: *const Mapping, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         @branchHint(.cold);
+        self.exit_at = 0;
         self.syncDevices();
         m.device.write(offset, value, width);
         for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
@@ -426,6 +433,7 @@ pub const Memory = struct {
     /// The words of the page changed: code decoded from it is stale.
     fn codeWritten(self: *Memory, page: usize) void {
         @branchHint(.cold);
+        self.exit_at = 0;
         self.page_gen[page] +%= 1;
         self.page_access[page] &= ~code_page;
         self.refreshAccess(page);

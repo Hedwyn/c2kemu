@@ -1257,6 +1257,58 @@ test "BF 16bitOffset,COND: SysCtl_delay loop, 5 cycles per count" {
     try t.expectEqual(4 * 5, b.cpu.cycles);
 }
 
+/// Loop with an RPT-repeated NOP and a countdown, ended by ESTOP0.
+const block_program = [_]u16{ 0x020A, 0xF603, 0x7700, 0x1901, 0x56C3, 0xFFFF, 0x7625 };
+
+test "run (decoded blocks) matches stepping: state, cycles and instruction count" {
+    var reference = try Bench.init(&block_program);
+    defer reference.deinit();
+    while (try reference.cpu.step() == .none) {}
+
+    var b = try Bench.init(&block_program);
+    defer b.deinit();
+    try t.expectEqual(.software_breakpoint, try b.cpu.run(1_000_000));
+    try t.expectEqual(reference.cpu.pc, b.cpu.pc);
+    try t.expectEqual(reference.cpu.acc, b.cpu.acc);
+    try t.expectEqual(reference.cpu.cycles, b.cpu.cycles);
+    try t.expectEqual(reference.cpu.instructions, b.cpu.instructions);
+    try t.expectEqual(reference.mem.elapsed, b.mem.elapsed);
+}
+
+test "run stops at the first instruction boundary reaching the cycle budget, in blocks too" {
+    var reference = try Bench.init(&block_program);
+    defer reference.deinit();
+    var b = try Bench.init(&block_program);
+    defer b.deinit();
+    // Slices of 7 cycles, as the CLI run loop would do.
+    var limit: u64 = 0;
+    while (b.cpu.pc != 0x8007) {
+        limit += 7;
+        const event = try b.cpu.run(limit);
+        while (reference.cpu.cycles < limit and try reference.cpu.step() == .none) {}
+        try t.expectEqual(reference.cpu.pc, b.cpu.pc);
+        try t.expectEqual(reference.cpu.cycles, b.cpu.cycles);
+        try t.expectEqual(reference.cpu.instructions, b.cpu.instructions);
+        if (event == .software_breakpoint) break;
+    }
+}
+
+test "run follows code rewritten between slices and an unknown opcode stops it" {
+    // ADDB ACC,#1 twice, then an undecodable word.
+    var b = try Bench.init(&.{ 0x0901, 0x0901, 0xFFFF });
+    defer b.deinit();
+    try t.expectError(error.UnknownOpcode, b.cpu.run(1000));
+    try t.expectEqual(0x8002, b.cpu.pc);
+    try t.expectEqual(2, b.cpu.acc);
+    try t.expectEqual(2, b.cpu.instructions);
+    // The block is decoded again after a rewrite.
+    try b.mem.write16(code_base, 0x1901);
+    b.cpu.pc = code_base;
+    try t.expectError(error.UnknownOpcode, b.cpu.run(2000));
+    try t.expectEqual(2, b.cpu.acc);
+    try t.expectEqual(4, b.cpu.instructions);
+}
+
 test "SB 8bitOffset,COND" {
     // SB 2,UNC ; - ; SB -2,EQ (taken) ; SB 1,NEQ (not taken)
     var b = try Bench.init(&.{ 0x6F02, 0x0000, 0x7700, 0x6000 });
