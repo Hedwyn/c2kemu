@@ -118,6 +118,12 @@ pub const Controller = struct {
         return self.regs.read(offset, width);
     }
 
+    /// Time only ends the `cpu.reset` pulse, which no register shows.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        _ = offset;
+        return false;
+    }
+
     pub fn write(self: *Controller, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         if (self.forwarded(offset)) |device| return device.write(offset - tmr2clkctl_offset, value, width);
         self.regs.write(offset, value, width);

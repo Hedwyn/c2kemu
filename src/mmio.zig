@@ -63,13 +63,15 @@ pub const Device = struct {
         /// CPU cycles until the device state next changes on its own,
         /// `maxInt(u64)` when it never does. Set along with `tick`.
         cycles_until_change: ?*const fn (ctx: *anyopaque) u64,
-        /// Whether a read at `offset` must see the device advanced first. Null
-        /// when every read does. Registers only changing at the times reported
-        /// by `cycles_until_change` (e.g. flags), as opposed to values computed
+        /// Reads at `offset` without advancing the device first, or returns
+        /// null when the read must see the device advanced (then made through
+        /// `read`). Registers only changing at the times reported by
+        /// `cycles_until_change` (e.g. flags), as opposed to values computed
         /// from elapsed time (e.g. counters), can be read without advancing the
         /// device, which keeps status polling cheap. Reads skipping the advance
-        /// must not change the device state.
-        read_needs_sync: ?*const fn (offset: Offset) bool,
+        /// may change registers (e.g. clear-on-read flags) but not when the
+        /// device next changes state.
+        read_unsynced: *const fn (ctx: *anyopaque, offset: Offset, width: Width) ?u32,
         /// Brings the device back to its reset state. Null for devices without
         /// state (plain storage behaviour).
         reset: ?*const fn (ctx: *anyopaque, kind: ResetKind) void,
@@ -78,7 +80,8 @@ pub const Device = struct {
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
     /// signatures (minus the context), optionally `tick` along with
     /// `cyclesUntilChange` and `readNeedsSync` (`fn (Offset) bool`), and `reset`,
-    /// all public.
+    /// all public. Without `readNeedsSync`, every read of a device with `tick`
+    /// sees it advanced; devices without `tick` never need it.
     pub fn of(comptime T: type, ptr: *T) Device {
         const gen = struct {
             fn readFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
@@ -89,6 +92,14 @@ pub const Device = struct {
             fn writeFn(ctx: *anyopaque, offset: Offset, value: u32, width: Width) void {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 self.write(offset, value, width);
+            }
+
+            fn readUnsyncedFn(ctx: *anyopaque, offset: Offset, width: Width) ?u32 {
+                if (@hasDecl(T, "tick")) {
+                    if (!@hasDecl(T, "readNeedsSync") or T.readNeedsSync(offset)) return null;
+                }
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.read(offset, width);
             }
 
             fn tickFn(ctx: *anyopaque, cycles: u64) void {
@@ -111,7 +122,7 @@ pub const Device = struct {
                 .write = writeFn,
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
                 .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
-                .read_needs_sync = if (@hasDecl(T, "readNeedsSync")) T.readNeedsSync else null,
+                .read_unsynced = readUnsyncedFn,
                 .reset = if (@hasDecl(T, "reset")) resetFn else null,
             };
         };
@@ -502,6 +513,56 @@ test "reads advance the device only when it needs it, flags still set on time" {
     try testing.expectEqual(TestDevice.delay - 1, try b.mem.read16(test_base + 8));
     b.mem.advance(1);
     try testing.expectEqual(TestDevice.status_done, try b.mem.read16(test_base + 1) & TestDevice.status_done);
+}
+
+/// Reading offset 0 (a FIFO pop) starts a `delay`-cycle refill: that read moves
+/// the device's next state change earlier.
+const RefillDevice = struct {
+    countdown: ?u64 = null,
+
+    const delay = 30;
+
+    pub fn read(self: *RefillDevice, offset: Offset, width: Width) u32 {
+        _ = width;
+        if (offset == 0 and self.countdown == null) self.countdown = delay;
+        return 0;
+    }
+
+    pub fn write(self: *RefillDevice, offset: Offset, value: u32, width: Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    pub fn tick(self: *RefillDevice, cycles: u64) void {
+        const left = self.countdown orelse return;
+        self.countdown = if (cycles < left) left - cycles else null;
+    }
+
+    pub fn cyclesUntilChange(self: *const RefillDevice) u64 {
+        return self.countdown orelse std.math.maxInt(u64);
+    }
+
+    pub fn readNeedsSync(offset: Offset) bool {
+        return offset == 0;
+    }
+};
+
+test "device reads end the CPU block only when they move the next device change earlier" {
+    var b: TestBench = undefined;
+    try b.init();
+    defer b.deinit();
+    var refill: RefillDevice = .{};
+    try b.mem.attach(testing.allocator, test_base + 8, 2, Device.of(RefillDevice, &refill));
+    b.mem.advance(5);
+    _ = b.mem.takeDeviceActivity();
+    b.mem.exit_at = 1000;
+
+    _ = try b.mem.read16(test_base + 9);
+    _ = try b.mem.read16(test_base + 1);
+    try testing.expectEqual(1000, b.mem.exit_at);
+    try testing.expect(!b.mem.takeDeviceActivity());
+    _ = try b.mem.read16(test_base + 8);
+    try testing.expectEqual(5 + RefillDevice.delay, b.mem.next_change_at);
+    try testing.expectEqual(5 + RefillDevice.delay, b.mem.exit_at);
 }
 
 test "attach rejects overlapping and unmapped ranges" {

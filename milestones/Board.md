@@ -48,7 +48,7 @@ kanban-plugin: board
 - [ ] Hooks: functions called with `LC`/`FFC` (return through `LRET`/XAR7), `double` arguments in R0..R3 under FPU64 #later
 - [ ] Flash API: check on the LaunchPad the FSM status (STATCMD) for a protected-sector erase/program (modelled 0x11 = CMDDONE | FAILWEPROT) and commands issued without the flash semaphore (modelled: ignored) #later
 - [ ] Flash API: bank erase (`Fapi_issueBankEraseCommand`), OTP programming, `Fapi_issueProgrammingCommand` / `DataOnly512` / `EccOnly64`, FSM suspend, `Fapi_doVerifyBy16bits`, FSM state reset on device reset, CPU time of blank check / verify #later
-- [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), `readNeedsSync` for DCC/watchdog status polling, pre-resolved operands in the decode cache #later
+- [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), pre-resolved operands in the decode cache #later
 - [ ] RPT kernels: `RPT || VCRC32L/H` (not `repeatable()` yet), RPT block `MOV` fill/copy forms, MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`: not in the ISA subset) #M7
 - [ ] Production bootloader: `boxupdater flash` over vcan0 fails with `flash_error` on the first segment (0x00086000), check flash API / flash programming path #later
 ## Todo
@@ -56,11 +56,11 @@ kanban-plugin: board
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M6.4 Scenario runner]] #M6
 - [ ] [[M7.5 Block-threaded interpreter]] #M7
-- [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M7.7 JIT x86-64]] #M7
 
 ## In progress
 
+- [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M3.1 ISA coverage audit]] #M3
 - [ ] [[M3.2 ISA extension]] #M3
 - [ ] [[M7.2 Hot path inlining]] #M7

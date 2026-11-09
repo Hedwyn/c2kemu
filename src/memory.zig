@@ -206,16 +206,19 @@ pub const Memory = struct {
     page_access: *[page_count]u8,
     /// Bumped whenever the words of a page holding decoded code change.
     page_gen: *[page_count]u32,
-    /// Set whenever a device ran or was accessed (see `takeDeviceActivity`).
+    /// Set whenever a device ran or was written (see `takeDeviceActivity`).
     device_activity: bool = false,
+    /// Index of the device last accessed on a page shared by several devices.
+    shared_page_device: u8 = 0,
     /// CPU cycles accounted for by `advance` since `init`.
     elapsed: u64 = 0,
     /// Earliest `Mapping.due_at`: when devices must next be advanced.
     next_change_at: u64 = 0,
     /// Elapsed cycle count at which the CPU block being run must end: set by
     /// the CPU from `next_change_at` and its cycle budget, lowered to 0 as soon
-    /// as a device is accessed or decoded code is overwritten (the instructions
-    /// following in the block may then be stale, or see a changed device).
+    /// as a device is written or decoded code is overwritten (the instructions
+    /// following in the block may then be stale, or see a changed device), and
+    /// to the new `next_change_at` when a device read moves it earlier.
     exit_at: u64 = 0,
     /// CPU writes to flash, OTP or ROM, ignored.
     ignored_writes: u32 = 0,
@@ -381,21 +384,34 @@ pub const Memory = struct {
     }
 
     /// Reads see the device up to date, unless the device reports the register
-    /// read does not need it. They only affect the device read, which is
-    /// rescheduled alone: the hot path of firmware polling a status register.
+    /// read does not need it.
+    /// They only affect the device read, which is rescheduled alone: the hot
+    /// path of firmware polling a status register.
+    ///
+    /// The running CPU block goes on after a read: devices are only advanced
+    /// before their next state change is due (`elapsed < next_change_at`), so
+    /// a read cannot make a pending state change happen (e.g. a reset request).
+    /// It can only move the device's next change, which `exit_at` follows.
     fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         @branchHint(.cold);
-        self.device_activity = true;
-        self.exit_at = 0;
-        if (m.device.vtable.read_needs_sync) |needs_sync| {
-            if (!needs_sync(offset)) return m.device.read(offset, width);
-        }
+        if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
         self.syncDevice(m);
-        defer {
-            scheduleDevice(m, self.elapsed);
+        const value = m.device.read(offset, width);
+        self.rescheduleDevice(m);
+        return value;
+    }
+
+    /// Finds out again when the device of `m` next changes state, after an
+    /// access that only involved that device.
+    fn rescheduleDevice(self: *Memory, m: *Mapping) void {
+        const old_due_at = m.due_at;
+        scheduleDevice(m, self.elapsed);
+        if (m.due_at < self.next_change_at) {
+            self.next_change_at = m.due_at;
+            self.exit_at = @min(self.exit_at, m.due_at);
+        } else if (old_due_at == self.next_change_at and m.due_at != old_due_at) {
             self.updateNextChange();
         }
-        return m.device.read(offset, width);
     }
 
     /// Writes see every device up to date: a write may reconfigure other
@@ -470,6 +486,26 @@ pub const Memory = struct {
         return null;
     }
 
+    /// `deviceAt` for CPU accesses: on pages shared by several devices, the
+    /// device last found there is tried first (firmware polling one register).
+    inline fn accessedDevice(self: *Memory, addr: Address) ?*Mapping {
+        const index = self.page_device[addr / page_words];
+        if (index == no_device) return null;
+        if (index != multi_device) {
+            const mapping = &self.devices.items[index];
+            return if (mapping.contains(addr)) mapping else null;
+        }
+        const last = &self.devices.items[self.shared_page_device];
+        if (last.contains(addr)) return last;
+        for (self.devices.items, 0..) |*mapping, i| {
+            if (mapping.contains(addr)) {
+                self.shared_page_device = @intCast(i);
+                return mapping;
+            }
+        }
+        return null;
+    }
+
     fn check(self: *const Memory, addr: Address) Error!void {
         if (self.page_region[addr / page_words] == no_region) return error.UnmappedAddress;
     }
@@ -539,8 +575,8 @@ pub const Memory = struct {
 
     fn read16Slow(self: *Memory, addr: Address) Error!u16 {
         @branchHint(.cold);
+        if (self.accessedDevice(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
         try self.check(addr);
-        if (self.deviceAt(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
         return self.words[addr];
     }
 
@@ -562,7 +598,7 @@ pub const Memory = struct {
     fn write16Slow(self: *Memory, addr: Address, value: u16) Error!void {
         @branchHint(.cold);
         if (!try self.checkWrite(addr)) return;
-        if (self.deviceAt(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
+        if (self.accessedDevice(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
         self.noteWrite(addr);
         self.words[addr] = value;
     }
@@ -578,8 +614,8 @@ pub const Memory = struct {
 
     fn read32Slow(self: *Memory, lo_addr: Address) Error!u32 {
         @branchHint(.cold);
+        if (self.accessedDevice(lo_addr)) |m| return self.deviceRead(m, lo_addr - m.start, .w32);
         try self.check(lo_addr);
-        if (self.deviceAt(lo_addr)) |m| return self.deviceRead(m, lo_addr - m.start, .w32);
         return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
     }
 
@@ -596,7 +632,7 @@ pub const Memory = struct {
     fn write32Slow(self: *Memory, lo_addr: Address, value: u32) Error!void {
         @branchHint(.cold);
         if (!try self.checkWrite(lo_addr)) return;
-        if (self.deviceAt(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
+        if (self.accessedDevice(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
         self.noteWrite(lo_addr);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);

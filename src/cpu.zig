@@ -181,13 +181,23 @@ const LocClass = enum {
     sp_rel,
     /// `*+XARn[3bit]`
     xar_offset,
+    /// `*+XARn[AR0]`, `*+XARn[AR1]`
+    xar_indexed,
+    /// `@ARn` (loc16), `@XARn` (loc32)
+    xar_reg,
+    /// `@AL` (loc16), `@ACC` (loc32)
+    acc_reg,
 
     fn of(loc: u8) LocClass {
         return switch (loc >> 6) {
             0b00 => .direct,
             0b01 => .sp_rel,
             0b11 => .xar_offset,
-            else => .any,
+            else => switch (loc >> 3) {
+                0b10_010, 0b10_011 => .xar_indexed,
+                0b10_100 => .xar_reg,
+                else => if (loc == 0xA9) .acc_reg else .any,
+            },
         };
     }
 };
@@ -544,7 +554,7 @@ pub const Cpu = struct {
 
     /// Resolves a loc16/loc32 addressing-mode byte, applying its pointer
     /// pre/post-modification. Only the C28x modes of AMODE = 0 are supported.
-    fn resolve(self: *Cpu, loc: u8, width: Width) Error!Operand {
+    inline fn resolve(self: *Cpu, loc: u8, comptime width: Width) Error!Operand {
         if (self.st1.amode) return error.UnsupportedAddressingMode;
         const increment: u32 = if (width == .w32) 2 else 1;
         const n: u3 = @truncate(loc);
@@ -679,6 +689,15 @@ pub const Cpu = struct {
             },
             .sp_rel => .{ .mem = self.sp -% (loc & 0x3F) },
             .xar_offset => .{ .mem = @truncate(self.xar[loc & 7] +% ((loc >> 3) & 7)) },
+            .xar_indexed => .{ .mem = @truncate(self.xar[loc & 7] +% self.ar(@intCast((loc >> 3) & 1))) },
+            .xar_reg => switch (width) {
+                .w16 => .{ .reg16 = @enumFromInt(@as(u3, @truncate(loc))) },
+                .w32 => .{ .reg32 = @enumFromInt(@as(u3, @truncate(loc))) },
+            },
+            .acc_reg => switch (width) {
+                .w16 => .{ .reg16 = .al },
+                .w32 => .{ .reg32 = .acc },
+            },
         };
     }
 
@@ -775,7 +794,7 @@ pub const Cpu = struct {
     /// `execute`, specialised when the operation is known at compile time.
     inline fn executeAs(self: *Cpu, comptime opcode: ?Op, comptime class: LocClass, i: *const Instruction) Error!Outcome {
         const o = opcode orelse return self.execute(i);
-        return if (comptime isHot(o)) self.executeHotOp(o, class, i) else self.executeRestOp(o, i);
+        return if (comptime isHot(o)) self.executeHotOp(o, class, i) else self.executeRestOp(o, class, i);
     }
 
     /// Decode cache miss: fills `entry` with the instruction at `pc`.
@@ -1054,7 +1073,7 @@ pub const Cpu = struct {
         for (tags) |tag| {
             for (classes) |class| {
                 // Operations without a specialised body share the generic one.
-                const used: LocClass = if (isHot(tag)) class else .any;
+                const used: LocClass = if (hasLoc(tag)) class else .any;
                 table[@intFromEnum(BlockKind.plain)][@intFromEnum(class)][@intFromEnum(tag)] = handlerOf(tag, .plain, used);
                 table[@intFromEnum(BlockKind.repeat_prefix)][@intFromEnum(class)][@intFromEnum(tag)] =
                     if (tag == .rpt_imm8) handlerOf(tag, .repeat_prefix, used) else endHandler;
@@ -1194,6 +1213,13 @@ pub const Cpu = struct {
         return .{ .pc = return_pc, .cycles = @intCast(cycles) };
     }
 
+    /// Whether `opcode` has a loc16/loc32 operand (named after it): its block
+    /// handlers are specialised by addressing-mode class.
+    fn hasLoc(comptime opcode: Op) bool {
+        const name = @tagName(opcode);
+        return std.mem.indexOf(u8, name, "loc") != null or std.mem.indexOf(u8, name, "mem32") != null;
+    }
+
     /// Whether `executeHotOp` handles `opcode` (the most frequent instructions).
     fn isHot(comptime opcode: Op) bool {
         return switch (opcode) {
@@ -1331,13 +1357,13 @@ pub const Cpu = struct {
         switch (i.op) {
             inline else => |opcode| {
                 if (comptime isHot(opcode)) unreachable;
-                return self.executeRestOp(opcode, i);
+                return self.executeRestOp(opcode, .any, i);
             },
         }
     }
 
     /// `executeRest` for `opcode`, known at compile time.
-    inline fn executeRestOp(self: *Cpu, comptime opcode: Op, i: *const Instruction) Error!Outcome {
+    inline fn executeRestOp(self: *Cpu, comptime opcode: Op, comptime class: LocClass, i: *const Instruction) Error!Outcome {
         const next: Address = self.pc +% i.size;
         var new_pc = next;
         var cyc: u64 = 1;
@@ -1353,18 +1379,18 @@ pub const Cpu = struct {
             // ACC arithmetic.
             .add_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, false),
             .addb_acc_imm8 => self.acc = self.addSub32(self.acc, i.imm, 0, false),
-            .addl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), 0, false),
-            .subl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), 0, true),
+            .addl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32As(class, i.loc), 0, false),
+            .subl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32As(class, i.loc), 0, true),
             .subl_loc32_acc => {
-                const op = try self.resolve(i.loc, .w32);
+                const op = try self.resolveAs(class, i.loc, .w32);
                 try self.write32(op, self.addSub32(try self.read32(op), self.acc, 0, true));
             },
-            .addu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16(i.loc), 0, false),
-            .addcu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16(i.loc), @intFromBool(self.st0.c), false),
-            .subu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16(i.loc), 0, true),
+            .addu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16As(class, i.loc), 0, false),
+            .addcu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16As(class, i.loc), @intFromBool(self.st0.c), false),
+            .subu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16As(class, i.loc), 0, true),
             .subcu_acc_loc16 => {
                 // Conditional subtract step of unsigned division.
-                self.subcuStep(try self.readLoc16(i.loc));
+                self.subcuStep(try self.readLoc16As(class, i.loc));
                 self.setNz32(self.acc);
             },
             .mov_acc_imm16_shift => {
@@ -1372,17 +1398,17 @@ pub const Cpu = struct {
                 self.setNz32(self.acc);
             },
             .mov_acc_loc16_shift => {
-                const v = self.extend16(try self.readLoc16(i.loc));
+                const v = self.extend16(try self.readLoc16As(class, i.loc));
                 self.acc = v << i.shift;
                 self.setNz32(self.acc);
             },
             .movu_acc_loc16 => {
-                self.acc = try self.readLoc16(i.loc);
+                self.acc = try self.readLoc16As(class, i.loc);
                 self.st0.n = false;
                 self.st0.z = self.acc == 0;
             },
             .mpyu_acc_t_loc16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 self.acc = @as(u32, self.t()) * x;
                 self.setNz32(self.acc);
             },
@@ -1452,20 +1478,20 @@ pub const Cpu = struct {
             },
 
             // ACC arithmetic and logic (extended set).
-            .addcl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), @intFromBool(self.st0.c), false),
+            .addcl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32As(class, i.loc), @intFromBool(self.st0.c), false),
             .addl_loc32_acc => {
-                const op = try self.resolve(i.loc, .w32);
+                const op = try self.resolveAs(class, i.loc, .w32);
                 try self.write32(op, self.addSub32(try self.read32(op), self.acc, 0, false));
             },
-            .subbl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32(i.loc), @intFromBool(!self.st0.c), true),
+            .subbl_acc_loc32 => self.acc = self.addSub32(self.acc, try self.readLoc32As(class, i.loc), @intFromBool(!self.st0.c), true),
             .subcul_acc_loc32 => {
                 // Conditional subtract step of 32-bit unsigned division.
-                self.subculStep(try self.readLoc32(i.loc));
+                self.subculStep(try self.readLoc32As(class, i.loc));
                 self.setNz32(self.acc);
             },
             .sub_acc_imm16_shift => self.acc = self.addSub32(self.acc, self.extend16(@truncate(i.imm)) << i.shift, 0, true),
             .or_acc_loc16, .xor_acc_loc16 => {
-                const x: u32 = try self.readLoc16(i.loc);
+                const x: u32 = try self.readLoc16As(class, i.loc);
                 self.acc = if (opcode == .or_acc_loc16) self.acc | x else self.acc ^ x;
                 self.setNz32(self.acc);
             },
@@ -1517,7 +1543,7 @@ pub const Cpu = struct {
             },
             .movl_loc32_acc_cond => {
                 // The addressing mode is applied whether the condition holds or not.
-                const op = try self.resolve(i.loc, .w32);
+                const op = try self.resolveAs(class, i.loc, .w32);
                 if (self.condition(i.cond)) try self.store32(op, self.acc);
             },
 
@@ -1589,26 +1615,26 @@ pub const Cpu = struct {
             },
 
             // loc16 destination (extended set).
-            .mov_loc16_p => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.productShifted())),
-            .mov_loc16_t => try self.store16(try self.resolve(i.loc, .w16), self.t()),
+            .mov_loc16_p => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.productShifted())),
+            .mov_loc16_t => try self.store16(try self.resolveAs(class, i.loc, .w16), self.t()),
             .sub_loc16_ax => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 try self.write16(op, self.addSub16(try self.read16(op), self.getAx(i.reg), true));
             },
             .xor_loc16_ax => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 const r = try self.read16(op) ^ self.getAx(i.reg);
                 try self.write16(op, r);
                 self.setNz16(r);
             },
             .push_loc16 => {
-                try self.push16(try self.readLoc16(i.loc));
+                try self.push16(try self.readLoc16As(class, i.loc));
                 cyc = 2;
             },
             .pop_loc16 => {
                 // SP is decremented first: SP-relative modes see the new SP.
                 const v = try self.pop16();
-                try self.store16(try self.resolve(i.loc, .w16), v);
+                try self.store16(try self.resolveAs(class, i.loc, .w16), v);
                 cyc = 2;
             },
             .pread, .pwrite => {
@@ -1617,29 +1643,29 @@ pub const Cpu = struct {
                 const prog: Address = @truncate(self.xar[7] +% self.rpt_index);
                 if (opcode == .pread) {
                     const v = try self.mem.read16(prog);
-                    try self.store16(try self.resolve(i.loc, .w16), v);
+                    try self.store16(try self.resolveAs(class, i.loc, .w16), v);
                 } else {
-                    try self.mem.write16(prog, try self.readLoc16(i.loc));
+                    try self.mem.write16(prog, try self.readLoc16As(class, i.loc));
                 }
                 cyc = 2;
             },
             // Same timing assumed as the 16-bit MOV *(0:16bit) forms (not in SPRU430F).
             .movl_abs16_loc32 => {
-                const v = try self.readLoc32(i.loc);
+                const v = try self.readLoc32As(class, i.loc);
                 try self.mem.write32(@truncate(i.imm), v);
                 cyc = 2;
             },
             .movl_loc32_abs16 => {
-                const op = try self.resolve(i.loc, .w32);
+                const op = try self.resolveAs(class, i.loc, .w32);
                 try self.write32(op, try self.mem.read32(@truncate(i.imm)));
                 cyc = 2;
             },
 
             // P, XT (extended set).
-            .movl_xt_loc32 => self.xt = try self.readLoc32(i.loc),
-            .movl_loc32_xt => try self.store32(try self.resolve(i.loc, .w32), self.xt),
+            .movl_xt_loc32 => self.xt = try self.readLoc32As(class, i.loc),
+            .movl_loc32_xt => try self.store32(try self.resolveAs(class, i.loc, .w32), self.xt),
             .movp_t_loc16 => {
-                self.setT(try self.readLoc16(i.loc));
+                self.setT(try self.readLoc16As(class, i.loc));
                 self.acc = self.productShifted();
                 self.setNz32(self.acc);
             },
@@ -1651,40 +1677,40 @@ pub const Cpu = struct {
                 self.sp -%= 2;
                 self.p = try self.mem.read32(self.sp);
             },
-            .addul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32(i.loc), false),
-            .subul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32(i.loc), true),
+            .addul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32As(class, i.loc), false),
+            .subul_p_loc32 => self.p = self.addSubUnsigned32(self.p, try self.readLoc32As(class, i.loc), true),
 
             // Multiplications.
             .mpy_acc_t_loc16 => {
-                const x: i16 = @bitCast(try self.readLoc16(i.loc));
+                const x: i16 = @bitCast(try self.readLoc16As(class, i.loc));
                 self.acc = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * x);
                 self.setNz32(self.acc);
             },
             .mpyb_p_t_imm8 => self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * @as(i32, @intCast(i.imm))),
             .impyl_acc_xt_loc32 => {
-                const x: i32 = @bitCast(try self.readLoc32(i.loc));
+                const x: i32 = @bitCast(try self.readLoc32As(class, i.loc));
                 self.acc = @bitCast(@as(i32, @bitCast(self.xt)) *% x);
                 self.setNz32(self.acc);
                 cyc = 2;
             },
             .impyl_p_xt_loc32 => {
-                const x: i32 = @bitCast(try self.readLoc32(i.loc));
+                const x: i32 = @bitCast(try self.readLoc32As(class, i.loc));
                 self.p = self.productBits(@as(i64, @as(i32, @bitCast(self.xt))) * x);
             },
             .impyxul_p_xt_loc32 => {
-                const x = try self.readLoc32(i.loc);
+                const x = try self.readLoc32As(class, i.loc);
                 self.p = self.productBits(@as(i64, @as(i32, @bitCast(self.xt))) * @as(i64, x));
             },
             .qmpyul_p_xt_loc32 => {
-                const x = try self.readLoc32(i.loc);
+                const x = try self.readLoc32As(class, i.loc);
                 self.p = @truncate((@as(u64, self.xt) * x) >> 32);
             },
 
             // AX.
-            .add_ax_loc16 => self.setAx(i.reg, self.addSub16(self.getAx(i.reg), try self.readLoc16(i.loc), false)),
-            .sub_ax_loc16 => self.setAx(i.reg, self.addSub16(self.getAx(i.reg), try self.readLoc16(i.loc), true)),
+            .add_ax_loc16 => self.setAx(i.reg, self.addSub16(self.getAx(i.reg), try self.readLoc16As(class, i.loc), false)),
+            .sub_ax_loc16 => self.setAx(i.reg, self.addSub16(self.getAx(i.reg), try self.readLoc16As(class, i.loc), true)),
             .and_ax_loc16, .or_ax_loc16, .xor_ax_loc16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 const v = self.getAx(i.reg);
                 const r = switch (opcode) {
                     .and_ax_loc16 => v & x,
@@ -1695,12 +1721,12 @@ pub const Cpu = struct {
                 self.setNz16(r);
             },
             .cmp_ax_loc16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 const v = self.getAx(i.reg);
                 self.compare(@as(i16, @bitCast(v)), @as(i16, @bitCast(x)), v, x);
             },
             .and_ax_loc16_imm16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 const r = x & @as(u16, @truncate(i.imm));
                 self.setAx(i.reg, r);
                 self.setNz16(r);
@@ -1731,22 +1757,22 @@ pub const Cpu = struct {
             },
 
             // loc16 destination.
-            .mov_loc16_ax => try self.store16(try self.resolve(i.loc, .w16), self.getAx(i.reg)),
+            .mov_loc16_ax => try self.store16(try self.resolveAs(class, i.loc, .w16), self.getAx(i.reg)),
             .and_loc16_ax, .or_loc16_ax => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 const x = try self.read16(op);
                 const r = if (opcode == .and_loc16_ax) x & self.getAx(i.reg) else x | self.getAx(i.reg);
                 try self.write16(op, r);
                 self.setNz16(r);
             },
             .add_loc16_imm16s => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 // V is cleared when there is no overflow, unlike other 16-bit adds.
                 self.st0.v = false;
                 try self.write16(op, self.addSub16(try self.read16(op), @truncate(i.imm), false));
             },
             .and_loc16_imm16, .or_loc16_imm16, .xor_loc16_imm16 => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 const x = try self.read16(op);
                 const imm: u16 = @truncate(i.imm);
                 const r = switch (opcode) {
@@ -1758,19 +1784,19 @@ pub const Cpu = struct {
                 self.setNz16(r);
             },
             .inc_loc16 => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 try self.write16(op, self.addSub16(try self.read16(op), 1, false));
             },
-            .mov_loc16_arn => try self.store16(try self.resolve(i.loc, .w16), self.ar(i.reg)),
-            .mov_loc16_acc_shift => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.acc << i.shift)),
-            .movh_loc16_p => try self.store16(try self.resolve(i.loc, .w16), @truncate(self.productShifted() >> 16)),
+            .mov_loc16_arn => try self.store16(try self.resolveAs(class, i.loc, .w16), self.ar(i.reg)),
+            .mov_loc16_acc_shift => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.acc << i.shift)),
+            .movh_loc16_p => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.productShifted() >> 16)),
             .mov_abs16_loc16 => {
-                const v = try self.readLoc16(i.loc);
+                const v = try self.readLoc16As(class, i.loc);
                 try self.mem.write16(@truncate(i.imm), v);
                 cyc = 2;
             },
             .mov_loc16_abs16 => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 try self.write16(op, try self.mem.read16(@truncate(i.imm)));
                 cyc = 2;
             },
@@ -1780,10 +1806,10 @@ pub const Cpu = struct {
             .subb_xarn_imm7 => self.xar[i.reg] -%= i.imm,
 
             // P, XT.
-            .mov_pl_loc16 => try self.write16(.{ .reg16 = .pl }, try self.readLoc16(i.loc)),
-            .mov_ph_loc16 => try self.write16(.{ .reg16 = .ph }, try self.readLoc16(i.loc)),
-            .mov_t_loc16 => try self.write16(.{ .reg16 = .th }, try self.readLoc16(i.loc)),
-            .movl_p_loc32 => self.p = try self.readLoc32(i.loc),
+            .mov_pl_loc16 => try self.write16(.{ .reg16 = .pl }, try self.readLoc16As(class, i.loc)),
+            .mov_ph_loc16 => try self.write16(.{ .reg16 = .ph }, try self.readLoc16As(class, i.loc)),
+            .mov_t_loc16 => try self.write16(.{ .reg16 = .th }, try self.readLoc16As(class, i.loc)),
+            .movl_p_loc32 => self.p = try self.readLoc32As(class, i.loc),
             .movl_p_acc => self.p = self.acc,
 
             .asp => {
@@ -1838,7 +1864,7 @@ pub const Cpu = struct {
                 // The block is executed count + 1 times. Cycle counts as given for
                 // the FPU instruction set: 1 cycle with an immediate count, 4 with
                 // a loc16 count.
-                const count: u16 = if (opcode == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16(i.loc);
+                const count: u16 = if (opcode == .rptb_imm16) @truncate(i.imm >> 8) else try self.readLoc16As(class, i.loc);
                 self.rptb = .{ .start = next, .end = next +% @as(Address, @truncate(i.imm & 0x7F)), .count = count };
                 self.attention = true;
                 cyc = if (opcode == .rptb_imm16) 1 else 4;
@@ -1851,18 +1877,18 @@ pub const Cpu = struct {
 
             // FPU.
             .mov32_rah_mem32 => {
-                const v = try self.readLoc32(i.loc);
+                const v = try self.readLoc32As(class, i.loc);
                 // UNC and UNCF are unconditional; only UNCF updates the flags.
                 if (self.fpuCondition(i.cond)) {
                     self.rh[i.reg] = v;
                     if (i.cond == 0xF) self.setFpuMoveFlags(v);
                 }
             },
-            .mov32_mem32_rah => try self.write32(try self.resolve(i.loc, .w32), self.rh[i.reg]),
-            .mov32_rah_reg => self.rh[i.reg] = try self.readLoc32(i.loc),
-            .mov32_reg_rah => try self.store32(try self.resolve(i.loc, .w32), self.rh[i.reg]),
+            .mov32_mem32_rah => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rh[i.reg]),
+            .mov32_rah_reg => self.rh[i.reg] = try self.readLoc32As(class, i.loc),
+            .mov32_reg_rah => try self.store32(try self.resolveAs(class, i.loc, .w32), self.rh[i.reg]),
             .ui32tof32_rah_mem32 => {
-                const v = try self.readLoc32(i.loc);
+                const v = try self.readLoc32As(class, i.loc);
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
             .f32toui32 => {
@@ -1939,7 +1965,7 @@ pub const Cpu = struct {
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
             .i32tof32_rah_mem32 => {
-                const v: i32 = @bitCast(try self.readLoc32(i.loc));
+                const v: i32 = @bitCast(try self.readLoc32As(class, i.loc));
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
             .ui32tof32 => {
@@ -1966,8 +1992,8 @@ pub const Cpu = struct {
                     else => self.arithF32(.sub, b, c),
                 };
                 switch (opcode) {
-                    .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => self.rh[i.reg4] = try self.readLoc32(i.loc),
-                    else => try self.write32(try self.resolve(i.loc, .w32), self.rh[i.reg4]),
+                    .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => self.rh[i.reg4] = try self.readLoc32As(class, i.loc),
+                    else => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rh[i.reg4]),
                 }
                 self.rh[i.reg] = result;
             },
@@ -2014,15 +2040,15 @@ pub const Cpu = struct {
 
             // FPU64.
             .mov32_ral_mem32 => {
-                const v = try self.readLoc32(i.loc);
+                const v = try self.readLoc32As(class, i.loc);
                 if (self.fpuCondition(i.cond)) {
                     self.rl[i.reg] = v;
                     if (i.cond == 0xF) self.setFpuMoveFlags(v);
                 }
             },
-            .mov32_mem32_ral => try self.write32(try self.resolve(i.loc, .w32), self.rl[i.reg]),
-            .mov32_ral_reg => self.rl[i.reg] = try self.readLoc32(i.loc),
-            .mov32_reg_ral => try self.store32(try self.resolve(i.loc, .w32), self.rl[i.reg]),
+            .mov32_mem32_ral => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
+            .mov32_ral_reg => self.rl[i.reg] = try self.readLoc32As(class, i.loc),
+            .mov32_reg_ral => try self.store32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
             .f32tof64 => self.setR64(i.reg, @bitCast(@as(f64, flushDenormal(self.rh[i.reg2])))),
             .f64tof32 => {
                 const d: f64 = @bitCast(self.r64(i.reg2));
@@ -2039,14 +2065,14 @@ pub const Cpu = struct {
 
             // ACC (production firmware set).
             .add_acc_loc16_shift => {
-                const x = self.extend16(try self.readLoc16(i.loc)) << i.shift;
+                const x = self.extend16(try self.readLoc16As(class, i.loc)) << i.shift;
                 const c = self.st0.c;
                 self.acc = self.addSub32(self.acc, x, 0, false);
                 // With a 16-bit shift, a carry sets C but no carry leaves it unchanged.
                 if (i.shift == 16) self.st0.c = self.st0.c or c;
             },
             .and_acc_loc16 => {
-                self.acc &= try self.readLoc16(i.loc);
+                self.acc &= try self.readLoc16As(class, i.loc);
                 self.setNz32(self.acc);
             },
 
@@ -2078,7 +2104,7 @@ pub const Cpu = struct {
                 self.setNz16(r);
             },
             .min_ax_loc16, .max_ax_loc16 => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 const v = self.getAx(i.reg);
                 const a: i16 = @bitCast(v);
                 const b: i16 = @bitCast(x);
@@ -2089,15 +2115,15 @@ pub const Cpu = struct {
 
             // loc16 (production firmware set).
             .dec_loc16 => {
-                const op = try self.resolve(i.loc, .w16);
+                const op = try self.resolveAs(class, i.loc, .w16);
                 try self.write16(op, self.addSub16(try self.read16(op), 1, true));
             },
             .cmp_loc16_imm16s => {
-                const x = try self.readLoc16(i.loc);
+                const x = try self.readLoc16As(class, i.loc);
                 const imm: u16 = @truncate(i.imm);
                 self.compare(@as(i16, @bitCast(x)), @as(i16, @bitCast(imm)), x, imm);
             },
-            .mpyu_p_t_loc16 => self.p = @as(u32, self.t()) * try self.readLoc16(i.loc),
+            .mpyu_p_t_loc16 => self.p = @as(u32, self.t()) * try self.readLoc16As(class, i.loc),
 
             // Status registers. ST0/ST1 are pushed as raw 16-bit words.
             .push_st0 => try self.push16(@bitCast(self.st0)),
@@ -2118,9 +2144,9 @@ pub const Cpu = struct {
 
             // Interrupt registers. Cycle counts assumed (not checked on hardware):
             // 2 for the read-modify-write forms, 5 for MOV IER (pipeline protected).
-            .mov_loc16_ier => try self.store16(try self.resolve(i.loc, .w16), self.ier),
+            .mov_loc16_ier => try self.store16(try self.resolveAs(class, i.loc, .w16), self.ier),
             .mov_ier_loc16 => {
-                self.ier = try self.readLoc16(i.loc);
+                self.ier = try self.readLoc16As(class, i.loc);
                 cyc = 5;
             },
             .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
@@ -2146,18 +2172,18 @@ pub const Cpu = struct {
             },
 
             // FPU status moves.
-            .mov32_mem32_stf => try self.write32(try self.resolve(i.loc, .w32), @bitCast(self.stf)),
-            .mov32_stf_mem32 => self.stf = @bitCast(try self.readLoc32(i.loc)),
+            .mov32_mem32_stf => try self.write32(try self.resolveAs(class, i.loc, .w32), @bitCast(self.stf)),
+            .mov32_stf_mem32 => self.stf = @bitCast(try self.readLoc32As(class, i.loc)),
 
             // VCU CRC-32 (polynomial 0x04C11DB7, MSB first, not reflected).
             .vcrcclr => self.vcrc = 0,
             .vcrc32l_1, .vcrc32h_1 => {
-                const v = try self.readLoc16(i.loc);
+                const v = try self.readLoc16As(class, i.loc);
                 const byte: u8 = @truncate(if (opcode == .vcrc32l_1) v else v >> 8);
                 self.vcrc = crc32Byte(self.vcrc, byte);
             },
-            .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32(i.loc),
-            .vmov32_mem32_vcrc => try self.write32(try self.resolve(i.loc, .w32), self.vcrc),
+            .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32As(class, i.loc),
+            .vmov32_mem32_vcrc => try self.write32(try self.resolveAs(class, i.loc, .w32), self.vcrc),
         }
 
         return .{ .pc = new_pc, .cycles = @intCast(cyc), .event = event };

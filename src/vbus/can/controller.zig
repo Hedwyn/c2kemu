@@ -316,10 +316,9 @@ pub const Controller = struct {
         if (offset < core_offset) return self.ss_regs.read((offset - mcanss_offset) >> 1, width);
         if (offset >= ecc_offset) return 0;
         const local = (offset - core_offset) >> 1;
-        const now = self.timeNow();
         switch (local & ~@as(mmio.Offset, 1)) {
-            Regs.offsetOf("TSCV") => self.regs.set("TSCV", self.timestampAt(now.ps)),
-            Regs.offsetOf("TOCV") => self.regs.set("TOCV", self.timeoutValue(now.ps)),
+            Regs.offsetOf("TSCV") => self.regs.set("TSCV", self.timestampAt(self.timeNow().ps)),
+            Regs.offsetOf("TOCV") => self.regs.set("TOCV", self.timeoutValue(self.timeNow().ps)),
             Regs.offsetOf("PSR") => {
                 const value = self.regs.read(local, width);
                 // LEC and DLEC read as "no change" once read.
@@ -337,12 +336,13 @@ pub const Controller = struct {
         return self.regs.read(local, width);
     }
 
-    /// Counters are computed from elapsed time and PSR/ECR change when read;
-    /// everything else only changes at the times `cyclesUntilChange` reports.
+    /// Counters are computed from elapsed time; everything else only changes at
+    /// the times `cyclesUntilChange` reports. PSR and ECR reads clear fields
+    /// without rescheduling anything.
     pub fn readNeedsSync(offset: mmio.Offset) bool {
         if (offset < core_offset or offset >= ecc_offset) return false;
         return switch ((offset - core_offset) >> 1 & ~@as(mmio.Offset, 1)) {
-            Regs.offsetOf("TSCV"), Regs.offsetOf("TOCV"), Regs.offsetOf("PSR"), Regs.offsetOf("ECR") => true,
+            Regs.offsetOf("TSCV"), Regs.offsetOf("TOCV") => true,
             else => false,
         };
     }

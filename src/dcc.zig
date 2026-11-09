@@ -75,6 +75,13 @@ pub const Dcc = struct {
         return self.regs.read(offset, width);
     }
 
+    /// STATUS only changes when a measurement ends, at the time
+    /// `cyclesUntilChange` reports; the live counters are not modelled.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        _ = offset;
+        return false;
+    }
+
     pub fn write(self: *Dcc, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         const was_enabled = self.enabled();
         self.regs.write(offset, value, width);

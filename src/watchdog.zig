@@ -95,6 +95,13 @@ pub const Watchdog = struct {
         return self.regs.read(offset, width);
     }
 
+    /// WDCNTR moves one count at a time, at the times `cyclesUntilChange`
+    /// reports: no register is computed from elapsed time.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        _ = offset;
+        return false;
+    }
+
     pub fn write(self: *Watchdog, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         if (width == .w32) {
             self.write(offset, value & 0xFFFF, .w16);
