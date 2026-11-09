@@ -75,7 +75,6 @@ const Options = struct {
     flash_image: ?[]const u8 = null,
     real_time_mode: ?emu.pacing.Mode = null,
     real_time_resolution: ?[]const u8 = null,
-    realtime_latency: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -102,7 +101,6 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
-    .{ .name = "realtime_latency", .help = "Runs paced to real time: emulated time kept this far behind the wall clock, e.g. 500us (default: 0)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -140,11 +138,6 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     } else null;
-    const realtime_latency_ps: u64 = if (params.options.realtime_latency) |text| emu.timebase.parseDuration(text) catch {
-        try out.print("invalid --realtime_latency {s}: expected a number with a unit, s, ms, us or ns (e.g. 500us)\n", .{text});
-        try out.flush();
-        return;
-    } else 0;
     const paced_slice_ps: u64 = if (params.options.real_time_resolution) |text| emu.timebase.parseDuration(text) catch 0 else default_paced_slice_ps;
     if (paced_slice_ps == 0) {
         try out.print("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)\n", .{params.options.real_time_resolution.?});
@@ -419,7 +412,7 @@ pub fn main(init: std.process.Init) !void {
     };
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
-    pacer = .start(io, time.nowPs(), realtime_latency_ps);
+    pacer = .start(io, time.nowPs());
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         run_state.stop(.fault);
@@ -459,8 +452,6 @@ pub fn main(init: std.process.Init) !void {
     if (run.pacer) |p| {
         try out.print("real time ({t}, slices of ", .{real_time_mode});
         try emu.timebase.formatSeconds(run.paced_slice_ps, out);
-        try out.print(", latency budget ", .{});
-        try emu.timebase.formatSeconds(realtime_latency_ps, out);
         try out.print("): ", .{});
         try p.writeReport(time.nowPs(), out);
         try out.print("\n", .{});

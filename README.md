@@ -289,8 +289,7 @@ follows it:
 * `accurate` (default with `--can`): before each slice of emulated time
   (`--real_time_resolution`, default `100us`), the emulator waits until the wall
   clock reaches the end of the slice, then polls the host and runs the slice.
-  Emulated time stays within one slice behind the wall clock, plus an optional
-  latency budget (`--realtime_latency`, default 0). Host frames enter the
+  Emulated time stays within one slice behind the wall clock. Host frames enter the
   virtual bus at the emulated time of their kernel receive timestamp; frames
   sent to the host leave one slice after their end of frame (the emulation
   freezes until then), so a host round trip takes one slice more than on
@@ -315,6 +314,42 @@ wrong timing as seen by the host: they are counted in the run report, and
 warned about as they happen (the first one at once, then at most one summary per
 second while frames stay late).
 Without `--max_cycles` / `--max_time`, a run with `--can` lasts until Ctrl-C.
+
+### Choosing a mode
+
+Measured with `mcan_echo` bridged to `vcan0`, 1 kHz host requests, on a desktop
+host (`delay` = request to echo on the host, minus the echo's own frame time
+and firmware reaction):
+
+| | `lazy` | `accurate` 20 us | `accurate` 100 us | `accurate` 1 ms |
+|---|---|---|---|---|
+| extra response delay | run-ahead (up to ~1 s) | 20 us | 100 us | 1 ms |
+| response jitter (p97 − p1) | > 100 us | ~13 us | ~13 us | ~14 us |
+| real-time load | ~79 % | ~58 % | ~57 % | ~59 % |
+
+* `accurate` keeps request / response timing exact up to the constant delay of
+  one slice. The resolution barely changes the load: smaller slices only cost
+  more waits. Long slices let the host CPU idle longer between waits; on hosts
+  scaling their frequency down when idle, this has caused lags of tens of
+  milliseconds.
+* `lazy` suits firmware mostly sending: replies to the host come late by the
+  run-ahead, and host frames are not read while the emulation is frozen on a
+  frame it sends, so bursts arriving meanwhile can overflow the socket buffer.
+* In `accurate` mode, a host stall longer than the slice (sleep waking up late,
+  preemption) sends frames late: a few percent of the frames on a loaded
+  desktop.
+
+`tools/realtime_check.py` measures these numbers on the current host (`vcan0`
+and can-utils required, skipped otherwise) and checks them against thresholds:
+
+```
+python3 tools/realtime_check.py                     # mcan_echo, cangen bursts, per mode
+python3 tools/realtime_check.py --runs accurate:100us --count 7000
+python3 tools/realtime_check.py --scenario passive --image fw.hex --duration 60 -- --board board.toml
+```
+
+The `passive` scenario runs firmware sending on its own: period and jitter per
+identifier, no frame sent late.
 
 ## Plugins
 

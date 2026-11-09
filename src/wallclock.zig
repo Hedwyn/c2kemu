@@ -4,13 +4,11 @@
 //!
 //! The map is affine, anchored at the start of the paced run:
 //!
-//!   emulated(wall) = anchor_ps + (wall - anchor_wall) - latency
-//!   wall(emulated) = anchor_wall + (emulated - anchor_ps) + latency
+//!   emulated(wall) = anchor_ps + (wall - anchor_wall)
+//!   wall(emulated) = anchor_wall + (emulated - anchor_ps)
 //!
 //! Wall time is CLOCK_MONOTONIC (`Io.Clock.awake`), which NTP steps do not
-//! move. The latency budget runs emulated time a constant amount behind the
-//! wall clock, leaving room to see host events before their emulated time is
-//! reached. Kernel timestamps (socket receive times) are CLOCK_REALTIME: the
+//! move. Kernel timestamps (socket receive times) are CLOCK_REALTIME: the
 //! map keeps the REALTIME - MONOTONIC offset, sampled again every
 //! `refresh_period` to follow clock steps and NTP slewing.
 //!
@@ -29,16 +27,14 @@ pub const WallClock = struct {
     /// Monotonic wall time and emulated time at the anchor.
     anchor_wall: Io.Timestamp,
     anchor_ps: u64,
-    /// Emulated time runs this far behind the wall clock.
-    latency_ps: u64 = 0,
     /// CLOCK_REALTIME - CLOCK_MONOTONIC, and the monotonic time it was
     /// sampled at.
     realtime_offset: Io.Duration = .zero,
     offset_sampled_at: Io.Timestamp = .zero,
 
     /// Anchors emulated time `now_ps` at the current wall time.
-    pub fn start(io: Io, now_ps: u64, latency_ps: u64) WallClock {
-        var clock: WallClock = .{ .anchor_wall = .now(io, .awake), .anchor_ps = now_ps, .latency_ps = latency_ps };
+    pub fn start(io: Io, now_ps: u64) WallClock {
+        var clock: WallClock = .{ .anchor_wall = .now(io, .awake), .anchor_ps = now_ps };
         clock.sampleRealtimeOffset(io);
         return clock;
     }
@@ -47,14 +43,14 @@ pub const WallClock = struct {
     /// the emulated time origin.
     pub fn virtualAt(self: *const WallClock, wall: Io.Timestamp) u64 {
         const elapsed_ps = @as(i128, self.anchor_wall.durationTo(wall).nanoseconds) * ps_per_ns;
-        const ps = @as(i128, self.anchor_ps) + elapsed_ps - self.latency_ps;
+        const ps = @as(i128, self.anchor_ps) + elapsed_ps;
         return std.math.cast(u64, @max(ps, 0)) orelse std.math.maxInt(u64);
     }
 
     /// First monotonic wall time (to the nanosecond) at which emulated time
     /// `ps` is reached.
     pub fn wallAt(self: *const WallClock, ps: u64) Io.Timestamp {
-        const offset_ps = @as(i128, ps) - self.anchor_ps + self.latency_ps;
+        const offset_ps = @as(i128, ps) - self.anchor_ps;
         const offset_ns: i96 = @intCast(std.math.divCeil(i128, offset_ps, ps_per_ns) catch unreachable);
         return self.anchor_wall.addDuration(.fromNanoseconds(offset_ns));
     }
@@ -83,27 +79,17 @@ pub const WallClock = struct {
 
 const testing = std.testing;
 
-fn testClock(latency_ps: u64) WallClock {
-    return .{ .anchor_wall = .fromNanoseconds(5_000_000_000), .anchor_ps = 2_000_000, .latency_ps = latency_ps };
-}
+const test_clock: WallClock = .{ .anchor_wall = .fromNanoseconds(5_000_000_000), .anchor_ps = 2_000_000 };
 
-test "no latency: emulated time follows the wall clock from the anchor" {
-    const clock = testClock(0);
+test "emulated time follows the wall clock from the anchor" {
+    const clock = test_clock;
     try testing.expectEqual(2_000_000, clock.virtualAt(.fromNanoseconds(5_000_000_000)));
     try testing.expectEqual(2_000_000 + 1_500_000, clock.virtualAt(.fromNanoseconds(5_000_001_500)));
     try testing.expectEqual(Io.Timestamp.fromNanoseconds(5_000_001_500), clock.wallAt(2_000_000 + 1_500_000));
 }
 
-test "latency budget: emulated time runs behind the wall clock" {
-    const clock = testClock(500_000_000); // 500 us
-    try testing.expectEqual(0, clock.virtualAt(.fromNanoseconds(5_000_000_000)));
-    try testing.expectEqual(2_000_000, clock.virtualAt(.fromNanoseconds(5_000_500_000)));
-    try testing.expectEqual(Io.Timestamp.fromNanoseconds(5_000_500_000), clock.wallAt(2_000_000));
-    try testing.expectEqual(Io.Timestamp.fromNanoseconds(5_001_500_000), clock.wallAt(1_002_000_000));
-}
-
 test "wallAt rounds up to the nanosecond, virtualAt inverts it" {
-    const clock = testClock(250_000);
+    const clock = test_clock;
     for ([_]u64{ 2_000_000, 2_000_001, 2_000_999, 7_123_456_789, 1_000_000_000_000 }) |ps| {
         const wall = clock.wallAt(ps);
         try testing.expect(clock.virtualAt(wall) >= ps);
@@ -112,13 +98,13 @@ test "wallAt rounds up to the nanosecond, virtualAt inverts it" {
 }
 
 test "wall times before the origin map to 0" {
-    const clock = testClock(0);
+    const clock = test_clock;
     try testing.expectEqual(0, clock.virtualAt(.fromNanoseconds(0)));
     try testing.expectEqual(0, clock.virtualAt(.fromNanoseconds(4_999_998_000)));
 }
 
 test "kernel REALTIME timestamps go through the offset" {
-    var clock = testClock(0);
+    var clock = test_clock;
     clock.realtime_offset = .fromSeconds(1_700_000_000);
     const realtime: Io.Timestamp = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s + 5_000_010_000);
     try testing.expectEqual(2_000_000 + 10_000_000, clock.virtualAtRealtime(realtime));
@@ -126,7 +112,7 @@ test "kernel REALTIME timestamps go through the offset" {
 
 test "offset sampled at start, refreshed after the period" {
     const io = testing.io;
-    var clock: WallClock = .start(io, 0, 0);
+    var clock: WallClock = .start(io, 0);
     const offset_ns = clock.realtime_offset.nanoseconds;
     const now_real: Io.Timestamp = .now(io, .real);
     const now_awake: Io.Timestamp = .now(io, .awake);

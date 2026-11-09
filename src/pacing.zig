@@ -190,12 +190,11 @@ pub const Pacer = struct {
     wait_error_total_ns: u64 = 0,
     max_wait_error_ns: u64 = 0,
 
-    /// Anchors the wall clock map at `now_ps`, emulated time then running
-    /// `latency_ps` behind the wall clock. Lowers the timer slack of the
+    /// Anchors the wall clock map at `now_ps`. Lowers the timer slack of the
     /// calling thread (Linux) so that short sleeps wake up on time.
-    pub fn start(io: Io, now_ps: u64, latency_ps: u64) Pacer {
+    pub fn start(io: Io, now_ps: u64) Pacer {
         if (builtin.os.tag == .linux) _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
-        return .{ .io = io, .clock = .start(io, now_ps, latency_ps) };
+        return .{ .io = io, .clock = .start(io, now_ps) };
     }
 
     /// Emulated time minus the emulated time the wall clock maps to now:
@@ -281,7 +280,7 @@ pub const Pacer = struct {
 
 test "waits for the wall clock to reach the slice end, counts late slices" {
     const io = std.testing.io;
-    var pacer: Pacer = .start(io, 0, 0);
+    var pacer: Pacer = .start(io, 0);
     pacer.tolerance_ps = 1_000_000_000; // 1 ms
     try pacer.pace(2_000_000_000);
     try std.testing.expect(pacer.driftPs(2_000_000_000) <= 0);
@@ -292,15 +291,6 @@ test "waits for the wall clock to reach the slice end, counts late slices" {
     try pacer.pace(2_000_000_000);
     try std.testing.expectEqual(1, pacer.late_slices);
     try std.testing.expect(pacer.max_lag_ps >= 3_000_000_000);
-}
-
-test "latency budget delays the wall time an emulated time is reached" {
-    const io = std.testing.io;
-    var pacer: Pacer = .start(io, 0, 3_000_000_000); // 3 ms
-    const start = pacer.clock.anchor_wall;
-    try pacer.pace(1_000_000_000);
-    try std.testing.expect(start.untilNow(io, .awake).nanoseconds >= 4 * std.time.ns_per_ms);
-    try std.testing.expectEqual(0, pacer.late_slices);
 }
 
 test "lag log: first late frame at once, then one summary per second while frames stay late" {
@@ -341,7 +331,7 @@ test "lag log: first late frame at once, then one summary per second while frame
 
 test "short waits end within tens of microseconds of the deadline" {
     const io = std.testing.io;
-    var pacer: Pacer = .start(io, 0, 0);
+    var pacer: Pacer = .start(io, 0);
     var end_ps: u64 = 0;
     for (0..20) |_| {
         end_ps += 50_000_000; // 50 us
