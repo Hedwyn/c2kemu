@@ -1,0 +1,40 @@
+C2000 emulator
+Copyright (C) 2026 Baptiste Pestourie
+
+This project is licensed under the GNU Lesser General Public License,
+version 3 only (SPDX: LGPL-3.0-only). See LICENSE. The LGPL is an additional
+set of permissions on top of the GNU General Public License version 3, whose
+text is provided in COPYING.
+
+Every source file carries an SPDX-License-Identifier tag. Where a file's tag
+differs from the above, the tag prevails:
+  - include/c2k_plugin.h and include/c2k_plugin.zig (the plugin API) are
+    licensed under MIT, so that plugins can include them freely.
+  - Files under examples/ are not covered by the LGPL. See examples/NOTICE.
+
+Plugin exception
+----------------
+
+Additional permission under section 7 of the GNU GPL version 3, as
+incorporated by the LGPL version 3:
+
+A "plugin" is a work that interacts with the emulator only through the plugin
+API (include/c2k_plugin.h, include/c2k_plugin.zig). A plugin is not a work
+based on the emulator. You may license, modify and distribute a plugin under
+terms of your choice, including proprietary terms, and without providing its
+source code, including when it is compiled into the emulator.
+
+When you convey an emulator build containing a plugin, the LGPL still applies
+to the emulator itself (license notices, source of the emulator and of your
+modifications to it). The obligations of section 4 of the LGPL version 3
+(Minimal Corresponding Source, relinking) do not extend to the plugin.
+
+This exception does not cover a work that uses emulator internals beyond the
+plugin API.
+
+Trademarks
+----------
+
+"Texas Instruments", "C2000" and "TMS320" are trademarks of Texas Instruments
+Incorporated. This project is not affiliated with, nor endorsed by, Texas
+Instruments.

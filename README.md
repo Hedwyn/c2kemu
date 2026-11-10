@@ -483,3 +483,12 @@ Closing GTKWave before the end of the run stops the export; the emulator prints
 
 The tests also use `examples/led_blink/led_blink.dis`, the `dis2000` listing
 produced by the example's Makefile, to cross-check the instruction decoder.
+
+## License
+
+The emulator is licensed under the LGPL-3.0 (`LICENSE`, `COPYING`, `NOTICE`).
+The plugin API headers are MIT, and plugins can be closed source. Files under
+`examples/` are not LGPL: MIT, except the linker script, which is derived from
+C2000Ware (BSD-3-Clause, see `examples/NOTICE`).
+
+Not affiliated with, nor endorsed by, Texas Instruments.
