@@ -51,8 +51,8 @@ kanban-plugin: board
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), pre-resolved operands in the decode cache #later
 - [ ] RPT kernels: `RPT || VCRC32L/H` (not `repeatable()` yet), RPT block `MOV` fill/copy forms, MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`: not in the ISA subset) #M7
 - [ ] Production bootloader: `boxupdater flash` over vcan0 fails with `flash_error` on the first segment (0x00086000), check flash API / flash programming path #later
-- [ ] Real time: host stalls longer than the slice send frames late (~3 % of the production bootloader's frames on a desktop, wait error up to 2 ms), and slices of 500 us - 1 ms lag by tens of ms on hosts down-clocking idle cores (core seen at 1.8 GHz instead of 4.3): try `/dev/cpu_dma_latency`, SCHED_FIFO when permitted, longer busy-waits, core pinning of the emulation thread #M8
-- [ ] Real time: remaining blocking calls on the emulation thread in paced runs: `out` prints (FD notice, export notices), live export / VCD / pin log flushes per slice, lag-free `Run.slices` stdout #M8
+- [ ] Real time: emulation thread preempted on its pinned core sends frames late (32 / 12052 of the production bootloader's frames in 60 s, up to 1.5 ms): SCHED_FIFO when permitted (CAP_SYS_NICE / RLIMIT_RTPRIO), `/dev/cpu_dma_latency`, isolated core; test on a host with privileges #M8
+- [ ] Bench: MIPS move by up to 6 % with the placement of code the bench never runs (`mcan_echo` after the trace ring rewrite); `Cpu.run` aligned to 64 bytes, `mcan_echo` still −3 % vs the M8 baseline. Look at hot loop alignment inside `Cpu.run` #later
 ## Todo
 
 - [ ] [[M1.6 Hardware validation]] #M1
@@ -62,9 +62,7 @@ kanban-plugin: board
 
 ## In progress
 
-- [ ] [[M8.5 Host IO thread]] #M8
 - [ ] [[M8.4 Real-time timing validation]] #M8
-- [ ] [[M8.1 Wall clock map and pacing]] #M8
 - [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M3.1 ISA coverage audit]] #M3
 - [ ] [[M3.2 ISA extension]] #M3
@@ -76,6 +74,10 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M8.5 Host IO thread]] #M8
+- [x] [[M8.1 Wall clock map and pacing]] #M8
+- [x] Real time: no blocking output on the emulation thread in paced runs: run text output, pin / bus logs and exports through spools written by a background thread #M8
+- [x] Real time: emulation thread pinned to one CPU in paced runs (`--real_time_cpu`), host I/O thread on the other cores #M8
 - [x] [[M8.3 Lag reporting]] #M8
 - [x] [[M8.2 Timed host CAN traffic]] #M8
 - [x] [[M7.1 Throughput baseline and profiling]] #M7

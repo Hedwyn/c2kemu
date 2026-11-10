@@ -13,6 +13,9 @@
 //! wall time not spent waiting, i.e. how much of the host CPU the emulation
 //! needs to keep up.
 //!
+//! The host frames read at the end of a wait are only complete once the host
+//! reader thread has caught up with it (`ReadBarrier`).
+//!
 //! Host bridges also freeze the emulation (`waitForPs`) until frames they send
 //! are due on the wall clock; in `lazy` mode, these are the only waits. Waits
 //! call the `idle_hook` regularly, so that the emulation thread keeps taking
@@ -30,6 +33,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const timebase = @import("timebase.zig");
 const WallClock = @import("wallclock.zig").WallClock;
+const Waker = @import("util/root.zig").Waker;
 
 const ps_per_ns = 1000;
 
@@ -109,6 +113,45 @@ pub const IdleHook = struct {
         self.on_idle(self.ctx);
     }
 };
+
+/// Host input read up to a wall time. In `accurate` mode the pacer takes host
+/// frames in at the end of each wait: the frames the kernel received before
+/// then must be in the rings by that time. A reader thread (host I/O) sleeping
+/// when a frame arrives only reads it tens of microseconds later, and the frame
+/// would be taken a slice late. The pacer therefore requests the end of each
+/// wait (`requested_ns`); the reader wakes up for it, reads the host and
+/// publishes how far it read (`read_ns`), and the pacer waits for it.
+pub const ReadBarrier = struct {
+    /// End of the pacer's wait (awake clock), 0: none.
+    requested_ns: std.atomic.Value(i64) = .init(0),
+    /// Every host frame received before this wall time (awake clock) was read.
+    read_ns: std.atomic.Value(i64) = .init(0),
+    /// Wakes the reader after a request, null: never asleep.
+    waker: ?*Waker = null,
+    /// Waits for the reader given up after `max_read_wait`.
+    timeouts: u64 = 0,
+
+    /// Reader: wall time to read the host at, past `read_ns`; null when none
+    /// is requested.
+    pub fn pending(self: *const ReadBarrier) ?i64 {
+        const requested = self.requested_ns.load(.acquire);
+        return if (requested > self.read_ns.load(.monotonic)) requested else null;
+    }
+
+    /// Reader: every frame received before `start_ns`, when its pass over the
+    /// host interfaces started, was read.
+    pub fn publish(self: *ReadBarrier, start_ns: i64) void {
+        self.read_ns.store(start_ns, .release);
+    }
+
+    fn request(self: *ReadBarrier, deadline_ns: i64) void {
+        self.requested_ns.store(deadline_ns, .release);
+        if (self.waker) |waker| waker.wake();
+    }
+};
+
+/// Longest wait for the reader past the end of a wait (`ReadBarrier`).
+const max_read_wait: Io.Duration = .fromMicroseconds(500);
 
 /// Time between two calls of the idle hook during a wait.
 const idle_period: Io.Duration = .fromMilliseconds(1);
@@ -217,6 +260,8 @@ pub const Pacer = struct {
     max_wait_error_ns: u64 = 0,
     /// Called at least every `idle_period` during waits.
     idle_hook: ?IdleHook = null,
+    /// `pace` waits for the host to be read up to the end of its waits.
+    read_barrier: ?*ReadBarrier = null,
 
     /// Anchors the wall clock map at `now_ps`. Lowers the timer slack of the
     /// calling thread (Linux) so that short sleeps wake up on time.
@@ -241,7 +286,13 @@ pub const Pacer = struct {
         const wall: Io.Timestamp = .now(self.io, .awake);
         self.clock.refresh(self.io, wall);
         const deadline = self.clock.wallAt(slice_end_ps);
-        if (deadline.nanoseconds > wall.nanoseconds) return self.waitUntil(wall, deadline);
+        if (deadline.nanoseconds > wall.nanoseconds) {
+            if (self.read_barrier) |barrier| barrier.request(@intCast(deadline.nanoseconds));
+            try self.waitUntil(wall, deadline);
+            if (self.read_barrier) |barrier| self.awaitRead(barrier, deadline);
+            return;
+        }
+        // Behind: frames still unread are late anyway.
         const lag_ps: u64 = @intCast(@min(-self.driftAt(slice_end_ps, wall), std.math.maxInt(u64)));
         self.max_lag_ps = @max(self.max_lag_ps, lag_ps);
         if (lag_ps > self.tolerance_ps) self.late_slices += 1;
@@ -258,6 +309,24 @@ pub const Pacer = struct {
             return 0;
         }
         return @intCast(@as(i128, deadline.durationTo(wall).nanoseconds) * ps_per_ns);
+    }
+
+    /// Busy-waits until the reader read the host up to `deadline`, at most
+    /// `max_read_wait`. Counted in the waited time.
+    fn awaitRead(self: *Pacer, barrier: *ReadBarrier, deadline: Io.Timestamp) void {
+        const deadline_ns: i64 = @intCast(deadline.nanoseconds);
+        if (barrier.read_ns.load(.acquire) >= deadline_ns) return;
+        const wait_start: Io.Timestamp = .now(self.io, .awake);
+        const give_up = deadline.addDuration(max_read_wait);
+        var now = wait_start;
+        while (barrier.read_ns.load(.acquire) < deadline_ns) : (now = .now(self.io, .awake)) {
+            if (now.nanoseconds >= give_up.nanoseconds) {
+                barrier.timeouts += 1;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+        self.waited_ns += @intCast(wait_start.durationTo(now).nanoseconds);
     }
 
     /// Samples the REALTIME - MONOTONIC offset of the map again when due, for

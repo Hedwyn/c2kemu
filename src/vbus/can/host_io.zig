@@ -6,12 +6,16 @@
 //! buffer. The I/O thread keeps reading host frames (kernel receive
 //! timestamps) into the RX rings of the bridges, and sends the frames of their
 //! TX rings at their due wall time, independently of what the emulation thread
-//! does. It also writes the lag warnings.
+//! does. It also writes the lag warnings. In `accurate` mode, it reads the host
+//! at the end of each pacer wait (`pacing.ReadBarrier`), so that the frames
+//! received before it are taken in the slice that follows.
 //!
 //! The thread sleeps in `ppoll` on the host interfaces and a wake-up eventfd,
 //! until the next frame is due (it keeps polling for a short while after
-//! traffic); it busy-waits the last `spin_margin_ns`, as the
-//! pacer does. Interfaces without a file descriptor are polled.
+//! traffic); it busy-waits the last `spin_margin_ns`, as the pacer does.
+//! Interfaces without a file descriptor are polled. In `accurate` mode it
+//! never sleeps, and takes a core: a frame can be pushed microseconds before
+//! its due time, less than a wake-up takes.
 //!
 //! @date: 09.11.2026
 //! @author: Baptiste Pestourie
@@ -21,6 +25,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const linux = std.os.linux;
 const bridge_mod = @import("bridge.zig");
+const affinity = @import("../../affinity.zig");
+const Waker = @import("../../util/root.zig").Waker;
+const pacing = @import("../../pacing.zig");
 
 const HostBridge = bridge_mod.HostBridge;
 
@@ -37,6 +44,9 @@ const idle_timeout_ns = 10 * std.time.ns_per_ms;
 const hot_period_ns = 500_000;
 /// Period at which the host is read while the thread is hot.
 const hot_poll_ns = 20_000;
+/// A read requested by the pacer at most this long before a frame is due is
+/// made right after sending the frame (the pacer waits that much longer).
+const merge_window_ns = 20_000;
 /// Polling period for hosts without file descriptor.
 const poll_period_ns = 50_000;
 
@@ -44,7 +54,7 @@ pub const HostIo = struct {
     io: Io,
     gpa: std.mem.Allocator,
     bridges: []const *HostBridge,
-    waker: bridge_mod.Waker,
+    waker: Waker,
     /// Eventfd and host descriptors, for `ppoll`.
     poll_fds: []std.posix.pollfd,
     /// Some host has no file descriptor.
@@ -53,6 +63,13 @@ pub const HostIo = struct {
     last_activity: Io.Timestamp = .zero,
     stop_requested: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    /// CPUs the thread runs on, null: any. Set before `start`.
+    cpus: ?affinity.CpuSet = null,
+    /// Reads the host at the wall times the pacer requests. Set before
+    /// `start`.
+    barrier: ?*pacing.ReadBarrier = null,
+    /// Last read request of the pacer `service` planned for.
+    planned_request_ns: i64 = 0,
 
     pub fn init(io: Io, gpa: std.mem.Allocator, bridges: []const *HostBridge) !HostIo {
         const result = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
@@ -89,6 +106,7 @@ pub const HostIo = struct {
     /// Starts the thread. `self` and the bridges must not move until `stop`.
     pub fn start(self: *HostIo) !void {
         for (self.bridges) |bridge| bridge.link.waker = &self.waker;
+        if (self.barrier) |barrier| barrier.waker = &self.waker;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
@@ -101,6 +119,7 @@ pub const HostIo = struct {
         thread.join();
         self.thread = null;
         for (self.bridges) |bridge| bridge.link.waker = null;
+        if (self.barrier) |barrier| barrier.waker = null;
     }
 
     fn wakeUp(self: *HostIo) void {
@@ -110,6 +129,8 @@ pub const HostIo = struct {
 
     fn run(self: *HostIo) void {
         if (builtin.os.tag == .linux) _ = linux.prctl(@intFromEnum(linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+        // Best effort: the thread runs anywhere otherwise.
+        if (self.cpus) |*cpus| affinity.pinCurrentThread(cpus) catch {};
         while (!self.stop_requested.load(.acquire)) {
             const now: Io.Timestamp = .now(self.io, .awake);
             const next_due = self.service(now);
@@ -123,52 +144,81 @@ pub const HostIo = struct {
         }
     }
 
-    /// One pass over the bridges: host frames read, due frames sent, lags
-    /// reported. Returns the wall time the next frame is due at.
+    /// One pass over the bridges: due frames sent, host frames read, lags
+    /// reported. Returns the wall time the next frame is due at, or the pacer
+    /// wants the host read at.
     pub fn service(self: *HostIo, now: Io.Timestamp) ?Io.Timestamp {
-        var next_due: ?Io.Timestamp = null;
+        var next_tx: ?Io.Timestamp = null;
         for (self.bridges) |bridge| {
-            if (bridge.sendDue(now)) |due| {
-                if (next_due == null or due.nanoseconds < next_due.?.nanoseconds) next_due = due;
-            }
+            if (bridge.sendDue(now)) |due| next_tx = earliest(next_tx, due);
             if (bridge.readHost() != 0 or bridge.link.tx.frontShared() != null) self.last_activity = now;
             bridge.reportLags();
         }
-        return next_due;
+        const barrier = self.barrier orelse return next_tx;
+        barrier.publish(@intCast(now.nanoseconds));
+        const requested_ns = barrier.pending() orelse return next_tx;
+        self.planned_request_ns = requested_ns;
+        // A read requested shortly before a send is made right after the
+        // send: reading first would delay it by the read's syscalls.
+        if (next_tx) |tx| if (tx.nanoseconds >= requested_ns and tx.nanoseconds - requested_ns <= merge_window_ns) return tx;
+        return earliest(next_tx, .fromNanoseconds(requested_ns));
+    }
+
+    fn earliest(a: ?Io.Timestamp, b: Io.Timestamp) Io.Timestamp {
+        const first = a orelse return b;
+        return if (b.nanoseconds < first.nanoseconds) b else first;
+    }
+
+    /// Whether the pacer requested a read `service` has not planned for.
+    fn newRequest(self: *HostIo) bool {
+        const barrier = self.barrier orelse return false;
+        const requested_ns = barrier.pending() orelse return false;
+        return requested_ns != self.planned_request_ns;
     }
 
     /// Hot wait: no syscall (the host is read again every `hot_poll_ns`), so
     /// that the thread loads its core, and the SMT sibling of the emulation
-    /// thread, as little as possible. Returns when a frame is waiting to be sent.
-    fn spin(self: *HostIo, since: Io.Timestamp) void {
+    /// thread, as little as possible. Returns early when `next_due` comes
+    /// within the spin margin, a frame is pushed (none was waiting), or the
+    /// pacer requests a read.
+    fn spin(self: *HostIo, since: Io.Timestamp, next_due: ?Io.Timestamp) void {
         var now = since;
         while (since.durationTo(now).nanoseconds < hot_poll_ns) : (now = .now(self.io, .awake)) {
-            for (self.bridges) |bridge| if (bridge.link.tx.frontShared() != null) return;
+            if (next_due) |due| {
+                if (now.durationTo(due).nanoseconds <= spin_margin_ns) return;
+            } else for (self.bridges) |bridge| if (bridge.link.tx.frontShared() != null) return;
+            if (self.newRequest()) return;
             std.atomic.spinLoopHint();
         }
     }
 
     fn wait(self: *HostIo, now: Io.Timestamp, next_due: ?Io.Timestamp) void {
-        if (self.last_activity.durationTo(now).nanoseconds < hot_period_ns) return self.spin(now);
         var timeout_ns: i64 = idle_timeout_ns;
         if (self.polled_hosts) timeout_ns = poll_period_ns;
         if (next_due) |due| {
             const until_ns = now.durationTo(due).nanoseconds - spin_margin_ns;
             if (until_ns <= 0) {
-                // Busy-wait: sending right at the due time matters more than
-                // reading host frames, which carry kernel timestamps.
+                // Busy-wait: sending (or reading for the pacer) right at the
+                // due time matters more than reading host frames as they
+                // arrive, which carry kernel timestamps.
                 var spun: Io.Timestamp = now;
                 while (spun.nanoseconds < due.nanoseconds) : (spun = .now(self.io, .awake)) std.atomic.spinLoopHint();
                 return;
             }
             timeout_ns = @min(timeout_ns, @as(i64, @intCast(until_ns)));
         }
+        // `accurate` (read barrier): frames are pushed between 0 and one slice
+        // before their due time, often closer than a wake-up from `ppoll`
+        // (5-15 us), which made 4-6 % of them late.
+        if (self.barrier != null or self.last_activity.durationTo(now).nanoseconds < hot_period_ns) return self.spin(now, next_due);
         self.waker.announceSleep();
         defer self.waker.announceWake();
         // A frame pushed before `sleeping` was seen would not wake the thread:
         // one pushed to an empty ring is the only one that changes the next
         // due time.
         if (next_due == null) for (self.bridges) |bridge| if (bridge.link.tx.frontShared() != null) return;
+        // Same for a read requested by the pacer.
+        if (self.newRequest()) return;
         var timeout: linux.timespec = .{ .sec = @divTrunc(timeout_ns, std.time.ns_per_s), .nsec = @rem(timeout_ns, std.time.ns_per_s) };
         const ready = linux.ppoll(self.poll_fds.ptr, self.poll_fds.len, &timeout, null);
         if (linux.errno(ready) == .SUCCESS and self.poll_fds[0].revents != 0) {
@@ -179,7 +229,6 @@ pub const HostIo = struct {
 };
 
 const testing = std.testing;
-const pacing = @import("../../pacing.zig");
 const can = @import("bus.zig");
 const Frame = can.Frame;
 

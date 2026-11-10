@@ -17,6 +17,7 @@
 const std = @import("std");
 const Io = std.Io;
 const trace = @import("../trace.zig");
+const util = @import("../util/root.zig");
 pub const output = @import("output.zig");
 pub const vcd = @import("vcd.zig");
 
@@ -50,6 +51,8 @@ pub const Options = struct {
     /// Wall-clock time between writes to streamed targets. Plain files are
     /// written when their buffer fills.
     flush_ms: u32 = 50,
+    /// Writes made by this thread while it runs, null: by the caller.
+    spool_thread: ?*util.SpoolThread = null,
 };
 
 /// Splits a comma-separated pattern list, e.g. `gpio.GPIO1*,GPIO31`.
@@ -119,7 +122,8 @@ pub const Backend = union(Kind) {
                 const self = try gpa.create(Vcd);
                 errdefer gpa.destroy(self);
                 try self.output.open(options.io, spec.target, &self.buffer);
-                errdefer self.output.close();
+                errdefer self.output.close(gpa);
+                if (options.spool_thread) |thread| try self.output.spool(gpa, thread);
                 self.encoder = .init(self.output.writer(), options.signals, options.vcd_signals, &self.events);
                 self.flush_interval = if (self.output.streaming) .fromMilliseconds(options.flush_ms) else null;
                 self.last_flush = Io.Clock.awake.now(options.io);
@@ -177,7 +181,7 @@ pub const Backend = union(Kind) {
     pub fn destroy(self: Backend, gpa: std.mem.Allocator) void {
         switch (self) {
             .vcd => |b| {
-                b.output.close();
+                b.output.close(gpa);
                 gpa.destroy(b);
             },
         }

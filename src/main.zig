@@ -75,6 +75,7 @@ const Options = struct {
     flash_image: ?[]const u8 = null,
     real_time_mode: ?emu.pacing.Mode = null,
     real_time_resolution: ?[]const u8 = null,
+    real_time_cpu: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -101,6 +102,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
+    .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -125,8 +127,10 @@ pub fn main(init: std.process.Init) !void {
     // streams to stdout.
     var exports_to_stdout = false;
     for (export_specs) |spec| exports_to_stdout = exports_to_stdout or spec.target == .stdout;
+    // Streaming (no positional writes): lag warnings come from another writer
+    // on the same file, which would otherwise overwrite them.
     var out_buffer: [4096]u8 = undefined;
-    var out_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
+    var out_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
     const out = &out_file_writer.interface;
 
     var arg_it = try init.minimal.args.iterateAllocator(arena);
@@ -227,6 +231,23 @@ pub fn main(init: std.process.Init) !void {
         .lazy => {},
         .accurate => if (params.options.real_time_mode == null) try out.print("real-time mode: accurate (host CAN interface attached)\n", .{}),
     }
+    // Paced runs: the emulation thread stays on one core (see `affinity.zig`).
+    var placement: ?emu.affinity.Placement = null;
+    if (real_time_mode != .fast) {
+        const text = params.options.real_time_cpu;
+        const pinned = text == null or !std.mem.eql(u8, text.?, "none");
+        const cpu = if (text) |t| std.fmt.parseInt(usize, t, 10) catch null else emu.affinity.currentCpu();
+        if (pinned) placement = if (cpu) |c| emu.affinity.plan(c) catch null else null;
+        if (pinned and placement == null) {
+            try out.print("invalid --real_time_cpu {s}: expected a CPU this process may run on, or none\n", .{text orelse "(default)"});
+            try out.flush();
+            return;
+        }
+        if (placement) |p| {
+            try emu.affinity.pinCurrentThread(&emu.affinity.single(p.emulation_cpu));
+            try out.print("real time: emulation thread on CPU {d}\n", .{p.emulation_cpu});
+        }
+    }
     if (params.options.flash_image) |path| {
         if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20))) |bytes| {
             emu.flash_image.restore(&mem, bytes) catch |err| {
@@ -314,6 +335,17 @@ pub fn main(init: std.process.Init) !void {
         b.resets.len,
     });
 
+    // Paced runs: the run's text output and exports are written by a background
+    // thread, so that the emulation thread never blocks on them. The thread owns
+    // `out` while it runs: during the run, text goes to `run_out`.
+    const paced = real_time_mode != .fast;
+    var spool_thread: emu.util.SpoolThread = try .init();
+    defer spool_thread.deinit(arena);
+    var run_out_buffer: [4096]u8 = undefined;
+    var run_out_spool: emu.util.Spool = .init(out, &run_out_buffer, if (paced) try arena.alloc(u8, 1 << 18) else &.{});
+    if (paced) try spool_thread.add(arena, &run_out_spool);
+    const run_out = if (paced) &run_out_spool.interface else out;
+
     const LogTap = emu.vbus.i2c_taps.LogTap;
     var bus_logs: std.ArrayList(*LogTap) = .empty;
     if (params.options.log_bus) |text| {
@@ -324,7 +356,7 @@ pub fn main(init: std.process.Init) !void {
             } else false;
             if (!selected) continue;
             const log = try arena.create(LogTap);
-            log.* = .init(arena, out, try std.fmt.allocPrint(arena, "i2c.{s}", .{name}));
+            log.* = .init(arena, run_out, try std.fmt.allocPrint(arena, "i2c.{s}", .{name}));
             try b.attachI2cTap(name, .of(LogTap, log));
             try bus_logs.append(arena, log);
         };
@@ -360,7 +392,7 @@ pub fn main(init: std.process.Init) !void {
         try b.attachI2cTap(name, .of(SignalTap, signals));
     };
     var log_buffer: [256]emu.trace.Event = undefined;
-    var pin_log: emu.trace.LogSubscriber = .init(out, bus.signals.items, &log_buffer);
+    var pin_log: emu.trace.LogSubscriber = .init(run_out, bus.signals.items, &log_buffer);
     const log_pins = params.options.log_pins;
     if (log_pins) try bus.subscribe(arena, pin_log.registration(&.{"gpio.*"}));
 
@@ -371,6 +403,7 @@ pub fn main(init: std.process.Init) !void {
         .vcd_signals = vcd_signals,
         .date = formatDate(io, &date_buffer),
         .flush_ms = params.options.flush_ms,
+        .spool_thread = if (paced) &spool_thread else null,
     };
     const backends = try arena.alloc(emu.data_backends.Backend, export_specs.len);
     var backend_count: usize = 0;
@@ -388,7 +421,7 @@ pub fn main(init: std.process.Init) !void {
         .cpu = &cpu,
         .time = &time,
         .bus = &bus,
-        .out = out,
+        .out = run_out,
         .markers = if (marks.len != 0) markers else null,
         .pin_log = if (log_pins) &pin_log else null,
         .bus_logs = bus_logs.items,
@@ -405,7 +438,7 @@ pub fn main(init: std.process.Init) !void {
     // Lag warnings are written by the I/O thread: own writer, so that it does not
     // share `out` with the emulation thread. One write per warning.
     var lag_buffer: [512]u8 = undefined;
-    var lag_file_writer: Io.File.Writer = .init(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
+    var lag_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
     for (bridges.items) |bridge| bridge.lag_log.out = &lag_file_writer.interface;
     if (real_time_mode != .fast) for (bridges.items) |bridge| {
         bridge.node.timing = .{
@@ -424,10 +457,21 @@ pub fn main(init: std.process.Init) !void {
     for (bridges.items, host_nodes) |bridge, *node| node.* = &bridge.node;
     var host_io: emu.vbus.can_host_io.HostIo = try .init(io, arena, host_nodes);
     defer host_io.deinit();
+    if (placement) |p| host_io.cpus = p.io_cpus;
+    var read_barrier: emu.pacing.ReadBarrier = .{};
+    if (real_time_mode == .accurate and bridges.items.len != 0) {
+        pacer.read_barrier = &read_barrier;
+        host_io.barrier = &read_barrier;
+    }
     if (bridges.items.len != 0) try host_io.start();
+    // What is buffered goes out first.
+    try out.flush();
+    if (paced) try spool_thread.start();
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
         host_io.stop();
+        run_out.flush() catch {};
+        spool_thread.stop();
         run_state.stop(.fault);
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
@@ -442,6 +486,8 @@ pub fn main(init: std.process.Init) !void {
     };
     const wall_ns = wall_start.untilNow(io, .awake).toNanoseconds();
     host_io.stop();
+    try run_out.flush();
+    spool_thread.stop();
     run_state.stop(reason);
     for (bus_logs.items) |log| try log.finish();
     for (backends) |backend| try backend.finish(time.nowPs());
@@ -476,6 +522,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print(", max lag ", .{});
             try emu.timebase.formatSeconds(p.max_lag_ps, out);
             try out.print("\n", .{});
+            if (read_barrier.timeouts != 0) try out.print("{d} slices started before the host was read up to their start\n", .{read_barrier.timeouts});
         }
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});

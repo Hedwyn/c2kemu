@@ -990,7 +990,12 @@ pub const Cpu = struct {
 
     /// Steps until `max_cycles` have elapsed (checked between instructions).
     /// Returns the event that stopped execution early, or `.none`.
-    pub fn run(self: *Cpu, max_cycles: u64) Error!Event {
+    ///
+    /// Aligned to a cache line: the interpreter loop is inlined here, and its
+    /// throughput moved by up to 6 % with the placement of unrelated code
+    /// (seen on `mcan_echo` after a change in the trace bus, a path the bench
+    /// never executes).
+    pub fn run(self: *Cpu, max_cycles: u64) align(64) Error!Event {
         self.attention = true;
         while (self.cycles < max_cycles) {
             // Blocks do not handle repeats (RPT, RPTB): those step.

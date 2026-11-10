@@ -159,6 +159,33 @@ pub fn Ring(comptime T: type) type {
             return true;
         }
 
+        /// Producer: pushes as many of `values` as fit, published at once.
+        /// Returns the number pushed; the others are not counted in `dropped`.
+        pub fn pushManyShared(self: *Self, values: []const T) usize {
+            var write_index = self.write_index;
+            var pushed: usize = 0;
+            while (pushed < values.len) {
+                const read_index = self.cached_read_index;
+                // End of the free slots that follow `write_index` in memory.
+                const free_end = if (read_index > write_index)
+                    read_index - 1
+                else if (read_index == 0) self.buffer.len - 1 else self.buffer.len;
+                if (free_end == write_index) {
+                    const fresh = @atomicLoad(usize, &self.read_index, .acquire);
+                    if (fresh == read_index) break;
+                    self.cached_read_index = fresh;
+                    continue;
+                }
+                const count = @min(free_end - write_index, values.len - pushed);
+                @memcpy(self.buffer[write_index..][0..count], values[pushed..][0..count]);
+                pushed += count;
+                write_index += count;
+                if (write_index == self.buffer.len) write_index = 0;
+            }
+            if (pushed != 0) @atomicStore(usize, &self.write_index, write_index, .release);
+            return pushed;
+        }
+
         /// Consumer: `readable` for items pushed by another thread.
         pub fn readableShared(self: *Self) []const T {
             const read_index = self.read_index;
@@ -311,4 +338,22 @@ test "two threads: producer and consumer, in order" {
         if (items.len == 0) std.atomic.spinLoopHint() else ring.releaseShared(items.len);
     }
     producer.join();
+}
+
+test "two threads: bulk pushes fill the free slots across the wrap" {
+    var buffer: [5]u8 = undefined;
+    var ring: Ring(u8) = .init(&buffer);
+    try testing.expectEqual(3, ring.pushManyShared("abc"));
+    try testing.expectEqualSlices(u8, "ab", ring.readableShared()[0..2]);
+    ring.releaseShared(2);
+    // Two slots before the end, one after the wrap; one stays free.
+    try testing.expectEqual(3, ring.pushManyShared("defg"));
+    try testing.expectEqual(0, ring.pushManyShared("x"));
+    try testing.expectEqual(0, ring.overflows());
+    // Consumer side: what it saw last first ("c"), then up to the wrap.
+    try testing.expectEqualSlices(u8, "c", ring.readableShared());
+    ring.releaseShared(1);
+    try testing.expectEqualSlices(u8, "de", ring.readableShared());
+    ring.releaseShared(2);
+    try testing.expectEqualSlices(u8, "f", ring.readableShared());
 }

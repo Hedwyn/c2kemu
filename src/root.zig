@@ -31,6 +31,7 @@ pub const hooks = @import("hooks.zig");
 pub const flash_api = @import("flash_api.zig");
 pub const probes = @import("probes.zig");
 pub const util = @import("util/root.zig");
+pub const affinity = @import("affinity.zig");
 pub const pacing = @import("pacing.zig");
 pub const wallclock = @import("wallclock.zig");
 pub const vbus = @import("vbus/root.zig");

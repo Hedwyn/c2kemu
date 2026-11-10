@@ -6,13 +6,19 @@
 //! Output is buffered and written when the buffer is full or on `flush`. Nothing
 //! is ever rewritten once written (no seeking), so pipes behave like files.
 //! Anything but a regular file is a stream: backends flush it periodically, and a
-//! reader closing it shows up as `readerGone`.
+//! reader closing it shows up as `readerGone`. In runs paced to real time, the
+//! writes are made by a background thread (`spool`).
 //!
 //! @date: 02.11.2026
 //! @author: Baptiste Pestourie
 
 const std = @import("std");
 const Io = std.Io;
+const util = @import("../util/root.zig");
+
+/// Bytes in flight to a spooled output: tens of milliseconds of a busy live
+/// export.
+const spool_ring_len = 1 << 20;
 
 pub const Target = union(enum) {
     /// Path to a file, created or truncated. A named pipe works too: opening it
@@ -36,6 +42,8 @@ pub const Output = struct {
     /// Not a regular file: a pipe, a terminal, a socket.
     streaming: bool,
     file_writer: Io.File.Writer,
+    /// Set by `spool`: writes go through it.
+    spooled: ?*util.Spool = null,
 
     pub fn open(self: *Output, io: Io, target: Target, buffer: []u8) !void {
         const file, const owned = switch (target) {
@@ -52,23 +60,45 @@ pub const Output = struct {
         };
     }
 
+    /// Writes go through `thread` from now on, while it runs. Called before
+    /// `writer`.
+    pub fn spool(self: *Output, gpa: std.mem.Allocator, thread: *util.SpoolThread) !void {
+        const spooled = try gpa.create(util.Spool);
+        errdefer gpa.destroy(spooled);
+        const buffer = try gpa.alloc(u8, 4096);
+        errdefer gpa.free(buffer);
+        const ring = try gpa.alloc(u8, spool_ring_len);
+        errdefer gpa.free(ring);
+        spooled.* = .init(&self.file_writer.interface, buffer, ring);
+        try thread.add(gpa, spooled);
+        self.spooled = spooled;
+    }
+
     pub fn writer(self: *Output) *Io.Writer {
+        if (self.spooled) |spooled| return &spooled.interface;
         return &self.file_writer.interface;
     }
 
     pub fn flush(self: *Output) Io.Writer.Error!void {
-        try self.file_writer.interface.flush();
+        try self.writer().flush();
     }
 
     /// Whether the last write failed because nothing reads the stream anymore.
     pub fn readerGone(self: *const Output) bool {
+        // The file writer belongs to the spool thread until it fails.
+        if (self.spooled) |spooled| if (!spooled.failure()) return false;
         const err = self.file_writer.err orelse return false;
         return err == error.BrokenPipe;
     }
 
     /// Closes the file, without flushing.
-    pub fn close(self: *Output) void {
+    pub fn close(self: *Output, gpa: std.mem.Allocator) void {
         if (self.owned) self.file.close(self.io);
+        if (self.spooled) |spooled| {
+            gpa.free(spooled.interface.buffer);
+            gpa.free(spooled.ring.buffer);
+            gpa.destroy(spooled);
+        }
     }
 };
 

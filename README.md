@@ -315,6 +315,14 @@ warned about as they happen (the first one at once, then at most one summary per
 second while frames stay late).
 Without `--max_cycles` / `--max_time`, a run with `--can` lasts until Ctrl-C.
 
+In `lazy` and `accurate` modes the emulation thread is pinned to one CPU
+(`--real_time_cpu <n>`, default: the CPU it starts on; `none` to leave it to the
+scheduler): moved between cores, it ran up to 2.4x slower for hundreds of
+milliseconds. Host sockets belong to an I/O thread running on the other cores;
+in `accurate` mode it never sleeps, so that mode takes two cores. Text output
+and exports are written by a background thread, so that a slow terminal or
+viewer does not hold the emulation back.
+
 ### Choosing a mode
 
 Measured with `mcan_echo` bridged to `vcan0`, 1 kHz host requests, on a desktop
@@ -324,20 +332,19 @@ and firmware reaction):
 | | `lazy` | `accurate` 20 us | `accurate` 100 us | `accurate` 1 ms |
 |---|---|---|---|---|
 | extra response delay | run-ahead (up to ~1 s) | 20 us | 100 us | 1 ms |
-| response jitter (p97 − p1) | > 100 us | ~13 us | ~13 us | ~14 us |
-| real-time load | ~79 % | ~58 % | ~57 % | ~59 % |
+| response jitter (p97 − p1) | > 100 us | ~13 us | ~13 us | ~13 us |
+| real-time load | ~79 % | ~57 % | ~56 % | ~55 % |
 
 * `accurate` keeps request / response timing exact up to the constant delay of
   one slice. The resolution barely changes the load: smaller slices only cost
-  more waits. Long slices let the host CPU idle longer between waits; on hosts
-  scaling their frequency down when idle, this has caused lags of tens of
-  milliseconds.
+  more waits.
 * `lazy` suits firmware mostly sending: replies to the host come late by the
-  run-ahead, and host frames are not read while the emulation is frozen on a
-  frame it sends, so bursts arriving meanwhile can overflow the socket buffer.
-* In `accurate` mode, a host stall longer than the slice (sleep waking up late,
-  preemption) sends frames late: a few percent of the frames on a loaded
-  desktop.
+  run-ahead, and host frames read during a run-ahead reach the firmware all at
+  once, which can overflow its receive FIFO (about 3 requests in 4 echoed in the
+  test above).
+* The emulation thread being preempted (other tasks on its core) still sends
+  frames late, by up to ~2 ms: 0.3-1 % of the frames on a desktop. Real-time
+  scheduling or an isolated core would avoid it; both need privileges.
 
 `tools/realtime_check.py` measures these numbers on the current host (`vcan0`
 and can-utils required, skipped otherwise) and checks them against thresholds:

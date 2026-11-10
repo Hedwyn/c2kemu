@@ -41,7 +41,9 @@ const std = @import("std");
 const Io = std.Io;
 const can = @import("bus.zig");
 const pacing = @import("../../pacing.zig");
-const Ring = @import("../../util/root.zig").Ring;
+const util = @import("../../util/root.zig");
+const Ring = util.Ring;
+const Waker = util.Waker;
 
 const Frame = can.Frame;
 
@@ -162,33 +164,6 @@ pub const Link = struct {
         gpa.free(self.rx.buffer);
         gpa.free(self.tx.buffer);
         gpa.free(self.lags.buffer);
-    }
-};
-
-/// Wakes the I/O thread out of its wait. It announces it sleeps (`sleeping`)
-/// and checks the TX rings again before: a producer pushing a frame then
-/// reading `sleeping` cannot both miss each other, and the thread is only woken
-/// (one syscall) when it sleeps. Both sides access `sleeping` with
-/// read-modify-write operations, which order the ring accesses around them.
-pub const Waker = struct {
-    /// Eventfd the I/O thread waits readable on.
-    fd: std.posix.fd_t,
-    sleeping: std.atomic.Value(u32) = .init(0),
-
-    /// Producer, after pushing a frame.
-    pub fn wake(self: *Waker) void {
-        if (self.sleeping.fetchAdd(0, .seq_cst) == 0) return;
-        const one: u64 = 1;
-        _ = std.os.linux.write(self.fd, std.mem.asBytes(&one), @sizeOf(u64));
-    }
-
-    /// I/O thread, before the last check of the rings.
-    pub fn announceSleep(self: *Waker) void {
-        _ = self.sleeping.swap(1, .seq_cst);
-    }
-
-    pub fn announceWake(self: *Waker) void {
-        self.sleeping.store(0, .monotonic);
     }
 };
 
