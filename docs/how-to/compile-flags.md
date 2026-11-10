@@ -1,0 +1,89 @@
+# Compile flags
+
+Two builds are involved: the emulator (Zig) and the firmware (TI compiler).
+
+## Emulator build options
+
+```
+zig build [options]
+```
+
+| Option | Effect |
+|---|---|
+| `-Doptimize=ReleaseFast` | optimized build, to run firmware. Required for real-time runs and live views |
+| `-Doptimize=Debug` (default) | debug build with safety checks, about four times slower |
+| `-Dplugin=<file>` | compiles a [plugin](plugins.md) in (`.zig`, `.c`, `.cpp`); repeatable |
+
+Build steps:
+
+| Step | Purpose |
+|---|---|
+| `zig build` | builds `zig-out/bin/c2000_emulator` |
+| `zig build run -- <args>` | builds and runs |
+| `zig build test` | unit tests |
+| `zig build bench` | emulation speed on the example images |
+| `zig build isa-audit -- <file.dis>...` | lists instructions of a firmware listing that the emulator does not support |
+
+## Firmware build flags
+
+The emulator runs images as the TI linker produces them; no flag is specific
+to it. The constraints come from what is emulated:
+
+| Requirement | Flag |
+|---|---|
+| ELF output | `--abi=eabi` |
+| C28x object mode, large memory model | `-v28 -ml -mt` |
+| Device: F28P65x CPU1 | linker command file and driverlib of `f28p65x`, `--define=CPU1` |
+
+The examples use two flag sets, both usable as a template.
+
+### Flash-linked (production)
+
+`examples/common.mk`, shared by all examples except `led_blink`:
+
+```make
+CFLAGS := --abi=eabi -v28 -ml -mt --float_support=fpu64 --tmu_support=tmu0 \
+          --opt_level=4 --ramfunc=on \
+          --define=CPU1 --define=_FLASH --define=_LAUNCHXL_F28P65X
+
+LFLAGS := --entry_point=code_start --stack_size=0x3F8 --heap_size=0x200 \
+          --cinit_compression=lzss --rom_model
+```
+
+| Flag | Meaning |
+|---|---|
+| `--float_support=fpu64` | hardware floating point. C2000Ware's prebuilt driverlib is built for FPU64 |
+| `--tmu_support=tmu0` | trigonometric and division instructions |
+| `--opt_level=4` | full optimization, as production firmware |
+| `--ramfunc=on`, `--define=_FLASH` | time-critical functions copied from flash to RAM at boot |
+| `--entry_point=code_start` | entry at the start of flash (0x80000) |
+| `--rom_model`, `--cinit_compression=lzss` | initialized data unpacked from flash by the C runtime at boot |
+
+The Intel hex image is produced with:
+
+```
+hex2000 --romwidth=16 --memwidth=16 -i -o fw.hex fw.out
+```
+
+### RAM-linked (debugger load)
+
+`examples/led_blink/Makefile`: `--opt_level=off`, `--define=RAM`, and the
+C2000Ware RAM linker command file (`28p65x_generic_ram_lnk_cpu1.cmd`). The
+image is loaded as a debug probe would and starts at its ELF entry point.
+
+## Check your firmware before running it
+
+The emulator covers the instructions that the compiler emits for the
+examples. For other firmware, check the image first:
+
+```
+dis2000 fw.out > fw.dis
+zig build isa-audit -- fw.dis
+```
+
+The audit lists the instructions of the listing that are not implemented.
+`make -C examples audit` runs it over all examples. An unsupported
+instruction met during a run stops it, with the address and opcode.
+
+Also check [Device support](../reference/device-support.md): firmware
+relying on interrupts does not run yet.

@@ -1,0 +1,96 @@
+# Documentation site (Zensical), published to GitHub Pages by
+# .github/workflows/docs.yml. Preview locally with `zensical serve`.
+#
+# @date: 10.11.2026
+# @author: Baptiste Pestourie
+
+[project]
+site_name = "c2000-emulator"
+site_description = "Emulator for Texas Instruments C2000 (C28x) microcontrollers"
+site_url = "https://hedwyn.github.io/c2000-emulator/"
+repo_url = "https://github.com/Hedwyn/c2000-emulator"
+repo_name = "Hedwyn/c2000-emulator"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  { "Introduction" = "index.md" },
+  { "Getting started" = [
+    { "Install the emulator" = "getting-started/install.md" },
+    { "Set up the TI toolchain" = "getting-started/toolchain.md" },
+    { "Examples" = "getting-started/examples.md" },
+    { "Compare with real hardware" = "getting-started/hardware.md" },
+  ] },
+  { "Tutorials" = [
+    { "LED blink, from source to waveform" = "tutorials/led-blink.md" },
+  ] },
+  { "How-to guides" = [
+    { "Control a run" = "how-to/run-control.md" },
+    { "Describe your board" = "how-to/board-file.md" },
+    { "Model a peripheral with a plugin" = "how-to/plugins.md" },
+    { "Choose a real-time profile" = "how-to/real-time.md" },
+    { "Connect to a host CAN interface" = "how-to/host-can.md" },
+    { "Export and view waveforms" = "how-to/waveforms.md" },
+    { "Boot from flash and program it" = "how-to/flash.md" },
+    { "Compile flags" = "how-to/compile-flags.md" },
+  ] },
+  { "Reference" = [
+    { "Command line" = "reference/cli.md" },
+    { "Board file" = "reference/board-file.md" },
+    { "Plugin API" = "reference/plugin-api.md" },
+    { "Traced signals" = "reference/signals.md" },
+    { "Device support" = "reference/device-support.md" },
+  ] },
+  { "Explanation" = [
+    { "Architecture" = "explanation/architecture.md" },
+    { "Timing model" = "explanation/timing.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true

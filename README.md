@@ -6,6 +6,11 @@ cycle-accurate timing, virtual peripherals and debugger features.
 
 First target: F28P650DK, CPU1 only (no CLA)
 
+## Documentation
+
+To run the documentation locally (requires `uvx`):
+`uvx zensical serve`
+
 ## Status
 
 The emulator loads an executable (or an Intel hex image, along with other

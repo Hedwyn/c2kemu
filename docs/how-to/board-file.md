@@ -1,0 +1,109 @@
+# Describe your board
+
+Firmware runs against a board, not a bare chip: the crystal sets its clocks,
+other parts sit on its buses, the reset pin can be pulled at any time. The
+board file describes that hardware, in TOML, and is passed with
+`--board <file>`.
+
+Without a board file, the emulator assumes a LAUNCHXL-F28P65X: 25 MHz crystal,
+nothing on the buses.
+
+On-chip configuration (pin muxing, peripheral setup) is not part of the board
+file: firmware does it through register writes, as on the device.
+
+## Start from a preset
+
+```toml
+preset = "LAUNCHXL-F28P65X"
+```
+
+A preset gives the defaults; the rest of the file overrides them.
+
+## Set the crystal
+
+```toml
+[clock]
+xtal_hz = 20_000_000    # 0 when the board has no crystal
+```
+
+Firmware selecting the crystal as PLL source then gets the SYSCLK that the
+real board would give, and emulated time follows it.
+
+## Pull the reset pin during a run
+
+```toml
+[[reset]]
+at = "250ms"
+source = "xrs"          # reset pin
+
+[[reset]]
+at = "1s"
+source = "por"          # power cycle: RAM is cleared
+```
+
+Each `[[reset]]` resets the device at that emulated time. Use it to test
+start-up code, reset cause handling, or data that must survive a warm reset.
+
+## Put a part on an I2C bus
+
+A `[[participant]]` places one part on a bus. This one puts a serial EEPROM
+at address 0x50 on I2CA:
+
+```toml
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256", file = "eeprom.bin" }
+```
+
+`model` names what answers at that address. Models are
+[plugins](plugins.md) compiled into the emulator; `params` are passed to the
+model. The same model can be used any number of times.
+
+Try it with the `i2c_eeprom` example:
+
+```
+zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig
+zig-out/bin/c2000_emulator examples/i2c_eeprom/i2c_eeprom.out \
+    --board board.toml --log_bus 'i2c.*' --log_pins
+```
+
+Each transaction is printed on one line:
+
+```
+cycle      3463400 0.019762310002 s: i2c.I2CA: S 0x50 W A 0x01 A 0x00 A P
+```
+
+`S` start, `Sr` repeated start, address and direction (`W`, `R`), bytes, `A`
+/ `N` acknowledge, `P` stop.
+
+An address without any part gets a NACK, as on a real bus.
+
+## Simulate a faulty part
+
+`fault` changes how a target behaves on the bus, without touching its model:
+
+```toml
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+fault = "nack"
+```
+
+| `fault` | Behaviour |
+|---|---|
+| `none` | default |
+| `absent` | as if the part were not populated |
+| `nack` | the part never acknowledges |
+| `stuck_busy` | the part holds the bus |
+
+This exercises the error paths of a driver (timeouts, retries), which are
+hard to trigger on real hardware.
+
+## Check the file
+
+Unknown keys, buses, models and model parameters are rejected at startup,
+with the line at fault. The [board file reference](../reference/board-file.md)
+lists every key.

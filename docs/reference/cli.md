@@ -1,0 +1,100 @@
+# Command line
+
+```
+c2000_emulator <program> [options]
+```
+
+`<program>`: C28x ELF executable (`.out`) or Intel hex image
+(`hex2000 --romwidth=16 --memwidth=16 -i`).
+
+`c2000_emulator --help` prints the same list, with short option names.
+
+Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
+
+## Run limits
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--max_cycles` | integer | 400000000 without `--max_time` nor `--can` | stops after this many CPU cycles; `0` for no limit |
+| `--max_time` | duration | none | stops after this much emulated time |
+| `--stop_at` | symbol | none | stops when execution reaches the symbol |
+
+## Images and boot
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--boot` | `auto`, `flash`, `elf` | `auto` | start address: `flash` 0x80000, `elf` ELF entry point, `auto` flash when the image programs 0x80000 |
+| `--load` | file | none | other image loaded after the program, ELF or Intel hex; repeatable |
+| `--flash_image` | file | none | flash and OTP content: restored before loading images, saved at the end of the run |
+
+## Board and host interfaces
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--board` | file | LAUNCHXL-F28P65X, no external part | [board file](board-file.md) |
+| `--can` | `<module>:<interface>[,...]` | none | bridges MCAN modules (`MCANA`, `MCANB`) to host SocketCAN interfaces |
+| `--list_plugins` | flag | | lists the plugins compiled in and exits |
+
+## Real time
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--real_time_mode` | `fast`, `lazy`, `accurate` | `accurate` with `--can`, `fast` otherwise | how emulated time follows the wall clock |
+| `--real_time_resolution` | duration | `100us` | `lazy`, `accurate`: emulated time between host interface polls (and pacing points in `accurate`) |
+| `--real_time_cpu` | CPU number, `none` | CPU the emulator starts on | `lazy`, `accurate`: CPU the emulation thread is pinned to |
+
+## Output
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--log_pins` | flag | off | prints GPIO pin changes as they happen |
+| `--log_bus` | globs | none | prints the transactions of the board buses, e.g. `i2c.*` |
+| `--stats` | flag | off | prints executed instructions and emulation speed at the end |
+| `--export` | `<kind>:<file\|->` | none | exports traced signals; repeatable. Kinds: `vcd` |
+| `--vcd` | file | none | short for `--export vcd:<file>` |
+| `--vcd_signals` | globs | `gpio.*,marker.*` | [signals](signals.md) exported to VCD |
+| `--vcd_mark` | symbols | none | adds a `marker.<symbol>` signal pulsing when execution reaches each symbol |
+| `--flush_ms` | integer | 50 | wall-clock time between writes of exports streamed to stdout or a named pipe |
+
+With an export to stdout (`-`), the emulator's text output goes to stderr.
+
+## Output format
+
+```
+entry point: 0x000000
+
+sections (words):
+  codestart        0x000000 0x000002  RAMM0
+  ...
+
+global symbols:
+  0x00c3f9 main
+  ...
+
+run:
+cycle         4398 0.000630230002 s: GPIO12 = 1
+stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
+```
+
+* Sections: name, run address and size in 16-bit words, memory region.
+* Run lines: CPU cycle count, emulated time in seconds, event.
+* Last line: PC, cycles, emulated time and stop reason.
+
+| Stop reason | Cause |
+|---|---|
+| `cycle_budget` | `--max_cycles` reached |
+| `time_limit` | `--max_time` reached |
+| `--stop_at` symbol | execution reached the symbol |
+| `ESTOP0` | firmware executed `ESTOP0` |
+| emulation error | unsupported instruction or access; PC and opcode are printed |
+| Ctrl-C | interrupted by the user |
+
+After the run, when relevant: number of device resets, ignored writes to
+flash, real-time report (drift, late slices, largest lag, real-time load, late
+host frames).
+
+## Flash image file
+
+File written by `--flash_image`: the magic `C2KFLASH`, then for each flash
+and OTP region of the memory map its start address and length in words,
+followed by the words, little-endian.

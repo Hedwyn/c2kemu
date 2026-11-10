@@ -1,0 +1,50 @@
+# Traced signals
+
+Signals available to waveform exports (`--vcd`, `--export`), selected with
+`--vcd_signals`. Names are `<scope>.<name>`; each scope is a VCD module.
+Times are emulated time in picoseconds.
+
+| Signal | Width | Description |
+|---|---|---|
+| `gpio.GPIO0` .. `gpio.GPIO255` | 1 | pin levels |
+| `marker.<symbol>` | 1 | pulse while executing the first instruction of each `--vcd_mark` symbol |
+| `clocks.sysclk_hz` | real | SYSCLK frequency |
+| `watchdog.WDCNTR` | 8 | watchdog counter |
+| `cpu.reset` | | pulse during the first instruction after a device reset, holding its cause |
+| `cpu.halted` | 1 | end of run |
+| `cpu.stop_reason` | | reason of the end of run |
+| `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
+| `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |
+| `i2c.<bus>_address` | 7 | address of the last start |
+| `i2c.<bus>_byte` | 8 | last byte |
+| `hook.<function>` | | calls of a modelled library function (Flash API) |
+
+Default selection: `gpio.*,marker.*`.
+
+## `cpu.reset` values
+
+| Value | Cause |
+|---|---|
+| 1 | power-on reset |
+| 2 | XRSn pin |
+| 3 | watchdog |
+| 4 | NMI watchdog |
+| 5 | `SIMRESET` CPU1RSn |
+| 6 | `SIMRESET` XRSn |
+
+## `cpu.stop_reason` values
+
+| Value | Reason |
+|---|---|
+| 1 | `ESTOP0` |
+| 2 | cycle budget |
+| 3 | `--stop_at` |
+| 4 | emulation error |
+| 5 | `--max_time` |
+| 6 | Ctrl-C |
+
+## Selection patterns
+
+Comma-separated globs with `*` and `?`. A pattern without dot is matched
+against the signal name (`GPIO12`), a pattern with a dot against scope and
+name (`watchdog.*`).
