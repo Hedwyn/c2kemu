@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Shared build settings for the flash-linked examples.
 #
 # Flags are those of production firmware: EABI, -O4, FPU64 + TMU0, flash-linked

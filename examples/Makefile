@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Builds every example (`make -C examples`), or runs the ISA coverage audit
 # over their dis2000 listings (`make -C examples audit`).
 #

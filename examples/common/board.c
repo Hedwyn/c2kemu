@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // LAUNCHXL-F28P65X bring-up shared by the flash-linked examples.
 //

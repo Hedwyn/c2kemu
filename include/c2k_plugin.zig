@@ -6,6 +6,7 @@
 //!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: MIT
 
 pub const abi_version: u32 = 1;
 

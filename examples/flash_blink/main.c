@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // led_blink linked to flash: boots from 0x80000, the RTS boot copies the RAM
 // functions (SysCtl_delay, Flash_initModule) through the BINIT table, then

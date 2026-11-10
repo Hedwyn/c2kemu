@@ -1,0 +1,75 @@
+/* Look modelled on zensical.org: flat, light borders, tabbed header, indigo accents. */
+:root {
+  --md-primary-fg-color: #4051b5;
+  --md-accent-fg-color: #5488e8;
+  --nav-gold: #c77700;
+  --nav-gold-bg: #ffa7241f;
+}
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #0f1117;
+  --md-default-bg-color--light: #1a1d27;
+  --md-typeset-a-color: #7da2f0;
+  --md-code-bg-color: #171a23;
+  --nav-gold: #ffa724;
+  --nav-gold-bg: #ffa72429;
+}
+
+/* Logo: indigo glyph like the brand mark on zensical.org */
+.md-header__button.md-logo svg { fill: none; color: var(--nav-gold); width: 1.6rem; height: 1.6rem; }
+
+/* Header + tabs: one bar, hairline below the tabs */
+.md-header { box-shadow: none; }
+.md-tabs { border-bottom: 1px solid var(--md-default-fg-color--lightest); }
+.md-tabs__link { opacity: 0.7; font-size: 0.72rem; }
+.md-tabs__item--active .md-tabs__link { opacity: 1; font-weight: 500; color: var(--nav-gold); }
+
+/* Titles: tight, no underline on h2 */
+.md-typeset h1 { font-weight: 700; letter-spacing: -0.03em; font-size: 2em; margin-bottom: 1em; }
+.md-typeset h2 { font-weight: 700; letter-spacing: -0.02em; font-size: 1.6em; margin: 2em 0 0.6em; border: 0; padding: 0; }
+.md-typeset h3 { font-weight: 600; letter-spacing: -0.01em; }
+
+/* Sidebar: pill for active item, small-caps-free section titles */
+.md-nav__link--active { font-weight: 500; }
+.md-nav--primary .md-nav__item .md-nav__link--active,
+.md-nav--primary .md-nav__item .md-nav__link--active code {
+  color: var(--nav-gold);
+  background: var(--nav-gold-bg);
+}
+.md-nav--secondary .md-nav__link--active { color: var(--nav-gold); background: none; }
+.md-tabs__item--active { box-shadow: inset 0 -2px 0 var(--nav-gold); }
+.md-nav--primary .md-nav__title { font-weight: 600; }
+
+/* Tables: dark header rule, row hairlines, no box */
+.md-typeset table:not([class]) {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 0.72rem;
+}
+.md-typeset table:not([class]) th {
+  background: transparent;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border-bottom: 2px solid var(--md-default-fg-color--light);
+  padding: 1em 0.8em;
+}
+.md-typeset table:not([class]) td {
+  border-top: 1px solid var(--md-default-fg-color--lightest);
+  padding: 1em 0.8em;
+}
+.md-typeset table:not([class]) tbody tr:hover { background: var(--md-default-bg-color--light); }
+
+/* Admonitions / code: flat, rounded, hairline */
+.md-typeset .admonition, .md-typeset details {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-left-width: 3px;
+  border-radius: 0.5rem;
+  box-shadow: none;
+}
+.md-typeset .highlight pre > code, .md-typeset .tabbed-set { border-radius: 0.5rem; }
+.md-typeset pre > code { border: 1px solid var(--md-default-fg-color--lightest); }
+.md-typeset code { border-radius: 0.3rem; }
+
+.md-search__form, .md-button, .md-typeset .md-button { border-radius: 0.5rem; }

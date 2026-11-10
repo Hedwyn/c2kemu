@@ -21,6 +21,7 @@
 //!
 //! @date: 27.10.2026
 //! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
 const Ringbuf = @import("util/root.zig").Ring;

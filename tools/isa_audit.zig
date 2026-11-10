@@ -17,6 +17,7 @@
 //!
 //! @date: 04.11.2026
 //! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
 const decode = @import("decode");

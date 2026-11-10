@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 NAME := flash_program
 SRCS := main.c
 

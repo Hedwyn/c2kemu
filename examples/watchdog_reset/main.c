@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Warm resets by the watchdog, alternating two causes from one boot to the
 // next:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Flash API reference sequence: erase sector 0 of flash bank 2 (0xC0000),
 // blank check it, program one 512-bit block with auto-generated ECC, then

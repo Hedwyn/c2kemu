@@ -8,8 +8,11 @@
  *    block, left untouched by the RTS init, so it survives a warm reset.
  *  - With --define=FLASH_API, the flash API library code also runs from RAM.
  *
+ * Portions derived from C2000Ware (c) Texas Instruments Incorporated, BSD-3-Clause.
+ *
  * @date: 04.11.2026
  * @author: Baptiste Pestourie
+ * SPDX-License-Identifier: BSD-3-Clause
  */
 
 MEMORY

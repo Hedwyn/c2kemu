@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-only
 """Real-time timing check of the emulator against a host SocketCAN interface.
 
 Timing of host CAN traffic (M8 real-time modes) can only be observed from the

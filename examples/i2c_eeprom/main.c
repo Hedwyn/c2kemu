@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Polled I2C controller against a 24xx serial EEPROM (24LC256 / 24AA256UID:
 // 7-bit address 0x50, 16-bit word address, 64-byte pages).

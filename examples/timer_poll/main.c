@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Millisecond time base from CPU Timer2, polled: the main loop watches the
 // timer overflow flag (TIF), counts milliseconds and toggles LED4 every

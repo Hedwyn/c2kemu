@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Runs a fixed set of computations through the compiler and RTS code paths
 // that production firmware relies on (FPU32 + TMU0 math, 32/64-bit integer

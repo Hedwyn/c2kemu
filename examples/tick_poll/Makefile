@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 NAME := tick_poll
 SRCS := main.c
 

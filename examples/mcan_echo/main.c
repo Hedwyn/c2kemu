@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Polled MCANA echo: classic CAN at 500 kbit/s, extended IDs only. Frames
 // accepted by the extended filters land in RX FIFO 0; each one is sent back

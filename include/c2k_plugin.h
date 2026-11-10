@@ -29,6 +29,7 @@
  *
  * @date: 05.11.2026
  * @author: Baptiste Pestourie
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef C2K_PLUGIN_H

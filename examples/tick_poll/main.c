@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //
 // Hot loop of a polled CAN gateway firmware: CPU Timer2 free-runs, the main
 // loop extends its 32-bit count to 64-bit ticks, converts them to

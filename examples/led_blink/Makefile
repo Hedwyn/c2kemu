@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 C2000WARE ?= $(HOME)/ti/C2000Ware_5_05_00_00
 CGT       ?= $(HOME)/ti/ti-cgt-c2000_22.6.1.LTS
 CL        := $(CGT)/bin/cl2000
