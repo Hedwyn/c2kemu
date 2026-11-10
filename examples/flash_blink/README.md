@@ -71,7 +71,7 @@ address (see `flash_blink.map`).
 ## Run in the emulator
 
 ```
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
 ```
 
 The emulator starts at 0x80000 (`--boot auto` picks it since the image

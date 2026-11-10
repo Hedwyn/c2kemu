@@ -5,11 +5,11 @@
 # @author: Baptiste Pestourie
 
 [project]
-site_name = "c2000-emulator"
+site_name = "c2kemu"
 site_description = "Emulator for Texas Instruments C2000 (C28x) microcontrollers"
-site_url = "https://hedwyn.github.io/c2000-emulator/"
-repo_url = "https://github.com/Hedwyn/c2000-emulator"
-repo_name = "Hedwyn/c2000-emulator"
+site_url = "https://hedwyn.github.io/c2kemu/"
+repo_url = "https://github.com/Hedwyn/c2kemu"
+repo_name = "Hedwyn/c2kemu"
 docs_dir = "docs"
 extra_css = ["stylesheets/extra.css"]
 site_dir = "site"

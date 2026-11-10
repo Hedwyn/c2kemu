@@ -67,7 +67,7 @@ probe would load into the device.
 ## 3. Run it
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
 ```
 
 The emulator first lists what it loaded (entry point, sections, global
@@ -95,7 +95,7 @@ The run ends by itself after 2 s of emulated time, the default budget.
 Run again for 10 s of emulated time and export the pin levels to a VCD file:
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out \
     --max_time 10s --vcd blink.vcd --vcd_mark GPIO_togglePin
 ```
 
@@ -130,7 +130,7 @@ The emulator can stream the VCD to GTKWave while it runs. `shmidcat`, which
 ships with GTKWave, feeds it:
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
     --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
     --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
 ```

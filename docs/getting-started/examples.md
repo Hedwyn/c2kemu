@@ -7,15 +7,15 @@ a starting point for your own firmware.
 
 | Example | What it does | Emulator features shown |
 |---|---|---|
-| [`led_blink`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/led_blink) | Toggles LED4 (GPIO12) every 500 ms, from RAM | basic run, pin log, waveforms |
-| [`flash_blink`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/flash_blink) | Same, linked to flash as production firmware | boot from flash, RAM functions |
-| [`timer_poll`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
-| [`watchdog_reset`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
-| [`rts_math`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
-| [`i2c_eeprom`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
-| [`mcan_echo`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
-| [`flash_program`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/flash_program) | Erases and programs a flash sector with TI's Flash API | Flash API model, persistent flash |
-| [`tick_poll`](https://github.com/Hedwyn/c2000-emulator/tree/master/examples/tick_poll) | Main loop of a polled CAN gateway | throughput benchmark |
+| [`led_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/led_blink) | Toggles LED4 (GPIO12) every 500 ms, from RAM | basic run, pin log, waveforms |
+| [`flash_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_blink) | Same, linked to flash as production firmware | boot from flash, RAM functions |
+| [`timer_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
+| [`watchdog_reset`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
+| [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
+| [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
+| [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
+| [`flash_program`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_program) | Erases and programs a flash sector with TI's Flash API | Flash API model, persistent flash |
+| [`tick_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/tick_poll) | Main loop of a polled CAN gateway | throughput benchmark |
 
 Each directory has a README with the details of the firmware and the expected
 result.
@@ -36,7 +36,7 @@ disassembly listing `<name>.dis`. Flash-linked examples also produce
 ## Run
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
 ```
 
 The [LED blink tutorial](../tutorials/led-blink.md) walks through this run

@@ -28,7 +28,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const easycli = @import("parser");
-const emu = @import("c2000_emulator");
+const emu = @import("c2kemu");
 const plugin_registry = @import("plugin_registry");
 
 // Keeps the debug messages of dependencies (host CAN interfaces) out of the

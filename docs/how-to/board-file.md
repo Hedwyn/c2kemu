@@ -65,7 +65,7 @@ Try it with the `i2c_eeprom` example:
 
 ```
 zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig
-zig-out/bin/c2000_emulator examples/i2c_eeprom/i2c_eeprom.out \
+zig-out/bin/c2kemu examples/i2c_eeprom/i2c_eeprom.out \
     --board board.toml --log_bus 'i2c.*' --log_pins
 ```
 

@@ -7,7 +7,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
-const emu = @import("c2000_emulator");
+const emu = @import("c2kemu");
 const plugin_registry = @import("plugin_registry");
 
 const board = emu.board;

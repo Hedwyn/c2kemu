@@ -40,7 +40,7 @@ pub const Encoder = struct {
     /// every signal is registered. `date` is free text.
     pub fn writeHeader(self: *Encoder, date: []const u8) Io.Writer.Error!void {
         const w = self.writer;
-        try w.print("$date {s} $end\n$version c2000_emulator $end\n$timescale 1 ps $end\n", .{date});
+        try w.print("$date {s} $end\n$version c2kemu $end\n$timescale 1 ps $end\n", .{date});
         for (self.signals, 0..) |signal, first| {
             if (!self.selects(signal) or self.scopeSeen(first)) continue;
             try w.print("$scope module {s} $end\n", .{signal.scope});
@@ -196,7 +196,7 @@ test "scopes, vectors, one timestamp per distinct time, final timestamp" {
 
     try testing.expectEqualStrings(
         \\$date today $end
-        \\$version c2000_emulator $end
+        \\$version c2kemu $end
         \\$timescale 1 ps $end
         \\$scope module gpio $end
         \\$var wire 1 ! GPIO0 $end
@@ -244,7 +244,7 @@ test "real variables" {
 
     try testing.expectEqualStrings(
         \\$date today $end
-        \\$version c2000_emulator $end
+        \\$version c2kemu $end
         \\$timescale 1 ps $end
         \\$scope module clocks $end
         \\$var real 64 ! sysclk_hz $end

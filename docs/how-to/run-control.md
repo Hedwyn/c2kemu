@@ -3,7 +3,7 @@
 A run is configured entirely on the command line:
 
 ```
-c2000_emulator <program> [options]
+c2kemu <program> [options]
 ```
 
 `<program>` is an ELF executable (`.out`) or an Intel hex image. This page
@@ -26,9 +26,9 @@ Without any option, the budget is 400,000,000 cycles: 2 s at 200 MHz. With
 `--max_time`, there is no cycle budget unless one is given.
 
 ```
-zig-out/bin/c2000_emulator fw.out --max_time 30s
-zig-out/bin/c2000_emulator fw.out --stop_at main
-zig-out/bin/c2000_emulator fw.out --max_cycles 0        # until ESTOP0 or Ctrl-C
+zig-out/bin/c2kemu fw.out --max_time 30s
+zig-out/bin/c2kemu fw.out --stop_at main
+zig-out/bin/c2kemu fw.out --max_cycles 0        # until ESTOP0 or Ctrl-C
 ```
 
 The last line of the output gives the address, cycle count, emulated time and
@@ -66,7 +66,7 @@ number of device resets, ignored CPU writes to flash, real-time lag.
 Typical use: a bootloader with its application.
 
 ```
-zig-out/bin/c2000_emulator bootloader.hex --load application.out
+zig-out/bin/c2kemu bootloader.hex --load application.out
 ```
 
 Ranges written by several images are reported; the last image loaded wins.

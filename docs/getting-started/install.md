@@ -19,8 +19,8 @@ The CAN library `canzig` is expected next to the emulator's directory:
 
 ```
 git clone https://github.com/Hedwyn/canzig.git
-git clone https://github.com/Hedwyn/c2000-emulator.git
-cd c2000-emulator
+git clone https://github.com/Hedwyn/c2kemu.git
+cd c2kemu
 ```
 
 ## Build
@@ -29,10 +29,10 @@ cd c2000-emulator
 zig build -Doptimize=ReleaseFast
 ```
 
-The executable is `zig-out/bin/c2000_emulator`. Check it:
+The executable is `zig-out/bin/c2kemu`. Check it:
 
 ```
-zig-out/bin/c2000_emulator --help
+zig-out/bin/c2kemu --help
 ```
 
 !!! tip

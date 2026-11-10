@@ -1,4 +1,4 @@
-# c2000-emulator
+# c2kemu
 
 ## The C2000 family
 
@@ -11,7 +11,7 @@ developed on a LaunchPad or on the product hardware, through a JTAG probe.
 
 ## What this project is
 
-c2000-emulator runs C2000 firmware on a PC. It takes the executable produced
+c2kemu runs C2000 firmware on a PC. It takes the executable produced
 by the TI linker (`.out`), or an Intel hex image, loads it into an emulated
 device and executes it instruction by instruction, with the cycle counts of
 the real CPU.

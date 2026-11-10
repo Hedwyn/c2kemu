@@ -1,4 +1,4 @@
-//! c2000-emulator plugin API, Zig side: the types of `c2k_plugin.h`, with the
+//! c2kemu plugin API, Zig side: the types of `c2k_plugin.h`, with the
 //! same C ABI layouts (see the header for the rules plugins follow). Zig
 //! plugins import it as the `c2k_plugin` module and declare
 //! `pub const descriptor: c2k_plugin.Plugin`; the emulator uses it to call

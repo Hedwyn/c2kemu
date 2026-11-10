@@ -18,7 +18,7 @@ request, like any other:
 
 ```
 zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig
-zig-out/bin/c2000_emulator --list_plugins
+zig-out/bin/c2kemu --list_plugins
 ```
 
 ### `eeprom_24xx`: 24xx serial EEPROM
@@ -153,7 +153,7 @@ C++ plugins include the same header as C and need C++20.
 
 ```
 zig build -Doptimize=ReleaseFast -Dplugin=path/to/my_part.c
-zig-out/bin/c2000_emulator --list_plugins
+zig-out/bin/c2kemu --list_plugins
 ```
 
 `-Dplugin` takes one `.zig`, `.c` or `.cpp` file, relative to the directory

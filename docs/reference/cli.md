@@ -1,13 +1,13 @@
 # Command line
 
 ```
-c2000_emulator <program> [options]
+c2kemu <program> [options]
 ```
 
 `<program>`: C28x ELF executable (`.out`) or Intel hex image
 (`hex2000 --romwidth=16 --memwidth=16 -i`).
 
-`c2000_emulator --help` prints the same list, with short option names.
+`c2kemu --help` prints the same list, with short option names.
 
 Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 

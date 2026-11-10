@@ -71,7 +71,7 @@ image uses it.
 ## Run in the emulator
 
 ```
-zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 100ms --log_pins
+zig-out/bin/c2kemu examples/flash_program/flash_program.out --max_time 100ms --log_pins
 ```
 
 The `Fapi_*` functions run as the emulator's Flash API model. GPIO12 goes low

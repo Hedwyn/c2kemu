@@ -19,7 +19,7 @@ Run the `mcan_echo` example, which sends back every accepted frame with
 ID + 1:
 
 ```
-zig-out/bin/c2000_emulator examples/mcan_echo/mcan_echo.out --can MCANA:vcan0
+zig-out/bin/c2kemu examples/mcan_echo/mcan_echo.out --can MCANA:vcan0
 ```
 
 In two other terminals:
@@ -50,7 +50,7 @@ of the bus, then name it in `--can`:
 ```
 sudo ip link set can0 type can bitrate 500000
 sudo ip link set can0 up
-zig-out/bin/c2000_emulator fw.out --can MCANA:can0
+zig-out/bin/c2kemu fw.out --can MCANA:can0
 ```
 
 The emulated device then appears on the physical bus as a node.
@@ -58,7 +58,7 @@ The emulated device then appears on the physical bus as a node.
 ## Several modules
 
 ```
-zig-out/bin/c2000_emulator fw.out --can MCANA:vcan0,MCANB:vcan1
+zig-out/bin/c2kemu fw.out --can MCANA:vcan0,MCANB:vcan1
 ```
 
 ## Timing

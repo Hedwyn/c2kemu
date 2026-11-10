@@ -415,7 +415,7 @@ def main() -> int:
     parser.add_argument(
         "--emulator",
         type=Path,
-        default=REPO / "zig-out/bin/c2000_emulator",
+        default=REPO / "zig-out/bin/c2kemu",
         help="emulator binary (build with -Doptimize=ReleaseFast)",
     )
     parser.add_argument(

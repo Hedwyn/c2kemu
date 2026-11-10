@@ -1,5 +1,5 @@
 /*
- * c2000-emulator plugin API.
+ * c2kemu plugin API.
  *
  * A plugin is user code acting as a participant on the emulator's virtual
  * buses: an I2C target answering transactions, or a tap observing them.

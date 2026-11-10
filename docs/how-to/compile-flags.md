@@ -18,7 +18,7 @@ Build steps:
 
 | Step | Purpose |
 |---|---|
-| `zig build` | builds `zig-out/bin/c2000_emulator` |
+| `zig build` | builds `zig-out/bin/c2kemu` |
 | `zig build run -- <args>` | builds and runs |
 | `zig build test` | unit tests |
 | `zig build bench` | emulation speed on the example images |

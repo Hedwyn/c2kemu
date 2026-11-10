@@ -1,4 +1,4 @@
-# c2000-emulator
+# c2kemu
 
 Emulator for Texas Instruments C2000 (C28x) devices. It takes executables built
 for a C2000 target (`.out` ELF files from the TI linker) and runs them with
@@ -45,7 +45,7 @@ holds the reset causes. The number of resets is printed after the run.
 ## Build and test
 
 ```
-zig build          # produces zig-out/bin/c2000_emulator
+zig build          # produces zig-out/bin/c2kemu
 zig build test
 zig build bench    # throughput on the example images, release build
 ```
@@ -80,7 +80,7 @@ the TI tools.
 ```
 zig build run -- examples/led_blink/led_blink.out --log_pins
 # or, after `zig build`:
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
 ```
 
 The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
@@ -128,7 +128,7 @@ flash, `-O4`, RAM functions copied at boot by the C runtime. Build it with
 `make -C examples/flash_blink` (TI tools, see `examples/flash_blink/README.md`).
 
 ```
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
 ```
 
 The image programs flash at 0x80000, so execution starts there, as after a
@@ -177,7 +177,7 @@ programmed). Commands are ignored while CPU1 does not hold the flash pump
 semaphore (`IPC_claimFlashSemaphore`). ECC is not modelled.
 
 ```
-zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 100ms --log_pins
+zig-out/bin/c2kemu examples/flash_program/flash_program.out --max_time 100ms --log_pins
 ```
 
 ```
@@ -199,8 +199,8 @@ at the end of the run (created when missing). What firmware programs is then
 still there on the next run, e.g. sector 0 of bank 2 after `flash_program`:
 
 ```
-zig-out/bin/c2000_emulator examples/flash_program/flash_program.out --max_time 30ms --flash_image flash.bin
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --flash_image flash.bin
+zig-out/bin/c2kemu examples/flash_program/flash_program.out --max_time 30ms --flash_image flash.bin
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --flash_image flash.bin
 ```
 
 Program images loaded in the run are written into the file too. RAM is not
@@ -220,7 +220,7 @@ byte first); `make` in the flash-linked examples produces one
 are reported, the last image loaded wins:
 
 ```
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.hex --load examples/led_blink/led_blink.out
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --load examples/led_blink/led_blink.out
 ```
 
 The program gives the start address (`--boot`): an Intel hex image without
@@ -281,7 +281,7 @@ that firmware exchanges frames with host tools and ECUs:
 ```
 sudo ip link add dev vcan0 type vcan && sudo ip link set vcan0 up
 zig build -Doptimize=ReleaseFast
-./zig-out/bin/c2000_emulator examples/mcan_echo/mcan_echo.out --can MCANA:vcan0
+./zig-out/bin/c2kemu examples/mcan_echo/mcan_echo.out --can MCANA:vcan0
 cansend vcan0 12345678#DEADBEEF     # candump vcan0 shows the echo, 12345679#DEADBEEF
 ```
 
@@ -370,7 +370,7 @@ the emulator and instantiated by name from board files (`model = "<name>"`):
 
 ```
 zig build -Dplugin=path/to/my_part.c -Dplugin=path/to/sniffer.zig
-zig-out/bin/c2000_emulator --list_plugins
+zig-out/bin/c2kemu --list_plugins
 ```
 
 Each `-Dplugin` is one `.zig`, `.c` or `.cpp` file, relative to the invocation
@@ -407,7 +407,7 @@ Traced signals (GPIO pin levels) can be exported as a VCD file, for waveform
 viewers such as GTKWave or Surfer:
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd
 gtkwave blink.vcd
 ```
 
@@ -432,7 +432,7 @@ comma-separated globs instead (`*` and `?`, matched against the name, or against
 scope and name when the pattern has a dot), e.g.:
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
     --vcd_mark GPIO_togglePin --vcd_signals 'GPIO12,marker.*,clocks.*,cpu.*'
 ```
 
@@ -454,7 +454,7 @@ debug build runs too slowly to follow:
 
 ```
 zig build -Doptimize=ReleaseFast
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
     --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
     --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
 ```
@@ -474,7 +474,7 @@ The same with a named pipe, emulator and viewer in separate terminals:
 ```
 mkfifo /tmp/blink.fifo
 shmidcat /tmp/blink.fifo | gtkwave -v -I examples/led_blink/led_blink.gtkw
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
     --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin --export vcd:/tmp/blink.fifo
 ```
 

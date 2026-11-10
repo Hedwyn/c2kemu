@@ -8,7 +8,7 @@ emulated time.
 ## Export to a file
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd
 gtkwave blink.vcd
 ```
 
@@ -22,7 +22,7 @@ signals by comma-separated globs (`*`, `?`). A pattern without dot matches
 the signal name; with a dot, scope and name:
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
     --vcd_signals 'GPIO12,clocks.*,cpu.*'
 ```
 
@@ -36,7 +36,7 @@ Available signals are listed in
 firmware is relative to the pins, and measure the time between two calls.
 
 ```
-zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --vcd blink.vcd \
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
     --vcd_mark GPIO_togglePin,SysCtl_delay
 ```
 
@@ -51,7 +51,7 @@ run.
 === "Pipe to GTKWave"
 
     ```
-    zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
+    zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
         --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
         --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
     ```
@@ -67,7 +67,7 @@ run.
     ```
 
     ```
-    zig-out/bin/c2000_emulator examples/led_blink/led_blink.out --max_time 20s \
+    zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
         --vcd_signals 'GPIO12,marker.*' --vcd_mark GPIO_togglePin \
         --export vcd:/tmp/blink.fifo
     ```
@@ -93,7 +93,7 @@ level. Two are provided:
 | `examples/watchdog_reset/watchdog_reset.gtkw` | GPIO12 and the watchdog counter, 4 s |
 
 ```
-zig-out/bin/c2000_emulator examples/watchdog_reset/watchdog_reset.out \
+zig-out/bin/c2kemu examples/watchdog_reset/watchdog_reset.out \
     --max_cycles 1000000000 --vcd_signals 'GPIO12,watchdog.*' --export vcd:- \
     | shmidcat | gtkwave -v -I examples/watchdog_reset/watchdog_reset.gtkw
 ```

@@ -1,5 +1,5 @@
 $date led_blink test $end
-$version c2000_emulator $end
+$version c2kemu $end
 $timescale 1 ps $end
 $scope module gpio $end
 $var wire 1 - GPIO12 $end

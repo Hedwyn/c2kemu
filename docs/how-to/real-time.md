@@ -48,7 +48,7 @@ the slice, reads the host frames, then runs the slice.
 * Takes two host cores: one for the emulation, one for host I/O.
 
 ```
-zig-out/bin/c2000_emulator fw.out --can MCANA:vcan0 --real_time_resolution 20us
+zig-out/bin/c2kemu fw.out --can MCANA:vcan0 --real_time_resolution 20us
 ```
 
 A smaller resolution shortens the added delay and barely changes the load.
@@ -63,7 +63,7 @@ Choose it for firmware that sends on its own and does not depend on prompt
 replies. It needs one core and leaves the host mostly idle.
 
 ```
-zig-out/bin/c2000_emulator fw.out --can MCANA:vcan0 --real_time_mode lazy
+zig-out/bin/c2kemu fw.out --can MCANA:vcan0 --real_time_mode lazy
 ```
 
 ## Figures

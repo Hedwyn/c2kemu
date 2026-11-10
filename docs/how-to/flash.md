@@ -10,7 +10,7 @@ the three cases.
 
 ```
 make -C examples/flash_blink
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
 ```
 
 The image programs address 0x80000, so execution starts there, as after a
@@ -21,7 +21,7 @@ device. `--boot flash|elf` forces the start address when needed.
 The Intel hex image works the same way:
 
 ```
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.hex --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --log_pins
 ```
 
 Hex images must be produced with 16-bit words:
@@ -40,7 +40,7 @@ detected by their symbols and replaced by a model of the flash state machine.
 
 ```
 make -C examples/flash_program
-zig-out/bin/c2000_emulator examples/flash_program/flash_program.out \
+zig-out/bin/c2kemu examples/flash_program/flash_program.out \
     --max_time 100ms --log_pins
 ```
 
@@ -72,9 +72,9 @@ images are loaded, and saved at the end of the run. It is created when
 missing.
 
 ```
-zig-out/bin/c2000_emulator examples/flash_program/flash_program.out \
+zig-out/bin/c2kemu examples/flash_program/flash_program.out \
     --max_time 30ms --flash_image flash.bin
-zig-out/bin/c2000_emulator examples/flash_blink/flash_blink.out \
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out \
     --flash_image flash.bin
 ```
 
@@ -87,15 +87,15 @@ Combine the above to emulate a device across updates:
 
 ```
 # First run: device programmed with the bootloader only.
-zig-out/bin/c2000_emulator bootloader.hex --flash_image device.bin --can MCANA:vcan0
+zig-out/bin/c2kemu bootloader.hex --flash_image device.bin --can MCANA:vcan0
 
 # Later runs: boot whatever the flash holds.
-zig-out/bin/c2000_emulator bootloader.hex --flash_image device.bin --can MCANA:vcan0
+zig-out/bin/c2kemu bootloader.hex --flash_image device.bin --can MCANA:vcan0
 ```
 
 An application flashed over CAN during one run is found by the bootloader on
 the next. To start from a device already holding both, load them together:
 
 ```
-zig-out/bin/c2000_emulator bootloader.hex --load application.hex
+zig-out/bin/c2kemu bootloader.hex --load application.hex
 ```

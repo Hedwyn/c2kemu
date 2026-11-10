@@ -96,7 +96,7 @@ from 0x80000 with RAM kept. Boot periods: 1.04, 0.60, 1.44 and 1.00 s (LED
 flashes, then 839 ms expiry or 200 ms early service):
 
 ```
-zig-out/bin/c2000_emulator examples/watchdog_reset/watchdog_reset.out \
+zig-out/bin/c2kemu examples/watchdog_reset/watchdog_reset.out \
     --max_cycles 1000000000 --vcd_signals 'GPIO12,watchdog.*' --export vcd:- \
     | shmidcat | gtkwave -v -I examples/watchdog_reset/watchdog_reset.gtkw
 ```

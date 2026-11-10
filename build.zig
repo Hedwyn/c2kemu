@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
         .module = b.dependency("canzig", .{ .target = target, .optimize = optimize }).module("socketcan"),
     };
 
-    const mod = b.addModule("c2000_emulator", .{
+    const mod = b.addModule("c2kemu", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .imports = &.{ plugin_api_import, socketcan_import },
@@ -37,13 +37,13 @@ pub fn build(b: *std.Build) void {
     const easycli = b.dependency("zig_easy_cli", .{}).module("parser");
 
     const exe = b.addExecutable(.{
-        .name = "c2000_emulator",
+        .name = "c2kemu",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "c2000_emulator", .module = mod },
+                .{ .name = "c2kemu", .module = mod },
                 .{ .name = "parser", .module = easycli },
                 .{ .name = "plugin_registry", .module = plugins },
             },
@@ -132,7 +132,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/bench.zig"),
             .target = target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "c2000_emulator", .module = bench_lib }},
+            .imports = &.{.{ .name = "c2kemu", .module = bench_lib }},
         }),
     });
     const bench_step = b.step("bench", "Report emulator throughput (MIPS) on the example images");
@@ -149,7 +149,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/ring_bench.zig"),
             .target = target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "c2000_emulator", .module = bench_lib }},
+            .imports = &.{.{ .name = "c2kemu", .module = bench_lib }},
         }),
     });
     const ring_bench_step = b.step("ring-bench", "Report ring throughput (trace bus, two threads)");
@@ -172,7 +172,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "c2000_emulator", .module = mod },
+            .{ .name = "c2kemu", .module = mod },
             .{ .name = "plugin_registry", .module = test_plugins },
         },
     }) });
@@ -186,7 +186,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "c2000_emulator", .module = mod },
+            .{ .name = "c2kemu", .module = mod },
             .{ .name = "plugin_registry", .module = eeprom_plugin },
         },
     });
