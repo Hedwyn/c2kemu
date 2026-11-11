@@ -1453,7 +1453,7 @@ test "run stops at the first instruction boundary reaching the cycle budget, in 
 
 test "run follows code rewritten between slices and an unknown opcode stops it" {
     // ADDB ACC,#1 twice, then an undecodable word.
-    var b = try Bench.init(&.{ 0x0901, 0x0901, 0xFFFF });
+    var b = try Bench.init(&.{ 0x0901, 0x0901, 0xE5FF });
     defer b.deinit();
     try t.expectError(error.UnknownOpcode, b.cpu.run(1000));
     try t.expectEqual(0x8002, b.cpu.pc);
@@ -1526,7 +1526,7 @@ test "ESTOP0 reports a software breakpoint" {
 }
 
 test "unknown opcode" {
-    var b = try Bench.init(&.{0x0000});
+    var b = try Bench.init(&.{0xE5FF});
     defer b.deinit();
     try t.expectError(error.UnknownOpcode, b.cpu.step());
 }
@@ -2867,4 +2867,268 @@ test "interrupt entries and returns published on the trace bus" {
         try t.expectEqual(e[0], event.signal);
         try t.expectEqual(e[1], event.value);
     }
+}
+
+// ISR and fault instructions.
+
+test "ASP / NASP" {
+    // ASP ; NASP ; NASP
+    var b = try Bench.init(&.{ 0x761B, 0x7617, 0x7617 });
+    defer b.deinit();
+    b.cpu.sp = 0x401;
+    try b.exec(1, 1);
+    try t.expectEqual(0x402, b.cpu.sp);
+    try t.expect(b.cpu.st1.spa);
+    try b.exec(1, 1);
+    try t.expectEqual(0x401, b.cpu.sp);
+    try t.expect(!b.cpu.st1.spa);
+    // SPA clear: no operation.
+    try b.exec(1, 1);
+    try t.expectEqual(0x401, b.cpu.sp);
+}
+
+test "PUSH / POP of T:ST0, DP:ST1, ARn:ARm, DP, IFR, DBGIER" {
+    var b = try Bench.init(&.{
+        0x7619, 0x7609, 0x760F, 0x760B, 0x760A, 0x760E, // PUSH T:ST0, DP:ST1, AR3:AR2, DP, IFR, DBGIER
+        0x7612, 0x0002, 0x7603, 0x7605, 0x7601, 0x7615, // POP DBGIER, IFR, DP, AR3:AR2, DP:ST1, T:ST0
+    });
+    defer b.deinit();
+    const c = &b.cpu;
+    c.xt = 0x1234_5678;
+    c.st0 = @bitCast(@as(u16, 0x0055));
+    c.st1 = @bitCast(@as(u16, 0x8A0B));
+    c.dp = 0x0300;
+    c.xar[2] = 0xAAAA_2222;
+    c.xar[3] = 0xBBBB_3333;
+    c.ifr = 0x0042;
+    c.dbgier = 0x0081;
+    for (0..6) |_| try b.exec(1, 1);
+    try t.expectEqual(0x409, c.sp);
+    try t.expectEqual(0x1234_0055, try b.rd32(0x400));
+    try t.expectEqual(0x0300_8A0B, try b.rd32(0x402));
+    try t.expectEqual(0x3333_2222, try b.rd32(0x404));
+    try t.expectEqual(0x0300, try b.rd(0x406));
+    try t.expectEqual(0x0042, try b.rd(0x407));
+    try t.expectEqual(0x0081, try b.rd(0x408));
+
+    c.xt = 0;
+    c.st0 = .{};
+    c.st1 = .{};
+    c.dp = 0;
+    c.xar[2] = 0xAAAA_0000;
+    c.xar[3] = 0xBBBB_0000;
+    c.ifr = 0;
+    c.dbgier = 0;
+    try b.exec(5, 1);
+    try t.expectEqual(0x0081, c.dbgier);
+    try b.exec(5, 1);
+    try t.expectEqual(0x0042, c.ifr);
+    try b.exec(1, 1);
+    try t.expectEqual(0x0300, c.dp);
+    try b.exec(1, 1);
+    // ARnH halves unchanged.
+    try t.expectEqual(0xAAAA_2222, c.xar[2]);
+    try t.expectEqual(0xBBBB_3333, c.xar[3]);
+    c.dp = 0;
+    try b.exec(5, 1);
+    try t.expectEqual(0x8A0B, @as(u16, @bitCast(c.st1)));
+    try t.expectEqual(0x0300, c.dp);
+    try b.exec(1, 1);
+    // TL unchanged.
+    try t.expectEqual(0x1234_0000, c.xt);
+    try t.expectEqual(0x0055, @as(u16, @bitCast(c.st0)));
+    try t.expectEqual(0x400, c.sp);
+}
+
+test "PUSH RB / POP RB of an active repeat block" {
+    // PUSH RB ; NOP ; POP RB ; NOP
+    var b = try Bench.init(&.{ 0xFFF0, 0x7700, 0xFFF1, 0x7700 });
+    defer b.deinit();
+    const block: cpu_mod.RepeatBlock = .{ .start = 0x8000, .end = 0x8004, .count = 5 };
+    b.cpu.rptb = block;
+    try b.exec(1, 1);
+    try t.expectEqual(cpu_mod.rb_ra | 4 << 23 | 4 << 16 | 5, try b.rd32(0x400));
+    b.cpu.rptb = null;
+    try b.exec(1, 1);
+    // Resumed from RSIZE, RE and RC around the next PC.
+    try b.exec(1, 1);
+    try t.expectEqual(block, b.cpu.rptb.?);
+    try t.expectEqual(0x400, b.cpu.sp);
+}
+
+test "__interrupt function with FPU and RPTB saves interrupting a repeat block" {
+    // Main: repeat block of two NOPs. ISR, as cl2000 emits it for an
+    // `__interrupt` function using the FPU and a repeat block:
+    //   ASP ; PUSH RB ; MOV32 *SP++,STF ; MOV32 *SP++,R0H
+    //   RPTB #2 { ADDF32 R0H,R0H,R1H }
+    //   MOV32 R0H,*--SP,UNCF ; MOV32 STF,*--SP ; POP RB ; NASP ; IRET
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    const isr = [_]u16{
+        0x761B, 0xFFF0, 0xE200, 0x00BD, 0xE203, 0x00BD,
+        0xB582, 0x0002, 0xE710, 0x0040, 0xE2AF, 0x00BE,
+        0xE280, 0x00BE, 0xFFF1, 0x7617, 0x7602,
+    };
+    for (isr, 0..) |word, k| try b.wr(@intCast(isr_base + k), word);
+    const isr_restore = isr_base + 10;
+    b.cpu.st1.vmap = false;
+    try b.wr32(2 * 1, isr_base);
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 1;
+    b.cpu.ifr = 1;
+    b.cpu.rh[0] = f32Bits(5.0);
+    b.cpu.rh[1] = f32Bits(1.0);
+    b.cpu.stf.rndf32 = true;
+    const block: cpu_mod.RepeatBlock = .{ .start = 0x8000, .end = 0x8002, .count = 3 };
+    b.cpu.rptb = block;
+    b.cpu.attention = true;
+
+    try stepTo(b, isr_base, 1 + cpu_mod.interrupt_latency);
+    _ = try b.cpu.runUntil(isr_restore, 1000);
+    // ASP aligned the odd SP left by the entry; RB saved with RAS set.
+    try t.expect(b.cpu.st1.spa);
+    try t.expectEqual(cpu_mod.rb_ras | 2 << 23 | 2 << 16 | 3, try b.rd32(0x410));
+    // The ISR's own block ran 3 times.
+    try t.expectEqual(f32Bits(8.0), b.cpu.rh[0]);
+    try t.expectEqual(null, b.cpu.rptb);
+    b.cpu.stf = .{};
+
+    _ = try b.cpu.runUntil(0x8001, 1000);
+    try t.expectEqual(block, b.cpu.rptb.?);
+    try t.expectEqual(f32Bits(5.0), b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.rndf32);
+    try t.expect(!b.cpu.st1.spa);
+    try t.expectEqual(0x400, b.cpu.sp);
+    try t.expectEqual(0, b.cpu.int_depth);
+    // The main block goes on: 3 more passes, then past its end.
+    _ = try b.cpu.runUntil(0x8002, 1000);
+    try t.expectEqual(null, b.cpu.rptb);
+}
+
+test "ITRAP0 traps through vector 19, return address after it" {
+    // ITRAP0 ; NOP, ISR: IRET
+    var b = try Bench.init(&.{ 0x0000, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * cpu_mod.illegal_vector, isr_base);
+    b.cpu.ier = 0x0001;
+    try stepTo(b, isr_base, 8);
+    try t.expect(b.cpu.st1.intm);
+    try t.expectEqual(0x0001, b.cpu.ier);
+    try t.expectEqual(cpu_mod.illegal_vector, b.cpu.int_vector);
+    try stepTo(b, 0x8001, 8);
+}
+
+test "ITRAP1 without a usable vector 19 stops on an illegal instruction" {
+    var b = try Bench.init(&.{0xFFFF});
+    defer b.deinit();
+    // VMAP = 1 without the PIE: boot ROM vector.
+    try t.expectError(error.IllegalInstruction, b.cpu.step());
+    try t.expectEqual(0x8000, b.cpu.pc);
+    try t.expectEqual(cpu_mod.VectorFault{ .vector = cpu_mod.illegal_vector, .address = null }, b.cpu.vector_fault.?);
+    // In a block too.
+    b.cpu.vector_fault = null;
+    try t.expectError(error.IllegalInstruction, b.cpu.run(100));
+    try t.expectEqual(0x8000, b.cpu.pc);
+}
+
+test "ABORTI" {
+    var b = try Bench.init(&.{0x0001});
+    defer b.deinit();
+    b.cpu.st1.dbgm = false;
+    try b.exec(2, 1);
+    try t.expect(b.cpu.st1.dbgm);
+    try t.expect(b.cpu.st1.intm);
+}
+
+/// Device raising PIE channel 1.7 (the Timer0 channel) `delay` cycles after
+/// it is first advanced.
+const AlarmDevice = struct {
+    pie: *pie_mod.Pie,
+    left: ?u64,
+
+    pub fn read(_: *AlarmDevice, _: mmio.Offset, _: mmio.Width) u32 {
+        return 0;
+    }
+
+    pub fn write(_: *AlarmDevice, _: mmio.Offset, _: u32, _: mmio.Width) void {}
+
+    pub fn tick(self: *AlarmDevice, cycles: u64) void {
+        const left = self.left orelse return;
+        if (cycles < left) {
+            self.left = left - cycles;
+            return;
+        }
+        self.left = null;
+        self.pie.raise(1, 7);
+    }
+
+    pub fn cyclesUntilChange(self: *const AlarmDevice) u64 {
+        return self.left orelse std.math.maxInt(u64);
+    }
+};
+
+/// IDLE ; ESTOP0, ISR: IRET, woken by `alarm` through PIE channel 1.7.
+fn idleBench(alarm: *AlarmDevice) !*Bench {
+    var b = try Bench.init(&.{ 0x7621, 0x7625 });
+    errdefer b.deinit();
+    try b.attachPie();
+    alarm.* = .{ .pie = &b.pie, .left = 1000 };
+    try b.mem.attach(t.allocator, 0x000C00, 8, mmio.Device.of(AlarmDevice, alarm));
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(pie_mod.channelVectorAddress(1, 7), isr_base);
+    b.pie.channel_enables[0] = 0x40;
+    b.cpu.ier = 1;
+    return b;
+}
+
+test "IDLE waits for a timer interrupt without executing instructions" {
+    var alarm: AlarmDevice = undefined;
+    var b = try idleBench(&alarm);
+    defer b.deinit();
+    b.cpu.st1.intm = false;
+    // Within the budget: stops in IDLE, time moved to the budget.
+    try t.expectEqual(cpu_mod.Event.none, try b.cpu.run(500));
+    try t.expectEqual(0x8000, b.cpu.pc);
+    try t.expectEqual(500, b.cpu.cycles);
+    try t.expectEqual(1, b.cpu.instructions);
+    try t.expect(b.cpu.st1.idlestat);
+    // Interrupt at cycle 1000: ISR, then back after IDLE.
+    try t.expectEqual(cpu_mod.Event.software_breakpoint, try b.cpu.run(100_000));
+    try t.expectEqual(0x8002, b.cpu.pc);
+    try t.expectEqual(1000 + cpu_mod.interrupt_latency + 8 + 4, b.cpu.cycles);
+    // IDLE, IRET, ESTOP0.
+    try t.expectEqual(3, b.cpu.instructions);
+    try t.expect(!b.cpu.st1.idlestat);
+}
+
+test "IDLE with INTM set resumes after it without taking the interrupt" {
+    var alarm: AlarmDevice = undefined;
+    var b = try idleBench(&alarm);
+    defer b.deinit();
+    try stepTo(b, 0x8000, 5);
+    try stepTo(b, 0x8000, 995);
+    try stepTo(b, 0x8001, 0);
+    try t.expectEqual(1, b.cpu.ifr);
+    try t.expectEqual(1, b.cpu.instructions);
+    try t.expect(!b.cpu.st1.idlestat);
+}
+
+test "IDLE with an interrupt already pending does not wait" {
+    var b = try Bench.init(&.{ 0x7621, 0x7700 });
+    defer b.deinit();
+    b.cpu.ier = 4;
+    b.cpu.ifr = 4;
+    try stepTo(b, 0x8001, 5);
+}
+
+test "IDLE in STANDBY or HALT mode is not supported" {
+    var b = try Bench.init(&.{0x7621});
+    defer b.deinit();
+    b.cpu.lpmcr = data;
+    try b.wr(data, 1);
+    try t.expectError(error.UnsupportedLowPowerMode, b.cpu.step());
+    try b.wr(data, 0);
+    try stepTo(b, 0x8000, 5);
 }

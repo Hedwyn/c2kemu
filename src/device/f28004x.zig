@@ -42,6 +42,7 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,
             .flash_semaphore = null,
+            .lpmcr = 0x05D376,
             // C2000Ware `hw_ints.h`.
             .pie_routes = &.{
                 .{ .source = .timer0, .group = 1, .channel = 7 },

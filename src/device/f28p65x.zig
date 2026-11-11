@@ -38,6 +38,7 @@ pub const device: Device = .{
         .flash_ecc = 0x05FB00,
         // In the IPC_CPUXTOCPUX frame (0x5CE00).
         .flash_semaphore = 0x05CE24,
+        .lpmcr = 0x05D366,
         // C2000Ware `hw_ints.h`.
         .pie_routes = &.{
             .{ .source = .timer0, .group = 1, .channel = 7 },

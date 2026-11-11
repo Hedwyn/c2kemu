@@ -112,6 +112,8 @@ pub const PeripheralSet = struct {
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
     flash_semaphore: ?Address,
+    /// LPMCR (CPU system registers): low-power mode entered by IDLE.
+    lpmcr: Address,
     /// PIE channels of the interrupt sources with a model. Instance sources
     /// index the instance lists above.
     pie_routes: []const pie.Route,

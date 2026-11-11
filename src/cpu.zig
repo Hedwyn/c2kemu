@@ -19,7 +19,10 @@
 //! vector fetched through the PIE (`enterInterrupt`); IRET restores the
 //! context. Interrupt state is only looked at when it may have changed (an
 //! IFR, IER or INTM write, a device that ran or was accessed), through the
-//! same `attention` path as repeat blocks and resets.
+//! same `attention` path as repeat blocks and resets. Illegal opcodes 0x0000
+//! and 0xFFFF trap through vector 19. IDLE waits for an enabled interrupt by
+//! moving emulated time from one device state change to the next
+//! (`executeIdle`).
 //!
 //! `step` runs one instruction through the decode cache. `run` decodes straight-line code once into blocks,
 //! one handler per instruction specialised at compile time for its operation (and addressing mode for the most
@@ -27,7 +30,7 @@
 //! a branch, an RPT without a repeatable instruction after it, RPTB, ESTOP0, a hook, the end of its page, or as
 //! soon as a device state change is due, a device is accessed or decoded code is overwritten: instruction,
 //! cycle and device-access timing are the same as `step`'s. RPTB loops and instructions following an RPT that
-//! was cut off are stepped.
+//! was cut off are stepped, as IDLE.
 //!
 //! Hooked functions (`hooks.zig`) are not executed: their handler runs when PC
 //! reaches their entry point.
@@ -62,12 +65,18 @@ pub const Error = error{
     InterruptVectorUnavailable,
     /// Interrupt vector null or outside executable memory. See `Cpu.vector_fault`.
     InvalidInterruptVector,
+    /// Illegal-instruction trap (ITRAP0, ITRAP1) without a usable vector 19.
+    /// See `Cpu.vector_fault`.
+    IllegalInstruction,
+    /// IDLE with LPMCR selecting STANDBY or HALT, which are not modelled.
+    UnsupportedLowPowerMode,
 } || memory.Error;
 
 /// Interrupt whose vector could not be used, reported with
 /// `error.InterruptVectorUnavailable` or `error.InvalidInterruptVector`.
 pub const VectorFault = struct {
-    /// CPU vector number (1 to 12: INT1 to INT12, through the PIE when enabled).
+    /// CPU vector number (INT1 to INT12 through the PIE channels when the PIE
+    /// is enabled).
     vector: u5,
     /// Where the vector was read, null when it was not (boot ROM).
     address: ?Address,
@@ -89,6 +98,19 @@ const rtosint_bit: u16 = 1 << 15;
 pub const interrupt_latency = 14;
 /// Cycles of INTR, TRAP and IRET.
 const software_interrupt_cycles = 8;
+/// CPU vector of the illegal-instruction trap (ILLEGAL).
+pub const illegal_vector = 19;
+/// Cycles of IDLE, up to the low-power state.
+const idle_cycles = 5;
+/// Longest jump of emulated time in one IDLE step, when neither a device
+/// change nor the cycle budget bounds it.
+const max_idle_wait: u64 = 1 << 32;
+
+/// RB (repeat block register) fields: RAS (RA saved by interrupt entry), RA
+/// (block active), RSIZE (block size, bits 29:23), RE (low 7 bits of the
+/// block's end address, bits 22:16), RC (repetitions left, bits 15:0).
+pub const rb_ras: u32 = 1 << 31;
+pub const rb_ra: u32 = 1 << 30;
 
 /// Status register 0: flags and arithmetic modes.
 pub const St0 = packed struct(u16) {
@@ -320,10 +342,19 @@ pub const Cpu = struct {
     /// Index of the current execution of a repeated instruction (0 for the
     /// first one). PREAD/PWRITE offset their program address by it.
     rpt_index: u16 = 0,
-    /// Repeat block armed by RPTB.
+    /// Repeat block armed by RPTB (RB.RA set).
     rptb: ?RepeatBlock = null,
-    /// Repeat block interrupted by the running ISR (RB.RAS), resumed by IRET.
-    rptb_suspended: ?RepeatBlock = null,
+    /// RB register (see `rb_ras`) with RA clear, while no block is active.
+    /// While `rptb` is, only its RAS bit is used: the other fields come from
+    /// `rptb` (`rbValue`). A block interrupted by an ISR is kept here (RAS)
+    /// and resumed by IRET.
+    rb: u32 = 0,
+    /// Stopped in IDLE, PC on it, until an interrupt enabled in IER is pending.
+    idle_waiting: bool = false,
+    /// Address of LPMCR, whose low-power mode IDLE enters. Unchecked when null.
+    lpmcr: ?Address = null,
+    /// Cycle count `run` / `runUntil` stops at: bounds the time an IDLE skips.
+    cycle_limit: u64 = std.math.maxInt(u64),
     /// Run RPT-repeated instructions through native kernels when possible.
     /// Cleared by tests to get the per-step reference behaviour.
     rpt_kernels: bool = true,
@@ -385,6 +416,8 @@ pub const Cpu = struct {
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
             .pie = self.pie,
+            .lpmcr = self.lpmcr,
+            .cycle_limit = self.cycle_limit,
             .pc = self.entry,
             .cycles = self.cycles,
             .instructions = self.instructions,
@@ -865,6 +898,7 @@ pub const Cpu = struct {
         // A reset requested from outside the devices since the last step is
         // applied at the end of this one.
         self.attention = true;
+        self.cycle_limit = std.math.maxInt(u64);
         return self.stepInline();
     }
 
@@ -1109,13 +1143,17 @@ pub const Cpu = struct {
         const pending = self.ifr & self.ier;
         const bit: u4 = if (pending & rtosint_bit != 0) 15 else @intCast(@ctz(pending));
         self.ifr &= ~(@as(u16, 1) << bit);
-        self.pc = try self.enterInterrupt(@as(u5, bit) + 1, self.pc, true);
+        // Woken from IDLE: returns after it.
+        const return_pc = if (self.idle_waiting) self.pc +% 1 else self.pc;
+        self.idle_waiting = false;
+        self.pc = try self.enterInterrupt(@as(u5, bit) + 1, return_pc, true);
         self.cycles += interrupt_latency;
         self.mem.advance(interrupt_latency);
     }
 
-    /// Interrupt entry common to hardware interrupts, INTR and TRAP: context
-    /// saved on the stack, ST1 set up for the ISR, repeat block suspended.
+    /// Interrupt entry common to hardware interrupts, INTR, TRAP and the
+    /// illegal-instruction trap: context saved on the stack, ST1 set up for the
+    /// ISR, repeat block suspended (RB.RAS = RA, RA = 0).
     /// Returns the ISR address. `clear_ier` clears the IER bit of `vector`
     /// (hardware interrupts and INTR, vectors 1 to 16).
     fn enterInterrupt(self: *Cpu, vector: u5, return_pc: Address, clear_ier: bool) Error!Address {
@@ -1139,7 +1177,8 @@ pub const Cpu = struct {
         st1.eallow = false;
         st1.idlestat = false;
         self.st1 = st1;
-        self.rptb_suspended = self.rptb;
+        const rb = self.rbValue();
+        self.rb = rb & ~(rb_ras | rb_ra) | (if (rb & rb_ra != 0) rb_ras else 0);
         self.rptb = null;
         self.int_depth +|= 1;
         if (self.trace) |bus| {
@@ -1182,11 +1221,60 @@ pub const Cpu = struct {
         self.mem.exit_at = 0;
     }
 
+    /// The RB register.
+    pub fn rbValue(self: *const Cpu) u32 {
+        const block = self.rptb orelse return self.rb;
+        const size: u32 = (block.end -% block.start) & 0x7F;
+        return self.rb & rb_ras | rb_ra | size << 23 | @as(u32, block.end & 0x7F) << 16 | block.count;
+    }
+
+    /// Loads RB. With RA set, the block resumes around `pc`, which must be
+    /// inside it: as the hardware, only the low 7 bits of its end address
+    /// (RE) are known, the end is the first address from `pc` matching them.
+    fn setRb(self: *Cpu, value: u32, pc: Address) void {
+        self.rb = value & ~rb_ra;
+        if (value & rb_ra == 0) {
+            self.rptb = null;
+            return;
+        }
+        const re: Address = @truncate(value >> 16 & 0x7F);
+        const size: Address = @truncate(value >> 23 & 0x7F);
+        const end = pc +% ((re -% pc) & 0x7F);
+        self.rptb = .{ .start = end -% size, .end = end, .count = @truncate(value) };
+        self.attention = true;
+    }
+
+    /// IDLE: stops at the instruction until an interrupt enabled in IER is
+    /// pending, whatever INTM, then resumes after it (through the ISR when INTM
+    /// is clear, `takeInterrupt`). Nothing executes meanwhile: each step of the
+    /// wait moves emulated time to the next device state change, within the
+    /// cycle budget of `run`, and is not counted as an instruction.
+    fn executeIdle(self: *Cpu, next: Address) Error!Outcome {
+        @branchHint(.cold);
+        if (self.lpmcr) |at| if (try self.mem.read16(at) & 0x3 != 0) return error.UnsupportedLowPowerMode;
+        const waited = self.idle_waiting;
+        if (waited) self.instructions -= 1;
+        if (self.pie) |pie| self.ifr |= pie.takeRequests();
+        if (self.ifr & self.ier != 0) {
+            self.idle_waiting = false;
+            self.st1.idlestat = false;
+            self.interruptStateChanged();
+            return .{ .pc = next, .cycles = if (waited) 0 else idle_cycles };
+        }
+        self.st1.idlestat = true;
+        self.idle_waiting = true;
+        if (!waited) return .{ .pc = self.pc, .cycles = idle_cycles };
+        const until_change = self.mem.next_change_at -| self.mem.elapsed;
+        const wait = @max(1, @min(until_change, self.cycle_limit -| self.cycles, max_idle_wait));
+        return .{ .pc = self.pc, .cycles = @intCast(wait) };
+    }
+
     /// Steps until PC reaches `target` or `max_cycles` have elapsed (checked
     /// between instructions). Returns the event that stopped execution early, or
     /// `.none`.
     pub fn runUntil(self: *Cpu, target: Address, max_cycles: u64) Error!Event {
         self.attention = true;
+        self.cycle_limit = max_cycles;
         while (self.pc != target and self.cycles < max_cycles) {
             const event = try @call(.always_inline, stepInline, .{self});
             if (event != .none) return event;
@@ -1203,6 +1291,7 @@ pub const Cpu = struct {
     /// never executes).
     pub fn run(self: *Cpu, max_cycles: u64) align(64) Error!Event {
         self.attention = true;
+        self.cycle_limit = max_cycles;
         while (self.cycles < max_cycles) {
             // Blocks do not handle repeats (RPT, RPTB): those step.
             if (!self.attention and self.rptc == null) {
@@ -1227,7 +1316,8 @@ pub const Cpu = struct {
     fn endsBlock(comptime opcode: Op) bool {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
-            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret => true,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret, .itrap0,
+            .itrap1 => true,
             else => false,
         };
     }
@@ -1239,7 +1329,7 @@ pub const Cpu = struct {
         // Chained plain calls would nest without bound.
         if (next_call != .always_tail) return false;
         return switch (opcode) {
-            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret => false,
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret, .itrap0, .itrap1 => false,
             else => true,
         };
     }
@@ -1366,6 +1456,8 @@ pub const Cpu = struct {
         var after_prefix = false;
         while (len < block_max_len and !ended) {
             const instr = self.decodeAt(at) catch break;
+            // IDLE may wait in place: always stepped (`executeIdle`).
+            if (instr.op == .idle) break;
             // Only the generation of the first page is tracked.
             if (instr.size == 2 and (at +% 1) % memory.page_words == 0) break;
             const kind: BlockKind = if (after_prefix) .repeated else if (self.repeatFollows(at, instr)) .repeat_prefix else .plain;
@@ -2052,6 +2144,12 @@ pub const Cpu = struct {
                 self.st1.spa = self.sp & 1 != 0;
                 if (self.st1.spa) self.sp +%= 1;
             },
+            .nasp => if (self.st1.spa) {
+                self.sp -%= 1;
+                self.st1.spa = false;
+            },
+            .push_dp => try self.push16(self.dp),
+            .pop_dp => self.dp = try self.pop16(),
             .movz_dp_imm10 => self.dp = @truncate(i.imm),
 
             // Status and modes.
@@ -2392,6 +2490,32 @@ pub const Cpu = struct {
                 self.xar[0] = (v << 16) | (self.xar[0] & 0xFFFF);
                 self.xar[1] = (v & 0xFFFF_0000) | (self.xar[1] & 0xFFFF);
             },
+            // Register pairs: the first-named register is the high word.
+            .push_t_st0 => try self.push32(@as(u32, self.t()) << 16 | @as(u16, @bitCast(self.st0))),
+            .pop_t_st0 => {
+                const v = try self.pop32();
+                self.st0 = @bitCast(@as(u16, @truncate(v)));
+                self.setT(@truncate(v >> 16));
+            },
+            .push_dp_st1 => try self.push32(@as(u32, self.dp) << 16 | @as(u16, @bitCast(self.st1))),
+            .pop_dp_st1 => {
+                const v = try self.pop32();
+                self.st1 = @bitCast(@as(u16, @truncate(v)));
+                self.dp = @truncate(v >> 16);
+                self.interruptStateChanged();
+                cyc = 5;
+            },
+            .push_arn_arm => try self.push32(@as(u32, self.ar(i.reg + 1)) << 16 | self.ar(i.reg)),
+            .pop_arn_arm => {
+                const v = try self.pop32();
+                self.setAr(i.reg, @truncate(v));
+                self.setAr(i.reg + 1, @truncate(v >> 16));
+            },
+            .push_rb => try self.push32(self.rbValue()),
+            .pop_rb => {
+                self.setRb(try self.pop32(), next);
+                if (self.rptb != null) self.interruptStateChanged();
+            },
 
             // Interrupt registers. Cycle counts assumed (not checked on hardware):
             // 2 for the read-modify-write forms, 5 for MOV IER (pipeline protected).
@@ -2402,6 +2526,33 @@ pub const Cpu = struct {
                 self.interruptStateChanged();
                 cyc = 5;
             },
+            .push_ifr => try self.push16(self.ifr),
+            .pop_ifr => {
+                self.ifr = try self.pop16();
+                self.interruptStateChanged();
+                cyc = 5;
+            },
+            .push_dbgier => try self.push16(self.dbgier),
+            .pop_dbgier => {
+                self.dbgier = try self.pop16();
+                cyc = 5;
+            },
+            // Debug context (DBGSTAT) not modelled: only DBGM is set.
+            .aborti => {
+                self.st1.dbgm = true;
+                cyc = 2;
+            },
+            // Illegal-instruction trap: as TRAP #19, the return address being
+            // the word after the offending one. Stops execution when vector 19
+            // is not set up (no boot ROM handler is emulated).
+            .itrap0, .itrap1 => {
+                new_pc = self.enterInterrupt(illegal_vector, next, false) catch |err| return switch (err) {
+                    error.InterruptVectorUnavailable, error.InvalidInterruptVector => error.IllegalInstruction,
+                    else => err,
+                };
+                cyc = software_interrupt_cycles;
+            },
+            .idle => return self.executeIdle(next),
             .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
                 const imm: u16 = @truncate(i.imm);
                 switch (opcode) {
@@ -2440,8 +2591,9 @@ pub const Cpu = struct {
                 self.st0 = @bitCast(@as(u16, @truncate(t_st0)));
                 self.setT(@truncate(t_st0 >> 16));
                 self.sp -%= 1;
-                self.rptb = self.rptb_suspended;
-                self.rptb_suspended = null;
+                // RA = RAS, RAS = 0.
+                const rb = self.rbValue();
+                self.setRb(rb & ~(rb_ras | rb_ra) | (if (rb & rb_ras != 0) rb_ra else 0), new_pc);
                 if (self.int_depth != 0) {
                     self.int_depth -= 1;
                     if (self.trace) |bus| bus.publish(self.int_depth_signal, self.int_depth);

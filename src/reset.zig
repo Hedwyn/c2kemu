@@ -134,6 +134,9 @@ pub const Controller = struct {
     pub const Regs = mmio.LayoutRegisterFile(Layout, .{
         .f28p65x = &.{
             .{ .name = "SIMRESET", .offset = 0x00, .width = .w32, .key = simreset_key, .write_only = simreset_cpu1rsn | simreset_xrsn },
+            // Low-power mode control, in this frame on this device: storage,
+            // read by the CPU at IDLE.
+            .{ .name = "LPMCR", .offset = 0x06, .width = .w32 },
             .{ .name = "RESCCLR", .offset = 0x14, .width = .w32, .write_only = 0x0FFF },
             // Starts with the device: power-on reset.
             .{ .name = "RESC", .offset = 0x16, .width = .w32, .reset = resc_por | resc_xrsn_pin_status, .read_only = 0xFFFF_FFFF },

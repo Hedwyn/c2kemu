@@ -184,6 +184,9 @@ pub const Op = enum {
     addb_sp_imm7, // ADDB SP,#7bit
     subb_sp_imm7, // SUBB SP,#7bit
     asp, // ASP
+    nasp, // NASP
+    push_dp, // PUSH DP
+    pop_dp, // POP DP
     movw_dp_imm16, // MOVW DP,#16bit
     movz_dp_imm10, // MOVZ DP,#10bit
 
@@ -202,6 +205,14 @@ pub const Op = enum {
     pop_st1, // POP ST1
     push_ar1h_ar0h, // PUSH AR1H:AR0H
     pop_ar1h_ar0h, // POP AR1H:AR0H
+    push_t_st0, // PUSH T:ST0
+    pop_t_st0, // POP T:ST0
+    push_dp_st1, // PUSH DP:ST1
+    pop_dp_st1, // POP DP:ST1
+    push_arn_arm, // PUSH AR1:AR0/AR3:AR2/AR5:AR4 (reg = ARm, the even one)
+    pop_arn_arm, // POP AR1:AR0/AR3:AR2/AR5:AR4 (reg = ARm, the even one)
+    push_rb, // PUSH RB
+    pop_rb, // POP RB
 
     // Interrupts.
     mov_loc16_ier, // MOV loc16,IER
@@ -213,6 +224,14 @@ pub const Op = enum {
     intr, // INTR INTx/DLOGINT/RTOSINT/NMI (imm = CPU vector number)
     trap, // TRAP #VectorNumber (imm = CPU vector number)
     iret, // IRET
+    push_ifr, // PUSH IFR
+    pop_ifr, // POP IFR
+    push_dbgier, // PUSH DBGIER
+    pop_dbgier, // POP DBGIER
+    itrap0, // ITRAP0 (opcode 0x0000)
+    itrap1, // ITRAP1 (opcode 0xFFFF)
+    aborti, // ABORTI
+    idle, // IDLE
 
     // Program flow.
     lb_imm22, // LB 22bit
@@ -367,6 +386,11 @@ pub const Op = enum {
             .movh_loc16_p => "MOVH",
             .movz_arn_loc16, .movz_dp_imm10 => "MOVZ",
             .asp => "ASP",
+            .nasp => "NASP",
+            .itrap0 => "ITRAP0",
+            .itrap1 => "ITRAP1",
+            .aborti => "ABORTI",
+            .idle => "IDLE",
             .movw_dp_imm16 => "MOVW",
             .setc_mode, .setc_objmode, .setc_m0m1map => "SETC",
             .clrc_mode, .clrc_amode => "CLRC",
@@ -478,8 +502,8 @@ pub const Op = enum {
             .dec_loc16 => "DEC",
             .cmp_loc16_imm16s => "CMP",
             .mpyu_p_t_loc16 => "MPYU",
-            .push_st0, .push_st1, .push_ar1h_ar0h => "PUSH",
-            .pop_st0, .pop_st1, .pop_ar1h_ar0h => "POP",
+            .push_st0, .push_st1, .push_ar1h_ar0h, .push_t_st0, .push_dp_st1, .push_arn_arm, .push_rb, .push_dp, .push_ifr, .push_dbgier => "PUSH",
+            .pop_st0, .pop_st1, .pop_ar1h_ar0h, .pop_t_st0, .pop_dp_st1, .pop_arn_arm, .pop_rb, .pop_dp, .pop_ifr, .pop_dbgier => "POP",
             .mov_loc16_ier, .mov_ier_loc16 => "MOV",
             .ffc_imm22 => "FFC",
             .lb_xar7 => "LB",
@@ -555,6 +579,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
 
     return switch (hi) {
         0x00 => switch (lo) {
+            0x00 => .{ .op = .itrap0 },
+            0x01 => .{ .op = .aborti },
+            0x02 => .{ .op = .pop_ifr },
             0x03 => .{ .op = .pop_ar1h_ar0h },
             0x05 => .{ .op = .push_ar1h_ar0h },
             0x04 => .{ .op = .push_rpc },
@@ -628,9 +655,26 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x74, 0x75 => .{ .op = .sub_loc16_ax, .reg = a, .loc = lo },
         0x76 => switch (lo) {
             0x00 => .{ .op = .pop_st1 },
+            0x01 => .{ .op = .pop_dp_st1 },
             0x02 => .{ .op = .iret },
+            0x03 => .{ .op = .pop_dp },
+            0x05 => .{ .op = .pop_arn_arm, .reg = 2 },
+            0x06 => .{ .op = .pop_arn_arm, .reg = 4 },
+            0x07 => .{ .op = .pop_arn_arm, .reg = 0 },
             0x08 => .{ .op = .push_st1 },
+            0x09 => .{ .op = .push_dp_st1 },
+            0x0A => .{ .op = .push_ifr },
+            0x0B => .{ .op = .push_dp },
+            0x0C => .{ .op = .push_arn_arm, .reg = 4 },
+            0x0D => .{ .op = .push_arn_arm, .reg = 0 },
+            0x0E => .{ .op = .push_dbgier },
+            0x0F => .{ .op = .push_arn_arm, .reg = 2 },
+            0x12 => .{ .op = .pop_dbgier },
             0x13 => .{ .op = .pop_st0 },
+            0x15 => .{ .op = .pop_t_st0 },
+            0x17 => .{ .op = .nasp },
+            0x19 => .{ .op = .push_t_st0 },
+            0x21 => .{ .op = .idle },
             // INTR NMI.
             0x16 => .{ .op = .intr, .imm = nmi_vector },
             0x18 => .{ .op = .push_st0 },
@@ -875,6 +919,9 @@ fn decodeFF(lo: u8, w1: u16) ?Instruction {
         0xA0...0xBF => .{ .op = .asr_ax_imm, .reg = a, .shift = low4 + 1 },
         0xC0...0xDF => .{ .op = .lsr_ax_imm, .reg = a, .shift = low4 + 1 },
         0xE0...0xEF => .{ .op = .b_cond, .size = 2, .cond = @truncate(lo), .imm = w1 },
+        0xF0 => .{ .op = .push_rb },
+        0xF1 => .{ .op = .pop_rb },
+        0xFF => .{ .op = .itrap1 },
         else => null,
     };
 }
@@ -967,7 +1014,8 @@ test "decode fields" {
     try t.expectEqual(0x0004_0004, decode(0xE600, 0x2004).?.imm);
     // MOV AR4,ACC<<8
     try t.expectEqual(8, decode(0x562D, 0x07A4).?.shift);
-    try t.expectEqual(null, decode(0x0000, 0));
+    try t.expectEqual(Op.itrap0, decode(0x0000, 0).?.op);
+    try t.expectEqual(Op.itrap1, decode(0xFFFF, 0).?.op);
     // MPYF32 R5H,R0H,R4H || MOV32 R3H,*+XAR4[4]
     const par = decode(0xE308, 0x2BE4).?;
     try t.expectEqual(Op.mpyf32_mov32_load, par.op);
@@ -993,6 +1041,12 @@ test "decode fields" {
     try t.expectEqual(Instruction{ .op = .intr, .imm = nmi_vector }, decode(0x7616, 0).?);
     try t.expectEqual(Instruction{ .op = .trap, .imm = 31 }, decode(0x003F, 0).?);
     try t.expectEqual(Op.iret, decode(0x7602, 0).?.op);
+    // PUSH AR3:AR2, POP AR5:AR4, PUSH RB, POP RB, IDLE (encodings from cl2000).
+    try t.expectEqual(Instruction{ .op = .push_arn_arm, .reg = 2 }, decode(0x760F, 0).?);
+    try t.expectEqual(Instruction{ .op = .pop_arn_arm, .reg = 4 }, decode(0x7606, 0).?);
+    try t.expectEqual(Op.push_rb, decode(0xFFF0, 0).?.op);
+    try t.expectEqual(Op.pop_rb, decode(0xFFF1, 0).?.op);
+    try t.expectEqual(Op.idle, decode(0x7621, 0).?.op);
 }
 
 test "every instruction of led_blink decodes as in the dis2000 listing" {
