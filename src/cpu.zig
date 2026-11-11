@@ -9,10 +9,17 @@
 //! Scope is the instruction subset of `decode.zig`. TMU results are the
 //! correctly rounded value of the function, not the hardware algorithm, and
 //! FPU64 support is limited to the moves and conversions compilers emit for
-//! doubles. Interrupt requests from the PIE are collected into IFR, but not
-//! taken yet. Not modelled yet: interrupt entry, C2xLP addressing (AMODE = 1,
-//! PAGE0 = 1), C27x object mode (OBJMODE = 0, always decoded as C28x), EALLOW
-//! protection, FPU64 arithmetic.
+//! doubles. Not modelled yet: C2xLP addressing (AMODE = 1, PAGE0 = 1), C27x
+//! object mode (OBJMODE = 0, always decoded as C28x), EALLOW protection, FPU64
+//! arithmetic.
+//!
+//! Maskable interrupts (IFR & IER with INTM clear) are taken between
+//! instructions, never between RPT and the instruction it repeats: requests of
+//! the PIE are collected into IFR, the context saved on the stack and the
+//! vector fetched through the PIE (`enterInterrupt`); IRET restores the
+//! context. Interrupt state is only looked at when it may have changed (an
+//! IFR, IER or INTM write, a device that ran or was accessed), through the
+//! same `attention` path as repeat blocks and resets.
 //!
 //! `step` runs one instruction through the decode cache. `run` decodes straight-line code once into blocks,
 //! one handler per instruction specialised at compile time for its operation (and addressing mode for the most
@@ -36,6 +43,7 @@ const decode_mod = @import("decode.zig");
 const reset_mod = @import("reset.zig");
 const hooks_mod = @import("hooks.zig");
 const pie_mod = @import("pie.zig");
+const trace = @import("trace.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -49,7 +57,38 @@ pub const Error = error{
     UnsupportedAddressingMode,
     /// The handler of a hooked function failed, see `hooks.Table.failure`.
     HookFailed,
+    /// Interrupt vector in the boot ROM (VMAP = 1 with the PIE disabled), which
+    /// is not emulated. See `Cpu.vector_fault`.
+    InterruptVectorUnavailable,
+    /// Interrupt vector null or outside executable memory. See `Cpu.vector_fault`.
+    InvalidInterruptVector,
 } || memory.Error;
+
+/// Interrupt whose vector could not be used, reported with
+/// `error.InterruptVectorUnavailable` or `error.InvalidInterruptVector`.
+pub const VectorFault = struct {
+    /// CPU vector number (1 to 12: INT1 to INT12, through the PIE when enabled).
+    vector: u5,
+    /// Where the vector was read, null when it was not (boot ROM).
+    address: ?Address,
+    /// Vector read at `address`.
+    isr: u32 = 0,
+
+    pub fn format(self: VectorFault, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const at = self.address orelse
+            return writer.print("interrupt vector {d}: in the boot ROM (PIE disabled, ENPIE = 0), which is not emulated", .{self.vector});
+        try writer.print("interrupt vector {d} read at 0x{x:0>6}: 0x{x:0>6} is not executable", .{ self.vector, at, self.isr });
+    }
+};
+
+/// IFR / IER bit of RTOSINT, the highest-priority maskable interrupt. The
+/// other bits rank by bit number, INT1 (bit 0) first, DLOGINT (bit 14) last.
+const rtosint_bit: u16 = 1 << 15;
+/// Cycles from the interrupt flag to the first instruction of its ISR, at
+/// least 14 SYSCLK cycles (device TRMs, zero-wait-state memory).
+pub const interrupt_latency = 14;
+/// Cycles of INTR, TRAP and IRET.
+const software_interrupt_cycles = 8;
 
 /// Status register 0: flags and arithmetic modes.
 pub const St0 = packed struct(u16) {
@@ -283,6 +322,8 @@ pub const Cpu = struct {
     rpt_index: u16 = 0,
     /// Repeat block armed by RPTB.
     rptb: ?RepeatBlock = null,
+    /// Repeat block interrupted by the running ISR (RB.RAS), resumed by IRET.
+    rptb_suspended: ?RepeatBlock = null,
     /// Run RPT-repeated instructions through native kernels when possible.
     /// Cleared by tests to get the per-step reference behaviour.
     rpt_kernels: bool = true,
@@ -290,9 +331,20 @@ pub const Cpu = struct {
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
     /// Set while something must be looked at after every instruction: an armed
-    /// repeat block, or a reset request that may have been posted from outside
-    /// the devices (see `finishSlow`).
+    /// repeat block, a reset request that may have been posted from outside
+    /// the devices, a change of IFR, IER or INTM, an interrupt deferred by RPT
+    /// (see `finishSlow`).
     attention: bool = false,
+    /// Nesting depth of interrupt service routines: entries minus IRETs.
+    int_depth: u8 = 0,
+    /// Last vector taken, published as `cpu.int_vector`.
+    int_vector: u5 = 0,
+    /// Interrupt that stopped execution, see `VectorFault`.
+    vector_fault: ?VectorFault = null,
+    /// Bus `cpu.int_vector` and `cpu.int_depth` are published on.
+    trace: ?*trace.Bus = null,
+    int_vector_signal: trace.SignalId = 0,
+    int_depth_signal: trace.SignalId = 0,
     /// Recently decoded instructions. An entry is only used while the memory
     /// generation of its page is unchanged, so self-modifying code, code
     /// copied to RAM and flash programming need no explicit invalidation.
@@ -325,6 +377,7 @@ pub const Cpu = struct {
         // the memory reset.
         if (self.reset_controller) |ctl| ctl.record(cause);
         self.mem.reset(cause.kind());
+        const int_depth = self.int_depth;
         self.* = .{
             .mem = self.mem,
             .page_gens = self.page_gens,
@@ -335,7 +388,20 @@ pub const Cpu = struct {
             .pc = self.entry,
             .cycles = self.cycles,
             .instructions = self.instructions,
+            .trace = self.trace,
+            .int_vector_signal = self.int_vector_signal,
+            .int_depth_signal = self.int_depth_signal,
+            .int_vector = self.int_vector,
         };
+        if (int_depth != 0) if (self.trace) |bus| bus.publish(self.int_depth_signal, 0);
+    }
+
+    /// Registers `cpu.int_vector` and `cpu.int_depth` on `bus` and publishes
+    /// interrupt entries and returns there.
+    pub fn connect(self: *Cpu, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
+        self.int_vector_signal = try bus.register(gpa, .{ .scope = "cpu", .name = "int_vector", .width = 5 });
+        self.int_depth_signal = try bus.register(gpa, .{ .scope = "cpu", .name = "int_depth", .width = 8 });
+        self.trace = bus;
     }
 
     /// Runs the handlers of `table` instead of the functions it hooks. The
@@ -780,6 +846,17 @@ pub const Cpu = struct {
         return self.mem.read16(self.sp);
     }
 
+    /// 32-bit push: the low word goes to the even address of the pair at SP.
+    fn push32(self: *Cpu, v: u32) Error!void {
+        try self.mem.write32(self.sp, v);
+        self.sp +%= 2;
+    }
+
+    fn pop32(self: *Cpu) Error!u32 {
+        self.sp -%= 2;
+        return self.mem.read32(self.sp);
+    }
+
     // Execution.
 
     /// Fetches, decodes and executes one instruction. An instruction following
@@ -989,18 +1066,19 @@ pub const Cpu = struct {
     /// Ends an instruction: PC moved to `outcome.pc`, cycles spent. The repeat
     /// block and pending device resets are only looked at when `attention`
     /// is set or a device ran.
-    inline fn finish(self: *Cpu, outcome: Outcome, extra_cycles: u64) Event {
+    inline fn finish(self: *Cpu, outcome: Outcome, extra_cycles: u64) Error!Event {
         const spent = outcome.cycles + extra_cycles;
         self.pc = outcome.pc;
         self.cycles += spent;
         self.mem.advance(spent);
-        if (self.attention or self.mem.device_activity) self.finishSlow();
+        if (self.attention or self.mem.device_activity) try self.finishSlow();
         return outcome.event;
     }
 
     /// Applies the repeat block (PC moved through its loop), interrupt requests
-    /// from the PIE and a pending device reset.
-    fn finishSlow(self: *Cpu) void {
+    /// from the PIE, a pending device reset, then takes the highest-priority
+    /// maskable interrupt pending and enabled.
+    fn finishSlow(self: *Cpu) Error!void {
         @branchHint(.unlikely);
         if (self.rptb) |*block| {
             if (self.pc == block.end) {
@@ -1015,7 +1093,93 @@ pub const Cpu = struct {
         _ = self.mem.takeDeviceActivity();
         if (self.pie) |pie| self.ifr |= pie.takeRequests();
         self.attention = self.rptb != null;
-        if (self.reset_controller) |ctl| if (ctl.request) |cause| self.reset(cause);
+        if (self.reset_controller) |ctl| if (ctl.request) |cause| return self.reset(cause);
+        if (self.st1.intm or self.ifr & self.ier == 0) return;
+        // Not between RPT and the instruction it repeats: taken after it.
+        if (self.rptc != null) {
+            self.attention = true;
+            return;
+        }
+        try self.takeInterrupt();
+    }
+
+    /// Hardware entry of the highest-priority interrupt pending and enabled:
+    /// IFR bit cleared, then as INTR, the PC being the return address.
+    fn takeInterrupt(self: *Cpu) Error!void {
+        const pending = self.ifr & self.ier;
+        const bit: u4 = if (pending & rtosint_bit != 0) 15 else @intCast(@ctz(pending));
+        self.ifr &= ~(@as(u16, 1) << bit);
+        self.pc = try self.enterInterrupt(@as(u5, bit) + 1, self.pc, true);
+        self.cycles += interrupt_latency;
+        self.mem.advance(interrupt_latency);
+    }
+
+    /// Interrupt entry common to hardware interrupts, INTR and TRAP: context
+    /// saved on the stack, ST1 set up for the ISR, repeat block suspended.
+    /// Returns the ISR address. `clear_ier` clears the IER bit of `vector`
+    /// (hardware interrupts and INTR, vectors 1 to 16).
+    fn enterInterrupt(self: *Cpu, vector: u5, return_pc: Address, clear_ier: bool) Error!Address {
+        const isr = try self.fetchVector(vector);
+        // SP + 1 then even-aligned 32-bit stores: the first pair never
+        // overwrites the word below SP, whatever the parity of SP.
+        self.sp +%= 1;
+        try self.push32(@as(u32, self.t()) << 16 | @as(u16, @bitCast(self.st0)));
+        try self.push32(self.acc);
+        try self.push32(self.p);
+        try self.push32(@as(u32, self.ar(1)) << 16 | self.ar(0));
+        try self.push32(@as(u32, self.dp) << 16 | @as(u16, @bitCast(self.st1)));
+        // DBGSTAT (debug state, not modelled) saved as 0, above IER.
+        try self.push32(self.ier);
+        try self.push32(return_pc);
+        if (clear_ier and vector >= 1 and vector <= 16) self.ier &= ~(@as(u16, 1) << @intCast(vector - 1));
+        var st1 = self.st1;
+        st1.intm = true;
+        st1.dbgm = true;
+        st1.loop = false;
+        st1.eallow = false;
+        st1.idlestat = false;
+        self.st1 = st1;
+        self.rptb_suspended = self.rptb;
+        self.rptb = null;
+        self.int_depth +|= 1;
+        if (self.trace) |bus| {
+            if (vector != self.int_vector) bus.publish(self.int_vector_signal, vector);
+            bus.publish(self.int_depth_signal, self.int_depth);
+        }
+        self.int_vector = vector;
+        return isr;
+    }
+
+    /// ISR address of `vector`: from the PIE vector table with VMAP = 1 (the
+    /// PIE picking the channel of INT1 to INT12), from address 0 with
+    /// VMAP = 0. Fails, recording `vector_fault`, for a boot ROM vector (VMAP = 1
+    /// with the PIE disabled) and a null or non-executable vector.
+    fn fetchVector(self: *Cpu, vector: u5) Error!Address {
+        const at: Address = if (!self.st1.vmap) 2 * @as(Address, vector) else blk: {
+            const pie = self.pie orelse break :blk null;
+            if (!pie.enabled) break :blk null;
+            break :blk if (vector >= 1 and vector <= pie_mod.group_count)
+                pie.acknowledge(@intCast(vector))
+            else
+                pie_mod.cpuVectorAddress(vector);
+        } orelse {
+            self.vector_fault = .{ .vector = vector, .address = null };
+            return error.InterruptVectorUnavailable;
+        };
+        const isr = try self.mem.read32(at) & 0x3F_FFFF;
+        const region = self.mem.regionAt(@intCast(isr));
+        if (isr == 0 or region == null or region.?.kind == .peripheral) {
+            self.vector_fault = .{ .vector = vector, .address = at, .isr = isr };
+            return error.InvalidInterruptVector;
+        }
+        return @intCast(isr);
+    }
+
+    /// IFR, IER or INTM changed: interrupts are looked at after the current
+    /// instruction, which ends a running block.
+    inline fn interruptStateChanged(self: *Cpu) void {
+        self.attention = true;
+        self.mem.exit_at = 0;
     }
 
     /// Steps until PC reaches `target` or `max_cycles` have elapsed (checked
@@ -1044,7 +1208,7 @@ pub const Cpu = struct {
             if (!self.attention and self.rptc == null) {
                 if (self.blockAt(self.pc)) |ops| {
                     const event = try self.runBlock(ops, max_cycles);
-                    if (self.attention or self.mem.device_activity) self.finishSlow();
+                    if (self.attention or self.mem.device_activity) try self.finishSlow();
                     if (event != .none) return event;
                     continue;
                 }
@@ -1063,18 +1227,19 @@ pub const Cpu = struct {
     fn endsBlock(comptime opcode: Op) bool {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
-            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook => true,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret => true,
             else => false,
         };
     }
 
     /// Whether the block ending with `opcode` goes on with the next one without
-    /// returning to `run`: it left no repeat, event or host call to handle there.
+    /// returning to `run`: it left no repeat, event, host call or interrupt
+    /// state change to handle there.
     fn chains(comptime opcode: Op) bool {
         // Chained plain calls would nest without bound.
         if (next_call != .always_tail) return false;
         return switch (opcode) {
-            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook => false,
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret => false,
             else => true,
         };
     }
@@ -1910,6 +2075,7 @@ pub const Cpu = struct {
                 self.st1 = @bitCast(st1);
                 // Touching INTM or DBGM costs one more cycle.
                 if (mask & 0x30 != 0) cyc = 2;
+                if (mask & 0x10 != 0) self.interruptStateChanged();
             },
             .clrc_amode => self.st1.amode = false,
             .setc_objmode => {
@@ -2201,7 +2367,10 @@ pub const Cpu = struct {
             .push_st0 => try self.push16(@bitCast(self.st0)),
             .push_st1 => try self.push16(@bitCast(self.st1)),
             .pop_st0 => self.st0 = @bitCast(try self.pop16()),
-            .pop_st1 => self.st1 = @bitCast(try self.pop16()),
+            .pop_st1 => {
+                self.st1 = @bitCast(try self.pop16());
+                self.interruptStateChanged();
+            },
             .push_ar1h_ar0h => {
                 const v = (self.xar[1] & 0xFFFF_0000) | self.xar[0] >> 16;
                 try self.mem.write32(self.sp, v);
@@ -2226,9 +2395,11 @@ pub const Cpu = struct {
 
             // Interrupt registers. Cycle counts assumed (not checked on hardware):
             // 2 for the read-modify-write forms, 5 for MOV IER (pipeline protected).
+            // OR IFR raises the interrupts of its bits, AND IFR cancels them.
             .mov_loc16_ier => try self.store16(try self.resolveAs(class, i.loc, .w16), self.ier),
             .mov_ier_loc16 => {
                 self.ier = try self.readLoc16As(class, i.loc);
+                self.interruptStateChanged();
                 cyc = 5;
             },
             .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
@@ -2239,7 +2410,44 @@ pub const Cpu = struct {
                     .and_ifr_imm16 => self.ifr &= imm,
                     else => self.ifr |= imm,
                 }
+                self.interruptStateChanged();
                 cyc = 2;
+            },
+            // Software interrupts: taken whatever INTM and IER. INTR clears the
+            // IFR and IER bits of a maskable vector as a hardware interrupt does;
+            // TRAP leaves them.
+            .intr, .trap => {
+                const vector: u5 = @intCast(i.imm);
+                const maskable = opcode == .intr and vector >= 1 and vector <= 16;
+                if (maskable) self.ifr &= ~(@as(u16, 1) << @intCast(vector - 1));
+                new_pc = try self.enterInterrupt(vector, next, maskable);
+                cyc = software_interrupt_cycles;
+            },
+            .iret => {
+                new_pc = @truncate(try self.pop32());
+                self.ier = @truncate(try self.pop32());
+                const dp_st1 = try self.pop32();
+                self.dp = @truncate(dp_st1 >> 16);
+                // LOOP, IDLESTAT and M0M1MAP keep their current value.
+                const kept: u16 = @bitCast(St1{ .intm = false, .dbgm = false, .vmap = false, .loop = true, .idlestat = true, .m0m1map = true });
+                self.st1 = @bitCast((@as(u16, @truncate(dp_st1)) & ~kept) | (@as(u16, @bitCast(self.st1)) & kept));
+                const ar1_ar0 = try self.pop32();
+                self.setAr(0, @truncate(ar1_ar0));
+                self.setAr(1, @truncate(ar1_ar0 >> 16));
+                self.p = try self.pop32();
+                self.acc = try self.pop32();
+                const t_st0 = try self.pop32();
+                self.st0 = @bitCast(@as(u16, @truncate(t_st0)));
+                self.setT(@truncate(t_st0 >> 16));
+                self.sp -%= 1;
+                self.rptb = self.rptb_suspended;
+                self.rptb_suspended = null;
+                if (self.int_depth != 0) {
+                    self.int_depth -= 1;
+                    if (self.trace) |bus| bus.publish(self.int_depth_signal, self.int_depth);
+                }
+                self.interruptStateChanged();
+                cyc = software_interrupt_cycles;
             },
 
             // Program flow (production firmware set).

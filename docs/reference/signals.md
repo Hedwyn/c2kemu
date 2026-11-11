@@ -13,6 +13,8 @@ Times are emulated time in picoseconds.
 | `cpu.reset` | | pulse during the first instruction after a device reset, holding its cause |
 | `cpu.halted` | 1 | end of run |
 | `cpu.stop_reason` | | reason of the end of run |
+| `cpu.int_vector` | 5 | CPU vector number of the last interrupt taken (`INTR`, `TRAP` included) |
+| `cpu.int_depth` | 8 | nesting depth of interrupt service routines: +1 at each entry, -1 at each `IRET` |
 | `pie.INT1` .. `pie.INT12` | 1 | PIE group interrupt request to the CPU, until its vector fetch |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |

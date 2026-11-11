@@ -105,5 +105,6 @@ The audit lists the instructions of the listing that are not implemented.
 `make -C examples audit` runs it over all examples. An unsupported
 instruction met during a run stops it, with the address and opcode.
 
-Also check [Device support](../reference/device-support.md): firmware
-relying on interrupts does not run yet.
+Also check [Device support](../reference/device-support.md): peripherals
+do not raise their interrupts yet: firmware waiting for peripheral interrupts
+stalls.

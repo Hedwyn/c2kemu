@@ -56,11 +56,11 @@ kanban-plugin: board
 - [ ] DCAN: loopback / external loopback / silent+loopback test modes, direct message RAM access (TEST.RDA), DMA requests, debug suspend (INITDBG) #later
 - [ ] DCAN: check on hardware the byte-peripheral mapping of 16-bit / byte accesses (word address = byte address), BUSY duration, ES read-clear (LEC = 7), IF3 update side effects on NEWDAT / INTPND, acceptance with UMASK = 1 and MDIR = 0 (modelled: data frames to receive objects, remote frames to transmit objects only) #later
 - [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
+- [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
 ## Todo
 
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
-- [ ] [[M10.2 Interrupt entry and IRET]] #M10
 - [ ] [[M10.3 ISR and fault ISA]] #M10
 - [ ] [[M10.4 CPU timer interrupts]] #M10
 - [ ] [[M10.5 Watchdog interrupt]] #M10
@@ -87,6 +87,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M10.2 Interrupt entry and IRET]] #M10
 - [x] [[M10.1 PIE register model]] #M10
 - [x] [[M9.7 DCAN controller]] #M9
 - [x] [[M9.6 F021 Flash API model]] #M9

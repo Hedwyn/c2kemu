@@ -18,6 +18,9 @@ const elf_mod = @import("elf.zig");
 const loader = @import("loader.zig");
 const cpu_mod = @import("cpu.zig");
 const peripherals = @import("peripherals.zig");
+const pie_mod = @import("pie.zig");
+const mmio = @import("mmio.zig");
+const trace = @import("trace.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -32,6 +35,8 @@ const test_device = &@import("device/root.zig").f28p65x;
 const Bench = struct {
     mem: Memory,
     cpu: Cpu,
+    /// Attached by `attachPie`.
+    pie: pie_mod.Pie,
 
     fn init(code: []const u16) !*Bench {
         const b = try t.allocator.create(Bench);
@@ -39,7 +44,15 @@ const Bench = struct {
         b.mem = try Memory.init(t.allocator, test_device.regions);
         for (code, 0..) |word, k| try b.mem.write16(@intCast(code_base + k), word);
         b.cpu = Cpu.init(&b.mem, code_base);
+        b.pie = .{};
         return b;
+    }
+
+    /// PIE attached and enabled: vectors fetched from its table (VMAP = 1).
+    fn attachPie(b: *Bench) !void {
+        try b.mem.attach(t.allocator, pie_mod.base, pie_mod.frame_words, mmio.Device.of(pie_mod.Pie, &b.pie));
+        b.cpu.pie = &b.pie;
+        b.pie.enabled = true;
     }
 
     fn deinit(b: *Bench) void {
@@ -2503,4 +2516,355 @@ test "MOV32 mem32,STF / MOV32 STF,mem32" {
     try t.expectEqual(@as(u32, @bitCast(b.cpu.stf)), try b.rd32(data));
     try b.exec(1, 2);
     try t.expect(b.cpu.stf.nf and !b.cpu.stf.zf);
+}
+
+// Interrupts.
+
+const isr_base: Address = 0x8100;
+
+/// Stepping with interrupts: one step, then the PC and cycle count expected
+/// (instruction cycles plus entry latency when an interrupt is taken).
+fn stepTo(b: *Bench, pc: Address, cycles: u64) !void {
+    const start = b.cpu.cycles;
+    try t.expectEqual(cpu_mod.Event.none, try b.cpu.step());
+    try t.expectEqual(pc, b.cpu.pc);
+    try t.expectEqual(cycles, b.cpu.cycles - start);
+}
+
+test "interrupt entry through the PIE: context saved, ST1 set up, IRET restores it" {
+    // NOP ; NOP, ISR: IRET
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    try b.attachPie();
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(pie_mod.channelVectorAddress(1, 7), isr_base);
+    b.pie.channel_enables[0] = 0x40;
+
+    const c = &b.cpu;
+    c.acc = 0x1111_2222;
+    c.p = 0x3333_4444;
+    c.xt = 0x5555_6666;
+    c.xar[0] = 0xAAAA_0A0A;
+    c.xar[1] = 0xBBBB_0B0B;
+    c.dp = 0x0123;
+    c.st0 = .{ .sxm = true, .c = true, .pm = 3 };
+    c.st1 = .{ .intm = false, .dbgm = false, .loop = true, .eallow = true, .idlestat = true };
+    c.ier = 0x8001;
+    const st0: u16 = @bitCast(c.st0);
+    const st1: u16 = @bitCast(c.st1);
+    b.pie.raise(1, 7);
+
+    // Taken after the NOP: 1 cycle + entry latency.
+    try stepTo(b, isr_base, 1 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0, c.ifr);
+    try t.expectEqual(0x8000, c.ier);
+    try t.expect(c.st1.intm and c.st1.dbgm and !c.st1.loop and !c.st1.eallow and !c.st1.idlestat);
+    try t.expectEqual(0, b.pie.flags[0]);
+    try t.expectEqual(1, c.int_depth);
+    try t.expectEqual(1, c.int_vector);
+    // SP even (0x400): pairs from 0x400, SP left odd.
+    const image = [_]u16{ st0, 0x5555, 0x2222, 0x1111, 0x4444, 0x3333, 0x0A0A, 0x0B0B, st1, 0x0123, 0x8001, 0, 0x8001, 0 };
+    for (image, 0..) |word, k| try t.expectEqual(word, try b.rd(@intCast(0x400 + k)));
+    try t.expectEqual(0x40F, c.sp);
+
+    // The ISR clobbers the saved registers.
+    c.acc = 0;
+    c.p = 0;
+    c.xt = 0;
+    c.xar[0] = 0xAAAA_0000;
+    c.xar[1] = 0xBBBB_0000;
+    c.dp = 0;
+    c.st0 = .{};
+    c.st1.loop = true;
+    try stepTo(b, 0x8001, 8);
+    try t.expectEqual(0x1111_2222, c.acc);
+    try t.expectEqual(0x3333_4444, c.p);
+    try t.expectEqual(0x5555_0000, c.xt);
+    try t.expectEqual(0xAAAA_0A0A, c.xar[0]);
+    try t.expectEqual(0xBBBB_0B0B, c.xar[1]);
+    try t.expectEqual(0x0123, c.dp);
+    try t.expectEqual(st0, @as(u16, @bitCast(c.st0)));
+    // LOOP and IDLESTAT keep their current value.
+    try t.expectEqual(st1 & ~@as(u16, 0x80), @as(u16, @bitCast(c.st1)));
+    try t.expectEqual(0x8001, c.ier);
+    try t.expectEqual(0x400, c.sp);
+    try t.expectEqual(0, c.int_depth);
+}
+
+test "interrupt entry with SP odd leaves the word at SP untouched" {
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    try b.wr(isr_base, 0x7602);
+    b.cpu.st1.vmap = false;
+    try b.wr32(2 * 13, isr_base);
+    b.cpu.sp = 0x401;
+    try b.wr(0x401, 0xCAFE);
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 1 << 12;
+    b.cpu.ifr = 1 << 12;
+
+    try stepTo(b, isr_base, 1 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0xCAFE, try b.rd(0x401));
+    try t.expectEqual(0x8001, try b.rd(0x40E));
+    try t.expectEqual(0x410, b.cpu.sp);
+    try stepTo(b, 0x8001, 8);
+    try t.expectEqual(0x401, b.cpu.sp);
+}
+
+test "interrupt priority: RTOSINT, then INT1 to INT14, then DLOGINT" {
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    for ([_]u5{ 1, 5, 15, 16 }) |vector| {
+        const isr = isr_base + 2 * @as(Address, vector);
+        try b.wr(isr, 0x7602);
+        try b.wr32(2 * @as(Address, vector), isr);
+    }
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 0xFFFF;
+    b.cpu.ifr = 1 << 0 | 1 << 4 | 1 << 14 | 1 << 15;
+
+    try stepTo(b, isr_base + 2 * 16, 1 + cpu_mod.interrupt_latency);
+    // Each IRET returns with INTM clear: the next one is taken at once.
+    try stepTo(b, isr_base + 2 * 1, 8 + cpu_mod.interrupt_latency);
+    try stepTo(b, isr_base + 2 * 5, 8 + cpu_mod.interrupt_latency);
+    try stepTo(b, isr_base + 2 * 15, 8 + cpu_mod.interrupt_latency);
+    try stepTo(b, 0x8001, 8);
+    try t.expectEqual(0, b.cpu.ifr);
+    try t.expectEqual(0xFFFF, b.cpu.ier);
+}
+
+test "interrupt masking: IER, INTM; CLRC INTM and OR IER take it" {
+    // NOP ; CLRC INTM ; SETC INTM ; OR IER,#4 ; NOP
+    var b = try Bench.init(&.{ 0x7700, 0x2910, 0x3B10, 0x7623, 0x0004, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * 3, isr_base);
+    b.cpu.ifr = 1 << 2;
+    b.cpu.ier = 1 << 2;
+
+    // INTM set.
+    try stepTo(b, 0x8001, 1);
+    // CLRC INTM: taken after it.
+    try stepTo(b, isr_base, 2 + cpu_mod.interrupt_latency);
+    try stepTo(b, 0x8002, 8);
+    // Not enabled in IER any more.
+    b.cpu.ifr = 1 << 2;
+    b.cpu.ier = 0;
+    try stepTo(b, 0x8003, 2);
+    b.cpu.st1.intm = false;
+    try stepTo(b, isr_base, 2 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0x8005, try b.rd32(0x40C));
+}
+
+test "interrupt not taken between RPT and the instruction it repeats" {
+    // RPT #3 || NOP ; NOP
+    var b = try Bench.init(&.{ 0xF603, 0x7700, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * 1, isr_base);
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 1;
+    b.cpu.ifr = 1;
+    // Pending at the end of RPT: deferred until the repetitions are done.
+    try stepTo(b, 0x8001, 1);
+    try stepTo(b, isr_base, 4 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0x8002, try b.rd32(0x40C));
+}
+
+test "interrupted repeat block resumes after IRET" {
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * 1, isr_base);
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 1;
+    b.cpu.ifr = 1;
+    const block: cpu_mod.RepeatBlock = .{ .start = 0x8000, .end = 0x8002, .count = 3 };
+    b.cpu.rptb = block;
+    b.cpu.attention = true;
+    try stepTo(b, isr_base, 1 + cpu_mod.interrupt_latency);
+    try t.expectEqual(null, b.cpu.rptb);
+    try stepTo(b, 0x8001, 8);
+    try t.expectEqual(block, b.cpu.rptb.?);
+}
+
+test "nested interrupts: ISR clearing INTM after its own IER masking" {
+    // Main: NOP ; NOP. ISR1: CLRC INTM ; IRET. ISR2: IRET.
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x2910);
+    try b.wr(isr_base + 1, 0x7602);
+    try b.wr(isr_base + 0x10, 0x7602);
+    try b.wr32(2 * 1, isr_base);
+    try b.wr32(2 * 2, isr_base + 0x10);
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 0x3;
+    b.cpu.ifr = 0x3;
+
+    try stepTo(b, isr_base, 1 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0x2, b.cpu.ier);
+    // EINT: INT2 nests, INT1 stays masked by IER.
+    try stepTo(b, isr_base + 0x10, 2 + cpu_mod.interrupt_latency);
+    try t.expectEqual(2, b.cpu.int_depth);
+    try t.expectEqual(0x0, b.cpu.ier);
+    try stepTo(b, isr_base + 1, 8);
+    try t.expectEqual(1, b.cpu.int_depth);
+    try t.expectEqual(0x2, b.cpu.ier);
+    try t.expect(!b.cpu.st1.intm);
+    try stepTo(b, 0x8001, 8);
+    try t.expectEqual(0, b.cpu.int_depth);
+    try t.expectEqual(0x3, b.cpu.ier);
+    try t.expectEqual(0x400, b.cpu.sp);
+}
+
+test "TRAP #n and INTR: taken whatever INTM and IER" {
+    // TRAP #20 ; INTR INT3 ; INTR NMI ; NOP
+    var b = try Bench.init(&.{ 0x0034, 0x0012, 0x7616, 0x7700 });
+    defer b.deinit();
+    try b.attachPie();
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(pie_mod.cpuVectorAddress(20), isr_base);
+    try b.wr32(pie_mod.cpuVectorAddress(18), isr_base);
+    // INTR INT3 through the PIE: group 3 with no flag uses channel 1.
+    try b.wr32(pie_mod.channelVectorAddress(3, 1), isr_base);
+    b.cpu.ier = 0x4;
+    b.cpu.ifr = 0x4;
+
+    try stepTo(b, isr_base, 8);
+    try t.expectEqual(20, b.cpu.int_vector);
+    try t.expectEqual(0x4, b.cpu.ier);
+    try t.expectEqual(0x4, b.cpu.ifr);
+    try t.expectEqual(0x8001, try b.rd32(0x40C));
+    try stepTo(b, 0x8001, 8);
+
+    try stepTo(b, isr_base, 8);
+    try t.expectEqual(3, b.cpu.int_vector);
+    try t.expectEqual(0, b.cpu.ier);
+    try t.expectEqual(0, b.cpu.ifr);
+    // The saved IER is the one before the entry.
+    try t.expectEqual(0x4, try b.rd(0x40A));
+    try stepTo(b, 0x8002, 8);
+    try t.expectEqual(0x4, b.cpu.ier);
+
+    try stepTo(b, isr_base, 8);
+    try t.expectEqual(18, b.cpu.int_vector);
+    try stepTo(b, 0x8003, 8);
+}
+
+test "OR IFR raises an interrupt, AND IFR cancels it" {
+    // OR IFR,#0x10 ; AND IFR,#0xFFEF ; CLRC INTM ; NOP
+    var b = try Bench.init(&.{ 0x7627, 0x0010, 0x762F, 0xFFEF, 0x2910, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * 5, isr_base);
+    b.cpu.ier = 0x10;
+    try stepTo(b, 0x8002, 2);
+    try t.expectEqual(0x10, b.cpu.ifr);
+    try stepTo(b, 0x8004, 2);
+    try t.expectEqual(0, b.cpu.ifr);
+    try stepTo(b, 0x8005, 2);
+
+    // INTM clear: taken right after OR IFR.
+    b.cpu.pc = code_base;
+    try stepTo(b, isr_base, 2 + cpu_mod.interrupt_latency);
+    try t.expectEqual(0x8002, try b.rd32(0x40C));
+}
+
+test "run takes interrupts at block boundaries" {
+    // OR IER,#1 ; SB 0,UNC (loop on itself). ISR: ESTOP0.
+    var b = try Bench.init(&.{ 0x7623, 0x0001, 0x6F00 });
+    defer b.deinit();
+    try b.attachPie();
+    try b.wr(isr_base, 0x7625);
+    try b.wr32(pie_mod.channelVectorAddress(1, 1), isr_base);
+    b.pie.channel_enables[0] = 1;
+    b.cpu.st1.intm = false;
+
+    try t.expectEqual(.none, try b.cpu.run(200));
+    try t.expectEqual(0x8002, b.cpu.pc);
+    // Raised from outside between two runs, as a device would.
+    b.pie.raise(1, 1);
+    try t.expectEqual(.software_breakpoint, try b.cpu.run(400));
+    try t.expectEqual(isr_base + 1, b.cpu.pc);
+    try t.expectEqual(0x8002, try b.rd32(0x40C));
+    try t.expectEqual(1, b.cpu.int_depth);
+
+    // OR IFR inside a block of straight-line code: taken after it.
+    // NOP ; OR IFR,#2 ; NOP ; ESTOP0
+    var c = try Bench.init(&.{ 0x7700, 0x7627, 0x0002, 0x7700, 0x7625 });
+    defer c.deinit();
+    c.cpu.st1.vmap = false;
+    try c.wr(isr_base, 0x7625);
+    try c.wr32(2 * 2, isr_base);
+    c.cpu.st1.intm = false;
+    c.cpu.ier = 2;
+    try t.expectEqual(.software_breakpoint, try c.cpu.run(1000));
+    try t.expectEqual(isr_base + 1, c.cpu.pc);
+    try t.expectEqual(0x8003, try c.rd32(0x40C));
+    // NOP, OR IFR, entry, ESTOP0.
+    try t.expectEqual(1 + 2 + cpu_mod.interrupt_latency + 4, c.cpu.cycles);
+}
+
+test "interrupt vector faults: boot ROM, null and non-executable vectors" {
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.intm = false;
+    b.cpu.ier = 1;
+    b.cpu.ifr = 1;
+    // VMAP = 1 without the PIE.
+    try t.expectError(error.InterruptVectorUnavailable, b.cpu.step());
+    try t.expectEqual(cpu_mod.VectorFault{ .vector = 1, .address = null }, b.cpu.vector_fault.?);
+
+    try b.attachPie();
+    b.cpu.ifr = 1;
+    try t.expectError(error.InvalidInterruptVector, b.cpu.step());
+    try t.expectEqual(cpu_mod.VectorFault{ .vector = 1, .address = pie_mod.channelVectorAddress(1, 1) }, b.cpu.vector_fault.?);
+
+    // TRAP #13 to a peripheral address.
+    try b.wr(code_base + 2, 0x002D);
+    b.cpu.pc = code_base + 2;
+    try b.wr32(pie_mod.cpuVectorAddress(13), pie_mod.base);
+    try t.expectError(error.InvalidInterruptVector, b.cpu.step());
+    const fault = b.cpu.vector_fault.?;
+    try t.expectEqual(13, fault.vector);
+    try t.expectEqual(pie_mod.base, fault.isr);
+    var buffer: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{f}", .{fault});
+    try t.expectEqualStrings("interrupt vector 13 read at 0x000d1a: 0x000ce0 is not executable", text);
+}
+
+test "interrupt entries and returns published on the trace bus" {
+    var b = try Bench.init(&.{ 0x0034, 0x7700 });
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * 20, isr_base);
+    var time: @import("timebase.zig").TimeBase = .init(&b.cpu.cycles, 100_000_000);
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(t.allocator);
+    try b.cpu.connect(t.allocator, &bus);
+    var buffer: [8]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(t.allocator, .{ .ring = &ring });
+    try bus.begin(t.allocator);
+
+    try stepTo(b, isr_base, 8);
+    try stepTo(b, 0x8001, 8);
+    const expected = [_]struct { trace.SignalId, u64 }{
+        .{ b.cpu.int_vector_signal, 20 },
+        .{ b.cpu.int_depth_signal, 1 },
+        .{ b.cpu.int_depth_signal, 0 },
+    };
+    const events = ring.readable();
+    try t.expectEqual(expected.len, events.len);
+    for (expected, events) |e, event| {
+        try t.expectEqual(e[0], event.signal);
+        try t.expectEqual(e[1], event.value);
+    }
 }

@@ -429,6 +429,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `clocks.sysclk_hz` | SYSCLK frequency (real) |
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
 | `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
+| `cpu.int_vector`, `cpu.int_depth` | CPU vector number of the last interrupt taken (5 bits), nesting depth of interrupt service routines (8 bits) |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | MCAN interrupt lines (IR & IE, routed by ILS, enabled by ILE) |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | DCAN interrupt lines (INT0ID / INT1ID, routed by IP_MUX21, enabled by CTL.IE0 / IE1) |
 | `i2c.<bus>_busy`, `i2c.<bus>_address`, `i2c.<bus>_byte` | with a board file: bus between a start and a stop, address of the last start (7 bits), last byte (8 bits), for I2CA and I2CB |

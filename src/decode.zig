@@ -19,6 +19,9 @@
 
 const std = @import("std");
 
+/// CPU vector number of NMI, the operand of `INTR NMI`.
+pub const nmi_vector = 18;
+
 pub const Op = enum {
     /// Not an instruction: a hooked function entry, `Instruction.imm` is the hook index.
     hook,
@@ -200,13 +203,16 @@ pub const Op = enum {
     push_ar1h_ar0h, // PUSH AR1H:AR0H
     pop_ar1h_ar0h, // POP AR1H:AR0H
 
-    // Interrupt registers (no interrupt is raised: these only hold state).
+    // Interrupts.
     mov_loc16_ier, // MOV loc16,IER
     mov_ier_loc16, // MOV IER,loc16
     and_ier_imm16, // AND IER,#16bit
     or_ier_imm16, // OR IER,#16bit
     and_ifr_imm16, // AND IFR,#16bit
     or_ifr_imm16, // OR IFR,#16bit
+    intr, // INTR INTx/DLOGINT/RTOSINT/NMI (imm = CPU vector number)
+    trap, // TRAP #VectorNumber (imm = CPU vector number)
+    iret, // IRET
 
     // Program flow.
     lb_imm22, // LB 22bit
@@ -379,6 +385,9 @@ pub const Op = enum {
             .rpt_imm8 => "RPT",
             .nop => "NOP",
             .estop0 => "ESTOP0",
+            .intr => "INTR",
+            .trap => "TRAP",
+            .iret => "IRET",
             .mov32_rah_mem32, .mov32_mem32_rah, .mov32_rah_reg, .mov32_reg_rah => "MOV32",
             .ui32tof32_rah_mem32 => "UI32TOF32",
             .f32toui32 => "F32TOUI32",
@@ -552,6 +561,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x06 => .{ .op = .lretr },
             0x07 => .{ .op = .pop_rpc },
             0x08...0x0F => .{ .op = .banz, .size = 2, .reg = @truncate(lo), .imm = w1 },
+            // INTR INT1..INT14, DLOGINT, RTOSINT: vectors 1 to 16.
+            0x10...0x1F => .{ .op = .intr, .imm = @as(u32, lo & 0xF) + 1 },
+            0x20...0x3F => .{ .op = .trap, .imm = lo & 0x1F },
             0x40...0x7F => .{ .op = .lb_imm22, .size = 2, .imm = imm22(lo, w1) },
             0xC0...0xFF => .{ .op = .ffc_imm22, .size = 2, .imm = imm22(lo, w1) },
             else => null,
@@ -616,8 +628,11 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x74, 0x75 => .{ .op = .sub_loc16_ax, .reg = a, .loc = lo },
         0x76 => switch (lo) {
             0x00 => .{ .op = .pop_st1 },
+            0x02 => .{ .op = .iret },
             0x08 => .{ .op = .push_st1 },
             0x13 => .{ .op = .pop_st0 },
+            // INTR NMI.
+            0x16 => .{ .op = .intr, .imm = nmi_vector },
             0x18 => .{ .op = .push_st0 },
             0x20 => .{ .op = .lb_xar7 },
             0x23 => .{ .op = .or_ier_imm16, .size = 2, .imm = w1 },
@@ -972,6 +987,12 @@ test "decode fields" {
     try t.expectEqual(Op.movl_abs16_loc32, decode(0xBDA4, 0x7F02).?.op);
     // SBF 3,NEQ
     try t.expectEqual(0x0, decode(0xED03, 0).?.cond);
+    // INTR INT1, INTR RTOSINT, INTR NMI, TRAP #31, IRET
+    try t.expectEqual(Instruction{ .op = .intr, .imm = 1 }, decode(0x0010, 0).?);
+    try t.expectEqual(Instruction{ .op = .intr, .imm = 16 }, decode(0x001F, 0).?);
+    try t.expectEqual(Instruction{ .op = .intr, .imm = nmi_vector }, decode(0x7616, 0).?);
+    try t.expectEqual(Instruction{ .op = .trap, .imm = 31 }, decode(0x003F, 0).?);
+    try t.expectEqual(Op.iret, decode(0x7602, 0).?.op);
 }
 
 test "every instruction of led_blink decodes as in the dis2000 listing" {

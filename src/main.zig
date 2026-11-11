@@ -389,6 +389,7 @@ pub fn main(init: std.process.Init) !void {
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
     // Flash API functions linked by the image run as the device's flash API model.
     var flash_api: ?FlashApiModel = if (device.flash_api) |api| switch (api) {
         .f28p65x_v3 => .{ .f28p65x_v3 = .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) } },
@@ -498,6 +499,7 @@ pub fn main(init: std.process.Init) !void {
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
         if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
+        if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
         if (mem.fetch(cpu.pc)) |words| {
             try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
         } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });

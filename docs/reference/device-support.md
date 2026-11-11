@@ -16,7 +16,7 @@ device of its `preset`; default F28P65x):
 | C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
 | FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
 | Cycle counts | per instruction, as documented by TI |
-| Interrupts | PIE registers and vector table modelled, requests set `IFR`; interrupts not taken yet |
+| Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. No peripheral drives its PIE channel yet |
 | Pipeline effects, flash wait states | not modelled |
 | CPU2 (F28P65x), CLA | not emulated |
 
