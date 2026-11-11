@@ -1646,6 +1646,12 @@ pub const Cpu = struct {
                 self.setAx(i.reg, x);
                 self.setNz16(x);
             },
+            // AX.MSB = byte, AX.LSB kept.
+            .movb_ax_msb_loc16 => {
+                const x: u16 = @as(u16, try self.readByteLoc16(i.loc)) << 8 | (self.getAx(i.reg) & 0x00FF);
+                self.setAx(i.reg, x);
+                self.setNz16(x);
+            },
             .movb_loc16_ax_lsb => try self.writeByteLoc16(i.loc, @truncate(self.getAx(i.reg))),
             .zapa => {
                 self.acc = 0;
@@ -2193,6 +2199,16 @@ pub const Cpu = struct {
                 const v = (self.xar[1] & 0xFFFF_0000) | self.xar[0] >> 16;
                 try self.mem.write32(self.sp, v);
                 self.sp +%= 2;
+            },
+            // RPC saved / restored as LCR / LRETR do: low word first.
+            .push_rpc => {
+                try self.push16(@truncate(self.rpc));
+                try self.push16(@truncate(self.rpc >> 16));
+            },
+            .pop_rpc => {
+                const high = try self.pop16();
+                const low = try self.pop16();
+                self.rpc = @truncate(@as(u32, high) << 16 | low);
             },
             .pop_ar1h_ar0h => {
                 self.sp -%= 2;

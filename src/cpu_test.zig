@@ -725,6 +725,26 @@ test "MOVB AX.LSB,loc16" {
     try b.expectNz(false, true);
 }
 
+test "MOVB AX.MSB,loc16" {
+    // MOVB AL.MSB,*+XAR2[3] ; MOVB AH.MSB,*+XAR2[0] ; MOVB AL.MSB,@AR7
+    var b = try Bench.init(&.{ 0x38DA, 0x39C2, 0x38A7 });
+    defer b.deinit();
+    try b.wr32(data, 0xB3B2_B1B0);
+    b.cpu.xar[2] = data;
+    b.cpu.xar[7] = 0x1200;
+    b.cpu.acc = 0x1122_3344;
+    // Byte offset 3: high byte of the second word, AL.LSB kept.
+    try b.exec(1, 1);
+    try t.expectEqual(0x1122_B344, b.cpu.acc);
+    try b.expectNz(true, false);
+    try b.exec(1, 1);
+    try t.expectEqual(0xB022_B344, b.cpu.acc);
+    // Register mode: low byte of AR7.
+    try b.exec(1, 1);
+    try t.expectEqual(0xB022_0044, b.cpu.acc);
+    try b.expectNz(false, false);
+}
+
 test "MOVB loc16,AX.LSB" {
     // MOVB *+XAR2[3],AL.LSB ; MOVB *+XAR2[0],AH.LSB ; MOVB *+XAR2[AR0],AL.LSB ; MOVB *XAR4++,AL.LSB
     var b = try Bench.init(&.{ 0x3CDA, 0x3DC2, 0x3C92, 0x3C84 });
@@ -1336,6 +1356,20 @@ test "LCR #22bit / LRETR" {
     try t.expectEqual(0x8002, b.cpu.pc);
     try t.expectEqual(0x12_3456, b.cpu.rpc);
     try t.expectEqual(0x400, b.cpu.sp);
+}
+
+test "PUSH RPC / POP RPC" {
+    var b = try Bench.init(&.{ 0x0004, 0x0007 });
+    defer b.deinit();
+    b.cpu.rpc = 0x12_3456;
+    try b.exec(1, 1);
+    try t.expectEqual(0x402, b.cpu.sp);
+    try t.expectEqual(0x3456, try b.rd(0x400));
+    try t.expectEqual(0x0012, try b.rd(0x401));
+    b.cpu.rpc = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(0x400, b.cpu.sp);
+    try t.expectEqual(0x12_3456, b.cpu.rpc);
 }
 
 test "LCR *XARn" {

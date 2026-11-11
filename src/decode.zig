@@ -90,6 +90,7 @@ pub const Op = enum {
     cmp_ax_loc16, // CMP AX,loc16
     mov_ax_loc16, // MOV AX,loc16
     movb_ax_lsb_loc16, // MOVB AX.LSB,loc16 (byte select from *+XARn[offset])
+    movb_ax_msb_loc16, // MOVB AX.MSB,loc16 (byte select from *+XARn[offset])
     movb_loc16_ax_lsb, // MOVB loc16,AX.LSB (byte select from *+XARn[offset])
     and_ax_loc16_imm16, // AND AX,loc16,#16bit
     addb_ax_imm8s, // ADDB AX,#8bitSigned
@@ -214,6 +215,8 @@ pub const Op = enum {
     ffc_imm22, // FFC XAR7,22bit
     lb_xar7, // LB *XAR7
     lretr, // LRETR
+    push_rpc, // PUSH RPC
+    pop_rpc, // POP RPC
     b_cond, // B 16bitOffset,COND
     bf_cond, // BF 16bitOffset,COND
     sb_cond, // SB 8bitOffset,COND
@@ -367,6 +370,8 @@ pub const Op = enum {
             .lb_imm22 => "LB",
             .lcr_imm22, .lcr_xarn => "LCR",
             .lretr => "LRETR",
+            .push_rpc => "PUSH",
+            .pop_rpc => "POP",
             .b_cond => "B",
             .bf_cond => "BF",
             .sb_cond => "SB",
@@ -405,7 +410,7 @@ pub const Op = enum {
             .neg64 => "NEG64",
             .sat64 => "SAT64",
             .mov_ovc_loc16 => "MOV",
-            .movb_ax_lsb_loc16, .movb_loc16_ax_lsb => "MOVB",
+            .movb_ax_lsb_loc16, .movb_ax_msb_loc16, .movb_loc16_ax_lsb => "MOVB",
             .zero_rah => "ZERO",
             .cmp64 => "CMP64",
             .zapa => "ZAPA",
@@ -543,7 +548,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x00 => switch (lo) {
             0x03 => .{ .op = .pop_ar1h_ar0h },
             0x05 => .{ .op = .push_ar1h_ar0h },
+            0x04 => .{ .op = .push_rpc },
             0x06 => .{ .op = .lretr },
+            0x07 => .{ .op = .pop_rpc },
             0x08...0x0F => .{ .op = .banz, .size = 2, .reg = @truncate(lo), .imm = w1 },
             0x40...0x7F => .{ .op = .lb_imm22, .size = 2, .imm = imm22(lo, w1) },
             0xC0...0xFF => .{ .op = .ffc_imm22, .size = 2, .imm = imm22(lo, w1) },
@@ -589,6 +596,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x31 => .{ .op = .mpyb_p_t_imm8, .imm = lo },
         0x36 => .{ .op = .mpyu_acc_t_loc16, .loc = lo },
         0x37 => .{ .op = .mpyu_p_t_loc16, .loc = lo },
+        0x38, 0x39 => .{ .op = .movb_ax_msb_loc16, .reg = a, .loc = lo },
         0x3B => .{ .op = .setc_mode, .imm = lo },
         0x3C, 0x3D => .{ .op = .movb_loc16_ax_lsb, .reg = a, .loc = lo },
         0x3F => .{ .op = .mov_loc16_p, .loc = lo },
