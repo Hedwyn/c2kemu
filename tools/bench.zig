@@ -83,12 +83,12 @@ pub fn main(init: std.process.Init) !void {
 fn runImage(arena: Allocator, io: Io, path: []const u8, cycles: u64) !Result {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20));
     var elf = try emu.elf.Elf.parse(arena, bytes);
-    var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
+    var mem = try emu.memory.Memory.init(arena, emu.device.default.regions);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try emu.loader.load(&mem, &elf);
 
-    var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto));
+    var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.default.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;

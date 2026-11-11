@@ -8,7 +8,7 @@
 //! replaced by the handlers below, which act on the emulated flash directly.
 //!
 //! Flash semantics:
-//! * sector erase sets the 2 KB sector to 0xFFFF; programming ANDs the data
+//! * sector erase sets the sector to 0xFFFF; programming ANDs the data
 //!   into the flash words (programming without erasing clears bits only);
 //! * erase/program commands only reach sectors unprotected by
 //!   `Fapi_setupBankSectorEnable` (CMDWEPROTA/B), and the protection is set
@@ -34,16 +34,11 @@ const memory = @import("memory.zig");
 const hooks = @import("hooks.zig");
 const flash = @import("flash.zig");
 const clocks_mod = @import("clocks.zig");
+const device = @import("device/root.zig");
 
 const Address = memory.Address;
 const Call = hooks.Call;
 
-/// Main flash array: 5 banks of 128 sectors of 2 KB.
-pub const flash_start: Address = 0x080000;
-pub const bank_count = 5;
-pub const bank_words: Address = 0x20000;
-pub const sector_words: Address = 0x400;
-pub const flash_end: Address = flash_start + bank_count * bank_words;
 /// 512-bit program unit, the most one program command writes.
 pub const block_words = 32;
 /// 128-bit program granule: the alignment of a program command address.
@@ -99,6 +94,8 @@ const production_status = 4;
 const low_byte_first = 1;
 
 pub const Model = struct {
+    /// Main flash array of the device.
+    geometry: device.FlashGeometry,
     clocks: *const clocks_mod.Clocks,
     semaphore: *const flash.FlashSemaphore,
     /// FMC registers base, set by `Fapi_initializeAPI`.
@@ -160,7 +157,7 @@ pub const Model = struct {
     // Fapi_StatusType Fapi_setActiveFlashBank(Fapi_FlashBankType)
     fn setActiveFlashBank(self: *Model, call: *Call) anyerror!void {
         const bank = (try call.args(&.{.u16}))[0];
-        if (bank >= bank_count) return setStatus(call, .error_invalid_bank);
+        if (bank >= self.geometry.bank_count) return setStatus(call, .error_invalid_bank);
         self.active_bank = bank;
         setStatus(call, .success);
     }
@@ -183,14 +180,14 @@ pub const Model = struct {
     fn issueAsyncCommandWithAddress(self: *Model, call: *Call) anyerror!void {
         const command, const address = try call.args(&.{ .u16, .ptr });
         if (self.fmc_base == null or @as(Command, @enumFromInt(command)) != .erase_sector) return setStatus(call, .error_fail);
-        if (!inFlash(address)) return setStatus(call, .error_invalid_address);
+        if (!self.geometry.contains(address)) return setStatus(call, .error_invalid_address);
         if (self.busy(call.cpu.cycles)) return setStatus(call, .fsm_busy);
         if (self.accepts()) {
-            const sector = address - (address - flash_start) % sector_words;
+            const sector = self.geometry.sectorStart(address);
             if (self.protected(sector)) {
                 self.complete(call.cpu.cycles, statcmd_done | statcmd_fail_weprot, 0);
             } else {
-                for (0..sector_words) |k| try call.cpu.mem.program16(sector + @as(Address, @intCast(k)), 0xFFFF);
+                for (0..self.geometry.sector_words) |k| try call.cpu.mem.program16(sector + @as(Address, @intCast(k)), 0xFFFF);
                 self.complete(call.cpu.cycles, statcmd_done | statcmd_pass, erase_sector_ps);
             }
         }
@@ -226,7 +223,7 @@ pub const Model = struct {
     fn program(self: *Model, call: *Call, address: Address, data: Address, words: u16) memory.Error!Status {
         if (self.fmc_base == null) return .error_fail;
         if (words == 0 or words > block_words) return .error_async_incorrect_data_buffer_length;
-        if (!inFlash(address) or address % granule_words != 0 or address % block_words + words > block_words) return .error_invalid_address;
+        if (!self.geometry.contains(address) or address % granule_words != 0 or address % block_words + words > block_words) return .error_invalid_address;
         if (self.busy(call.cpu.cycles)) return .fsm_busy;
         if (!self.accepts()) return .success;
         if (self.protected(address)) {
@@ -254,16 +251,16 @@ pub const Model = struct {
     }
 
     // Fapi_StatusType Fapi_doBlankCheck(uint32 *, uint32 u32Length /* 32-bit words */, Fapi_FlashStatusWordType *)
-    fn doBlankCheck(_: *Model, call: *Call) anyerror!void {
+    fn doBlankCheck(self: *Model, call: *Call) anyerror!void {
         const address, const length, const status_word = try call.args(&.{ .ptr, .u32, .ptr });
-        setStatus(call, try compare(call.cpu.mem, address, length, null, status_word));
+        setStatus(call, try compare(self.geometry, call.cpu.mem, address, length, null, status_word));
     }
 
     // Fapi_StatusType Fapi_doVerify(uint32 *, uint32 u32Length /* 32-bit words */, uint32 *pu32CheckValueBuffer,
     //     Fapi_FlashStatusWordType *)
-    fn doVerify(_: *Model, call: *Call) anyerror!void {
+    fn doVerify(self: *Model, call: *Call) anyerror!void {
         const address, const length, const expected, const status_word = try call.args(&.{ .ptr, .u32, .ptr, .ptr });
-        setStatus(call, try compare(call.cpu.mem, address, length, expected, status_word));
+        setStatus(call, try compare(self.geometry, call.cpu.mem, address, length, expected, status_word));
     }
 
     // void Fapi_flushPipeline(void): flash reads are not buffered.
@@ -301,7 +298,7 @@ pub const Model = struct {
     /// per sector for sectors 0..31 of the bank, CMDWEPROTB one bit per group
     /// of 8 sectors from sector 32.
     fn protected(self: *const Model, address: Address) bool {
-        const sector = (address - flash_start) % bank_words / sector_words;
+        const sector = self.geometry.sectorInBank(address);
         if (sector < 32) return self.weprot_a >> @intCast(sector) & 1 != 0;
         return self.weprot_b >> @intCast((sector - 32) / 8) & 1 != 0;
     }
@@ -320,17 +317,13 @@ fn setStatus(call: *Call, status: Status) void {
     call.setReturn(.u16, @intFromEnum(status));
 }
 
-fn inFlash(address: Address) bool {
-    return address >= flash_start and address < flash_end;
-}
-
 /// Compares `length` 32-bit words at `address` with the buffer at `expected`,
 /// or with 0xFFFFFFFF when null. On the first mismatch, the status word gets
 /// its address, the flash value and the expected value.
-fn compare(mem: *memory.Memory, address: Address, length: u32, expected: ?Address, status_word: Address) memory.Error!Status {
+fn compare(geometry: device.FlashGeometry, mem: *memory.Memory, address: Address, length: u32, expected: ?Address, status_word: Address) memory.Error!Status {
     if (length == 0) return .success;
     const last = @as(u64, address) + 2 * @as(u64, length) - 1;
-    if (!inFlash(address) or last >= flash_end) return .error_invalid_address;
+    if (!geometry.contains(address) or last >= geometry.end()) return .error_invalid_address;
     for (0..length) |k| {
         const offset: Address = @intCast(2 * k);
         const actual = try mem.read32(address + offset);
@@ -350,6 +343,9 @@ const testing = std.testing;
 const Cpu = @import("cpu.zig").Cpu;
 const Peripherals = @import("peripherals.zig").Peripherals;
 
+const test_device = &device.f28p65x;
+const sector_words = test_device.flash.sector_words;
+
 /// CPU1 address space with the Flash API model, handlers called directly.
 const Fixture = struct {
     mem: memory.Memory,
@@ -363,12 +359,12 @@ const Fixture = struct {
 
     fn create(arena: std.mem.Allocator) !*Fixture {
         const self = try arena.create(Fixture);
-        self.mem = try .init(arena, &memory.f28p65x_cpu1);
+        self.mem = try .init(arena, test_device.regions);
         self.periph = .{};
         try self.periph.attach(&self.mem, arena);
         self.cpu = .init(&self.mem, 0);
         self.cpu.sp = 0x400;
-        self.model = .{ .clocks = &self.periph.clocks, .semaphore = &self.periph.flash_semaphore };
+        self.model = .{ .geometry = test_device.flash, .clocks = &self.periph.clocks, .semaphore = &self.periph.flash_semaphore };
         self.periph.flash_semaphore.owner = .cpu1;
         self.cpu.xar[4] = fmc_base;
         self.cpu.acc = 200;
@@ -556,11 +552,11 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_program_elf"));
-    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
@@ -569,7 +565,7 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     const sector = Fixture.sector;
     for (0..sector_words) |k| try mem.program16(sector + @as(Address, @intCast(k)), 0x1234);
 
-    var model: Model = .{ .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+    var model: Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
     var table: hooks.Table = .{};
     const fapi_specs = model.specs();
     try table.addSymbols(arena, &elf, &fapi_specs);

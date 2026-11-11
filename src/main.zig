@@ -1,17 +1,18 @@
-//! Command-line entry point: loads a C28x executable into the emulated F28P65x CPU1
-//! memory, along with other program images (ELF or Intel hex, `--load`) and the
-//! flash content saved by a previous run (`--flash_image`, saved again at the
-//! end), prints its sections and global symbols, then runs it from its entry
-//! point (flash entry 0x80000 for flash images, as after a device reset, or the
-//! ELF entry point, as after a debugger load) until a cycle budget or emulated
-//! time limit is spent, an `ESTOP0` is hit, optionally a given symbol is
-//! reached, or Ctrl-C is pressed (exports are then finalized). Device resets
-//! (watchdog, simulated resets) restart execution from that entry point without
-//! stopping the run. GPIO pin changes can be printed as they happen, with their
-//! cycle count and emulated time, and exported (`--export`, e.g. to a VCD file)
-//! along with internal signals (SYSCLK, watchdog counter, CPU timer flags,
-//! resets, run state, markers on symbols), to a file or streamed live to a
-//! viewer. A board file (`--board`) describes the hardware around the device:
+//! Command-line entry point: loads a C28x executable into the memory of the
+//! emulated device (F28P65x CPU1 unless the board file names another), along
+//! with other program images (ELF or Intel hex, `--load`) and the flash content
+//! saved by a previous run (`--flash_image`, saved again at the end), prints its
+//! sections and global symbols, then runs it from its entry point (the device's
+//! flash entry for flash images, as after a device reset, or the ELF entry
+//! point, as after a debugger load) until a cycle budget or emulated time limit
+//! is spent, an `ESTOP0` is hit, optionally a given symbol is reached, or Ctrl-C
+//! is pressed (exports are then finalized). Device resets (watchdog, simulated
+//! resets) restart execution from that entry point without stopping the run.
+//! GPIO pin changes can be printed as they happen, with their cycle count and
+//! emulated time, and exported (`--export`, e.g. to a VCD file) along with
+//! internal signals (SYSCLK, watchdog counter, CPU timer flags, resets, run
+//! state, markers on symbols), to a file or streamed live to a viewer. A board
+//! file (`--board`) describes the device and the hardware around it:
 //! crystal frequency, external resets, parts on the virtual buses, native
 //! models or plugins compiled into the executable (`--list_plugins`). Virtual
 //! bus traffic can be printed as a transaction log (`--log_bus`); bus activity
@@ -86,7 +87,7 @@ const arg_doc = [_]easycli.ArgInfo{
 const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time nor --can)" },
     .{ .name = "max_time", .help = "Stops the run after this much emulated time, e.g. 10s, 250ms, 50us" },
-    .{ .name = "boot", .help = "Start address: flash (0x80000, device reset), elf (ELF entry point, debugger load), auto (flash when the image programs 0x80000)" },
+    .{ .name = "boot", .help = "Start address: flash (device flash entry, 0x80000 on F28P65x: device reset), elf (ELF entry point, debugger load), auto (flash when the image programs the flash entry)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
     .{ .name = "log_bus", .help = "Prints the transactions of the board's virtual buses, comma-separated globs (e.g. i2c.*)" },
@@ -96,7 +97,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "vcd_mark", .help = "Symbols pulsing a marker.<symbol> signal when execution reaches them, comma-separated" },
     .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
-    .{ .name = "board", .help = "Board file (TOML): crystal frequency, external resets, parts on the virtual buses" },
+    .{ .name = "board", .help = "Board file (TOML): device, crystal frequency, external resets, parts on the virtual buses" },
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
     .{ .name = "load", .help = "Other program image loaded after the program, ELF or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
@@ -111,7 +112,7 @@ const Parser = easycli.CliParser(.{
     .opts = Options,
     .opts_info = &opt_doc,
     .args_info = &arg_doc,
-    .welcome_msg = "Loads a C28x executable into emulated F28P65x CPU1 memory and runs it.",
+    .welcome_msg = "Loads a C28x executable into emulated C2000 device memory and runs it.",
 });
 
 pub fn main(init: std.process.Init) !void {
@@ -197,9 +198,11 @@ pub fn main(init: std.process.Init) !void {
     const elf: emu.elf.Elf = for (images) |image| {
         if (image.elf) |elf| break elf;
     } else .{ .entry = 0, .sections = &.{}, .segments = &.{}, .symbols = &.{} };
-    var mem = try emu.memory.Memory.init(arena, &emu.memory.f28p65x_cpu1);
+    const device = if (board) |b| b.device else emu.device.default;
+    var mem = try emu.memory.Memory.init(arena, device.regions);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
+    periph.clocks.xtal_hz = emu.board.presetByName(device.default_preset).?.xtal_hz;
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
         periph.i2ca.bus = b.i2cBus("I2CA");
@@ -266,7 +269,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     for (images) |*image| try image.load(&mem);
-    const entry = images[0].entryPoint(params.options.boot) catch |err| switch (err) {
+    const entry = images[0].entryPoint(params.options.boot, device.flash_entry) catch |err| switch (err) {
         error.NoEntryPoint => {
             try out.print("{s}: no entry point (Intel hex without start address), use --boot flash\n", .{images[0].name});
             try out.flush();
@@ -275,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
 
-    try out.print("entry point: 0x{x:0>6}\n", .{entry});
+    try out.print("device: {s}\nentry point: 0x{x:0>6}\n", .{ device.name, entry });
     for (images) |image| {
         if (image_paths.len > 1) try out.print("\n{s}:", .{image.name});
         if (image.elf) |image_elf| {
@@ -375,7 +378,7 @@ pub fn main(init: std.process.Init) !void {
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
     // Flash API functions linked by the image run as the flash API model.
-    var flash_api: emu.flash_api.Model = .{ .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+    var flash_api: emu.flash_api.Model = .{ .geometry = device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
     var hook_table: emu.hooks.Table = .{};
     const flash_api_specs = flash_api.specs();
     try hook_table.addSymbols(arena, &elf, &flash_api_specs);

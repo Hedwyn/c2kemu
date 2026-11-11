@@ -100,9 +100,11 @@ const RecordIterator = struct {
 
 const testing = std.testing;
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 test "flash and OTP content survive an encode/restore round trip, RAM does not" {
     const gpa = testing.allocator;
-    var mem = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(gpa, test_device.regions);
     defer mem.deinit(gpa);
     try mem.program16(0x080000, 0x1234);
     try mem.program16(0x11FFFF, 0x5678);
@@ -111,7 +113,7 @@ test "flash and OTP content survive an encode/restore round trip, RAM does not" 
     const bytes = try encode(gpa, &mem);
     defer gpa.free(bytes);
 
-    var restored = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var restored = try Memory.init(gpa, test_device.regions);
     defer restored.deinit(gpa);
     try restore(&restored, bytes);
     try testing.expectEqual(0x1234, try restored.read16(0x080000));
@@ -122,7 +124,7 @@ test "flash and OTP content survive an encode/restore round trip, RAM does not" 
 
 test "invalid flash image files" {
     const gpa = testing.allocator;
-    var mem = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(gpa, test_device.regions);
     defer mem.deinit(gpa);
     try testing.expectError(error.NotFlashImage, restore(&mem, ":00000001FF\n"));
     try testing.expectError(error.Truncated, restore(&mem, magic ++ "\x00\x00\x08\x00"));
@@ -154,15 +156,15 @@ test "flash programmed by flash_program is there in a second run, along with an 
     // First run: flash_program erases sector 0 of bank 2 and programs its first block.
     const saved = saved: {
         var image = try loader.Image.parse(arena, "flash_program.out", @embedFile("flash_program_elf"), null);
-        var mem = try Memory.init(arena, &memory.f28p65x_cpu1);
+        var mem = try Memory.init(arena, test_device.regions);
         var periph: Peripherals = .{};
         try periph.attach(&mem, arena);
         try image.load(&mem);
-        var cpu = Cpu.init(&mem, try image.entryPoint(.auto));
+        var cpu = Cpu.init(&mem, try image.entryPoint(.auto, test_device.flash_entry));
         cpu.reset_controller = &periph.reset_controller;
         var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
         periph.clocks.time_base = &time;
-        var model: flash_api.Model = .{ .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+        var model: flash_api.Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
         var table: hooks.Table = .{};
         const specs = model.specs();
         try table.addSymbols(arena, &image.elf.?, &specs);
@@ -177,7 +179,7 @@ test "flash programmed by flash_program is there in a second run, along with an 
     };
 
     // Second run: flash image, then another program image.
-    var mem = try Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(arena, test_device.regions);
     try restore(&mem, saved);
     var image = try loader.Image.parse(arena, "flash_blink.hex", @embedFile("flash_blink_hex"), null);
     try image.load(&mem);

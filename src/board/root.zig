@@ -8,6 +8,7 @@
 //! register writes.
 //!
 //! ```toml
+//! device = "F28P65x"               # emulated device (default: F28P65x)
 //! preset = "LAUNCHXL-F28P65X"      # defaults, overridden by the file
 //!
 //! [clock]
@@ -37,6 +38,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const clocks = @import("../clocks.zig");
+const device_mod = @import("../device/root.zig");
 const reset = @import("../reset.zig");
 const timebase = @import("../timebase.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
@@ -57,6 +59,17 @@ pub const presets = [_]Preset{
     .{ .name = "LAUNCHXL-F28P65X", .xtal_hz = clocks.default_xtal_hz },
 };
 
+comptime {
+    for (device_mod.all) |device| std.debug.assert(presetByName(device.default_preset) != null);
+}
+
+pub fn presetByName(name: []const u8) ?*const Preset {
+    for (&presets) |*preset| {
+        if (std.mem.eql(u8, preset.name, name)) return preset;
+    }
+    return null;
+}
+
 /// I2C buses of the device, by board file name (`i2c.<name>`).
 pub const i2c_bus_names = [_][]const u8{ "I2CA", "I2CB" };
 
@@ -73,6 +86,7 @@ pub const ResetStimulus = struct {
 pub const Board = struct {
     /// Owns the board, its model instances and its tables.
     arena: std.heap.ArenaAllocator,
+    device: *const device_mod.Device,
     xtal_hz: u64,
     /// By time.
     resets: []const ResetStimulus,
@@ -93,6 +107,7 @@ pub const Board = struct {
         // The arena lives in the board from here on.
         self.* = .{
             .arena = arena_state,
+            .device = device_mod.default,
             .xtal_hz = 0,
             .resets = &.{},
             .i2c_buses = undefined,
@@ -146,11 +161,13 @@ pub const Board = struct {
         const arena = self.arena.allocator();
         const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "board" };
 
+        if (try root.string("device")) |name| {
+            self.device = device_mod.byName(name) orelse
+                return diag.fail(root.table.find("device").?.line, "unknown device '{s}' (devices: {f})", .{ name, device_mod.NameList{} });
+        }
         var xtal_hz: ?u64 = null;
         if (try root.string("preset")) |name| {
-            const preset = for (&presets) |*preset| {
-                if (std.mem.eql(u8, preset.name, name)) break preset;
-            } else return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
+            const preset = presetByName(name) orelse return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
             xtal_hz = preset.xtal_hz;
         }
         if (try root.subTable("clock")) |table| {
@@ -459,11 +476,20 @@ test "preset alone" {
     defer board.destroy();
     try testing.expectEqual(clocks.default_xtal_hz, board.xtal_hz);
     try testing.expectEqual(0, board.participant_count);
+    try testing.expectEqual(device_mod.default, board.device);
+}
+
+test "device selection" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator, "device = 'F28P65x'\npreset = 'LAUNCHXL-F28P65X'\n", .{ .native = models.native, .plugins = &.{} }, &diag);
+    defer board.destroy();
+    try testing.expectEqual(&device_mod.f28p65x, board.device);
 }
 
 test "rejected boards" {
     try expectRejected("[clock]\n", 0, "no crystal frequency: set clock.xtal_hz or a preset");
     try expectRejected("preset = 'X'\n", 1, "unknown preset 'X' (presets: LAUNCHXL-F28P65X)");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\ndevice = 'F2837xD'\n", 2, "unknown device 'F2837xD' (devices: F28P65x)");
     try expectRejected("[clock]\nxtal_hz = 1\nxtal = 2\n", 3, "clock: unknown key 'xtal'");
     try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[participants]]\n", 2, "board: unknown key 'participants'");
     try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[reset]]\nat = '10'\n", 3, "reset.at: invalid duration '10' (e.g. 10s, 250ms, 50us)");

@@ -1561,6 +1561,8 @@ const StartTap = struct {
     }
 };
 
+const test_device = &@import("../../device/root.zig").f28p65x;
+
 test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timestamps at start of frame" {
     const elf_mod = @import("../../elf.zig");
     const loader = @import("../../loader.zig");
@@ -1572,11 +1574,11 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("mcan_echo_elf"));
-    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;

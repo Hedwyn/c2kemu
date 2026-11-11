@@ -26,6 +26,8 @@ const Cpu = cpu_mod.Cpu;
 const code_base: Address = 0x8000;
 const data: Address = 0x9000;
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 /// CPU in reset state with `code` loaded at `code_base`.
 const Bench = struct {
     mem: Memory,
@@ -34,7 +36,7 @@ const Bench = struct {
     fn init(code: []const u16) !*Bench {
         const b = try t.allocator.create(Bench);
         errdefer t.allocator.destroy(b);
-        b.mem = try Memory.init(t.allocator, &memory.f28p65x_cpu1);
+        b.mem = try Memory.init(t.allocator, test_device.regions);
         for (code, 0..) |word, k| try b.mem.write16(@intCast(code_base + k), word);
         b.cpu = Cpu.init(&b.mem, code_base);
         return b;
@@ -84,7 +86,7 @@ fn f32Bits(f: f32) u32 {
 test "led_blink runs from code_start to main" {
     var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(t.allocator);
-    var mem = try Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
@@ -247,7 +249,7 @@ test "rts_math results match the host computations" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("rts_math_elf"));
-    var mem = try Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
     try periph.attach(&mem, arena);
 

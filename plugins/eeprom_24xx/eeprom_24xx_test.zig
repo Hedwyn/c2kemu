@@ -49,14 +49,14 @@ fn loadBoard(participant: []const u8) !*board.Board {
 fn runFirmware(loaded: *board.Board) !Outcome {
     var elf = try emu.elf.Elf.parse(testing.allocator, @embedFile("i2c_eeprom_elf"));
     defer elf.deinit(testing.allocator);
-    var mem = try emu.memory.Memory.init(testing.allocator, &emu.memory.f28p65x_cpu1);
+    var mem = try emu.memory.Memory.init(testing.allocator, emu.device.f28p65x.regions);
     defer mem.deinit(testing.allocator);
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, testing.allocator);
     periph.clocks.xtal_hz = loaded.xtal_hz;
     periph.i2ca.bus = loaded.i2cBus("I2CA");
 
-    var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto));
+    var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.f28p65x.flash_entry));
     _ = try emu.loader.load(&mem, &elf);
     cpu.reset_controller = &periph.reset_controller;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());

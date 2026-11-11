@@ -1,14 +1,15 @@
-//! C2000 (C28x) emulator library: emulated memory, peripheral models, device
-//! reset, program image loading (ELF, Intel hex), persistent flash, CPU core, function call interception and the
-//! Flash API model built on it, emulated time, trace bus and run probes, export
-//! backends, virtual buses to off-chip devices, board files describing those
-//! devices.
+//! C2000 (C28x) emulator library: device descriptors, emulated memory,
+//! peripheral models, device reset, program image loading (ELF, Intel hex),
+//! persistent flash, CPU core, function call interception and the Flash API
+//! model built on it, emulated time, trace bus and run probes, export backends,
+//! virtual buses to off-chip devices, board files describing those devices.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 pub const memory = @import("memory.zig");
+pub const device = @import("device/root.zig");
 pub const mmio = @import("mmio.zig");
 pub const timebase = @import("timebase.zig");
 pub const clocks = @import("clocks.zig");

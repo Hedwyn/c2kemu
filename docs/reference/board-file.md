@@ -4,6 +4,7 @@ TOML file passed with `--board <file>`. Unknown keys, buses, models and model
 parameters are rejected, with the line at fault.
 
 ```toml
+device = "F28P65x"
 preset = "LAUNCHXL-F28P65X"
 
 [clock]
@@ -26,6 +27,7 @@ params = { part = "24AA256UID", file = "eeprom.bin" }
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `device` | string | `F28P65x` | emulated device (case-insensitive); only `F28P65x` so far |
 | `preset` | string | none | board defaults, overridden by the rest of the file |
 
 Presets:

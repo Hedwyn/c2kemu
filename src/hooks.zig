@@ -357,6 +357,8 @@ test "argument locations follow the C28x EABI" {
     }, &locate(&.{ .ptr, .ptr, .u32, .u32, .u16, .u32 }, sp));
 }
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 /// Load of `examples/rts_math`, run until its results block is filled.
 const RtsMath = struct {
     elf: elf_mod.Elf,
@@ -373,7 +375,7 @@ const RtsMath = struct {
         const loader = @import("loader.zig");
         const Peripherals = @import("peripherals.zig").Peripherals;
         self.elf = try .parse(arena, @embedFile("rts_math_elf"));
-        self.mem = try .init(arena, &memory.f28p65x_cpu1);
+        self.mem = try .init(arena, test_device.regions);
         const periph = try arena.create(Peripherals);
         periph.* = .{};
         try periph.attach(&self.mem, arena);

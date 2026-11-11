@@ -1,0 +1,85 @@
+//! F28P65x CPU1 (TMS320F28P65x): memory map and flash layout.
+//!
+//! @date: 11.11.2026
+//! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
+
+const memory = @import("../memory.zig");
+const Device = @import("root.zig").Device;
+
+const r = memory.mapRegion;
+
+pub const device: Device = .{
+    .name = "F28P65x",
+    .regions = &cpu1_map,
+    // 5 banks of 128 sectors of 2 KB.
+    .flash = .{ .start = 0x080000, .bank_count = 5, .sectors_per_bank = 128, .sector_words = 0x400 },
+    // Start of flash bank 0.
+    .flash_entry = 0x080000,
+    .default_preset = "LAUNCHXL-F28P65X",
+};
+
+/// F28P65x CPU1 memory map, sorted by address.
+///
+/// RAM and flash blocks follow the device linker command files. Peripheral frames
+/// are the union of the register blocks declared in C2000Ware's
+/// `f28p65x_headers_nonBIOS_cpu1.cmd`, rounded out to `memory.page_words` granularity.
+const cpu1_map = [_]memory.Region{
+    r("RAMM0", 0x000000, 0x400, .ram),
+    r("RAMM1", 0x000400, 0x400, .ram),
+    // ADC results, CPU timers, PIE control and vector table, DMA, CLA1 registers.
+    r("PERIPH_0800", 0x000800, 0xC80, .peripheral),
+    // CLA1 to CPU and CPU to CLA1 message RAMs.
+    r("CLA1_MSGRAM", 0x001480, 0x100, .ram),
+    // CLA1 to DMA and DMA to CLA1 message RAMs.
+    r("CLA1_DMA_MSGRAM", 0x001680, 0x100, .ram),
+    // CLB, ePWM, eQEP, eCAP, CMPSS, DAC, SDFM, SPI, FSI, LIN, watchdog, SCI, I2C,
+    // ADC, XBARs, GPIO.
+    r("PERIPH_2000", 0x002000, 0x6000, .peripheral),
+    r("RAMLS0", 0x008000, 0x800, .ram),
+    r("RAMLS1", 0x008800, 0x800, .ram),
+    r("RAMLS2", 0x009000, 0x800, .ram),
+    r("RAMLS3", 0x009800, 0x800, .ram),
+    r("RAMLS4", 0x00A000, 0x800, .ram),
+    r("RAMLS5", 0x00A800, 0x800, .ram),
+    r("RAMLS6", 0x00B000, 0x800, .ram),
+    r("RAMLS7", 0x00B800, 0x800, .ram),
+    r("RAMD0", 0x00C000, 0x2000, .ram),
+    r("RAMD1", 0x00E000, 0x2000, .ram),
+    r("RAMGS0", 0x010000, 0x2000, .ram),
+    r("RAMGS1", 0x012000, 0x2000, .ram),
+    r("RAMGS2", 0x014000, 0x2000, .ram),
+    r("RAMGS3", 0x016000, 0x2000, .ram),
+    r("RAMGS4", 0x018000, 0x2000, .ram),
+    r("RAMD2", 0x01A000, 0x2000, .ram),
+    r("RAMD3", 0x01C000, 0x2000, .ram),
+    r("RAMD4", 0x01E000, 0x2000, .ram),
+    r("RAMD5", 0x020000, 0x2000, .ram),
+    r("RAMLS8", 0x022000, 0x2000, .ram),
+    r("RAMLS9", 0x024000, 0x2000, .ram),
+    r("CPU1TOCPU2_MSGRAM", 0x03A000, 0x400, .ram),
+    r("CPU2TOCPU1_MSGRAM", 0x03B000, 0x400, .ram),
+    // AES.
+    r("PERIPH_42000", 0x042000, 0x1000, .peripheral),
+    // EMIF1, DCAN A registers, CAN message RAMs.
+    r("PERIPH_47000", 0x047000, 0x5000, .peripheral),
+    // EtherCAT SS, MCAN A/B, IPC, system control, DCC, ERAD, DCSM, memory config,
+    // flash controller.
+    r("PERIPH_57E00", 0x057E00, 0x8800, .peripheral),
+    // UART A/B.
+    r("PERIPH_6A000", 0x06A000, 0x1000, .peripheral),
+    // TI OTP, holds the device UID.
+    r("TI_OTP", 0x072000, 0x600, .otp),
+    // DCSM user OTP, zones 1 and 2.
+    r("DCSM_OTP", 0x078000, 0x400, .otp),
+    r("FLASH_BANK0", 0x080000, 0x20000, .flash),
+    r("FLASH_BANK1", 0x0A0000, 0x20000, .flash),
+    r("FLASH_BANK2", 0x0C0000, 0x20000, .flash),
+    r("FLASH_BANK3", 0x0E0000, 0x20000, .flash),
+    r("FLASH_BANK4", 0x100000, 0x20000, .flash),
+    // Secure ROM + boot ROM; holds the reset vector at 0x3FFFC0. Contents not emulated yet.
+    r("BOOT_ROM", 0x3F0000, 0x10000, .rom),
+};
+comptime {
+    memory.assertValidMap(&cpu1_map);
+}

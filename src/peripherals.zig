@@ -98,6 +98,8 @@ pub const Peripherals = struct {
     }
 };
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 test "led_blink: DCC0 status reads 0 after clearing its flags" {
     const t = std.testing;
     const elf_mod = @import("elf.zig");
@@ -106,7 +108,7 @@ test "led_blink: DCC0 status reads 0 after clearing its flags" {
 
     var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(t.allocator);
-    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
@@ -128,7 +130,7 @@ test "led_blink: reaches its main loop at 200 MHz with the watchdog disabled" {
 
     var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(t.allocator);
-    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
@@ -151,7 +153,7 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
 
     var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(t.allocator);
-    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
@@ -195,7 +197,7 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
 
     var elf = try elf_mod.Elf.parse(t.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(t.allocator);
-    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
@@ -239,12 +241,12 @@ test "flash_blink: boots from flash, copies its RAM functions, blinks like led_b
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_blink_elf"));
-    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try loader.load(&mem, &elf);
-    const entry = try loader.entryPoint(&elf, .auto);
-    try t.expectEqual(loader.flash_entry, entry);
+    const entry = try loader.entryPoint(&elf, .auto, test_device.flash_entry);
+    try t.expectEqual(test_device.flash_entry, entry);
 
     // .TI.ramfunc: loaded in flash, run from RAMD0, copied by _c_int00 (BINIT).
     const ramfunc = for (elf.segments) |segment| {
@@ -298,7 +300,7 @@ test "device reset: RAM kept by a warm reset, cleared by POR, RESC shows the cau
     const t = std.testing;
     const Cpu = @import("cpu.zig").Cpu;
 
-    var mem = try memory.Memory.init(t.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator);
@@ -346,11 +348,11 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("watchdog_reset_elf"));
-    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
@@ -374,7 +376,7 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
         // Stops at the first instruction after the reset.
         while (ctl.reset_count < boot) {
             _ = try cpu.step();
-            try t.expectEqual(.none, try cpu.runUntil(loader.flash_entry, cpu.cycles + 10_000_000));
+            try t.expectEqual(.none, try cpu.runUntil(test_device.flash_entry, cpu.cycles + 10_000_000));
             try t.expect(cpu.cycles < boot * 2 * 200_000_000);
         }
         try t.expectEqual(reset_ms[boot - 1], time.nowPs() / 1_000_000_000);
@@ -386,7 +388,7 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
         try t.expectEqual(cause | reset.resc_xrsn_pin_status, try mem.read32(record + 8));
         // Cleared by the firmware, then set by this reset.
         try t.expectEqual(reset.resc_wdrsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
-        try t.expectEqual(loader.flash_entry, cpu.pc);
+        try t.expectEqual(test_device.flash_entry, cpu.pc);
     }
     // Pulses: WDRS code during the first instruction after each reset, the last
     // one still high.
@@ -422,11 +424,11 @@ test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var elf = try elf_mod.Elf.parse(arena, @embedFile("timer_poll_elf"));
-    var mem = try memory.Memory.init(arena, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena);
     _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;

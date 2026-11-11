@@ -290,6 +290,8 @@ test "advance: idle timestamps, none backwards or repeated" {
     , writer.buffered());
 }
 
+const test_device = &@import("../device/root.zig").f28p65x;
+
 test "led_blink: golden VCD of GPIO12 toggles" {
     const elf_mod = @import("../elf.zig");
     const loader = @import("../loader.zig");
@@ -299,7 +301,7 @@ test "led_blink: golden VCD of GPIO12 toggles" {
 
     var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, testing.allocator);

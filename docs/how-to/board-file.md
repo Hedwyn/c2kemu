@@ -5,8 +5,9 @@ other parts sit on its buses, the reset pin can be pulled at any time. The
 board file describes that hardware, in TOML, and is passed with
 `--board <file>`.
 
-Without a board file, the emulator assumes a LAUNCHXL-F28P65X: 25 MHz crystal,
-nothing on the buses.
+Without a board file, the emulator assumes a LAUNCHXL-F28P65X: F28P65x device,
+25 MHz crystal, nothing on the buses. A board file selects the device with the
+`device` key (default `F28P65x`).
 
 On-chip configuration (pin muxing, peripheral setup) is not part of the board
 file: firmware does it through register writes, as on the device.

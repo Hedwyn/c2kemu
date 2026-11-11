@@ -5,9 +5,10 @@
 //! Uninitialized (NOBITS) memory is left untouched.
 //!
 //! Execution then starts either at the ELF entry point, like after a debugger
-//! load (RAM images such as `led_blink`), or at the flash entry point 0x80000,
-//! where a device reset lands when the boot pins select "boot to flash". The boot
-//! ROM itself is not run: the CPU starts from its reset state.
+//! load (RAM images such as `led_blink`), or at the device's flash entry point
+//! (0x80000 on F28P65x), where a device reset lands when the boot pins select
+//! "boot to flash". The boot ROM itself is not run: the CPU starts from its
+//! reset state.
 //!
 //! Several program images can be loaded in one run (`Image`: ELF executables or
 //! Intel hex files), e.g. a bootloader and an application; images writing the
@@ -28,14 +29,11 @@ const Address = memory.Address;
 
 pub const Error = error{ OddSegmentSize, AddressOutOfRange } || memory.Error;
 
-/// Start of flash bank 0, branched to by the boot ROM in "boot to flash" mode.
-pub const flash_entry: Address = 0x080000;
-
 /// Where execution starts.
 pub const Boot = enum {
     /// `flash` when the image programs the flash entry point, `elf` otherwise.
     auto,
-    /// Device reset with "boot to flash": `flash_entry`.
+    /// Device reset with "boot to flash": the device's flash entry point.
     flash,
     /// Debugger load: the ELF entry point.
     elf,
@@ -59,13 +57,14 @@ pub fn load(mem: *Memory, elf: *const Elf) Error!Address {
     return std.math.cast(Address, elf.entry) orelse error.AddressOutOfRange;
 }
 
-/// Address the CPU starts from for `boot`.
-pub fn entryPoint(elf: *const Elf, boot: Boot) Error!Address {
+/// Address the CPU starts from for `boot`, `flash_entry` being the device's
+/// flash entry point.
+pub fn entryPoint(elf: *const Elf, boot: Boot, flash_entry: Address) Error!Address {
     const elf_entry = std.math.cast(Address, elf.entry) orelse return error.AddressOutOfRange;
     return switch (boot) {
         .elf => elf_entry,
         .flash => flash_entry,
-        .auto => if (programsFlashEntry(elf)) flash_entry else elf_entry,
+        .auto => if (programsAddress(elf, flash_entry)) flash_entry else elf_entry,
     };
 }
 
@@ -109,9 +108,10 @@ pub const Image = struct {
         }
     }
 
-    /// Address the CPU starts from for `boot`; `.elf` is the image's own
-    /// entry point, which an Intel hex file may not have.
-    pub fn entryPoint(self: *const Image, boot: Boot) (Error || error{NoEntryPoint})!Address {
+    /// Address the CPU starts from for `boot`, `flash_entry` being the device's
+    /// flash entry point; `.elf` is the image's own entry point, which an Intel
+    /// hex file may not have.
+    pub fn entryPoint(self: *const Image, boot: Boot, flash_entry: Address) (Error || error{NoEntryPoint})!Address {
         const own_entry = self.entry orelse 0;
         if (self.entry != null and own_entry >= memory.address_space_words) return error.AddressOutOfRange;
         return switch (boot) {
@@ -206,13 +206,16 @@ pub fn findOverlaps(gpa: std.mem.Allocator, images: []const Image) std.mem.Alloc
     return overlaps.toOwnedSlice(gpa);
 }
 
-fn programsFlashEntry(elf: *const Elf) bool {
+fn programsAddress(elf: *const Elf, addr: Address) bool {
     for (elf.segments) |segment| {
         if (segment.kind != elf_mod.pt_load or segment.data.len == 0) continue;
-        if (segment.paddr <= flash_entry and flash_entry < segment.paddr + segment.data.len / 2) return true;
+        if (segment.paddr <= addr and addr < segment.paddr + segment.data.len / 2) return true;
     }
     return false;
 }
+
+const test_device = &@import("device/root.zig").f28p65x;
+const test_flash_entry = test_device.flash_entry;
 
 test "led_blink.out loads and matches led_blink.map" {
     const testing = std.testing;
@@ -220,7 +223,7 @@ test "led_blink.out loads and matches led_blink.map" {
 
     var elf = try Elf.parse(gpa, @embedFile("led_blink_elf"));
     defer elf.deinit(gpa);
-    var mem = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(gpa, test_device.regions);
     defer mem.deinit(gpa);
 
     const entry = try load(&mem, &elf);
@@ -288,12 +291,12 @@ test "Intel hex image loads as its ELF executable" {
     var hex_image = try Image.parse(gpa, "flash_blink.hex", @embedFile("flash_blink_hex"), null);
     defer hex_image.deinit(gpa);
     try testing.expect(elf_image.elf != null and hex_image.elf == null);
-    try testing.expectEqual(flash_entry, try hex_image.entryPoint(.auto));
-    try testing.expectEqual(try elf_image.entryPoint(.auto), try hex_image.entryPoint(.auto));
+    try testing.expectEqual(test_flash_entry, try hex_image.entryPoint(.auto, test_flash_entry));
+    try testing.expectEqual(try elf_image.entryPoint(.auto, test_flash_entry), try hex_image.entryPoint(.auto, test_flash_entry));
 
-    var from_elf = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var from_elf = try Memory.init(gpa, test_device.regions);
     defer from_elf.deinit(gpa);
-    var from_hex = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var from_hex = try Memory.init(gpa, test_device.regions);
     defer from_hex.deinit(gpa);
     try elf_image.load(&from_elf);
     try hex_image.load(&from_hex);
@@ -320,14 +323,14 @@ test "ELF and Intel hex images loaded together" {
     defer gpa.free(overlaps);
     try testing.expectEqual(0, overlaps.len);
 
-    var mem = try Memory.init(gpa, &memory.f28p65x_cpu1);
+    var mem = try Memory.init(gpa, test_device.regions);
     defer mem.deinit(gpa);
     for (&images) |*image| try image.load(&mem);
     // `code_start` of both: LB to their `_c_int00`.
     try testing.expectEqual(0x0040, try mem.read16(0x000000));
-    try testing.expectEqual(0x0048, try mem.read16(flash_entry));
-    try testing.expectEqual(0x0000, try images[0].entryPoint(.auto));
-    try testing.expectEqual(flash_entry, try images[1].entryPoint(.auto));
+    try testing.expectEqual(0x0048, try mem.read16(test_flash_entry));
+    try testing.expectEqual(0x0000, try images[0].entryPoint(.auto, test_flash_entry));
+    try testing.expectEqual(test_flash_entry, try images[1].entryPoint(.auto, test_flash_entry));
 }
 
 test "overlapping images" {
@@ -344,6 +347,6 @@ test "overlapping images" {
     defer gpa.free(overlaps);
     try testing.expectEqual(1, overlaps.len);
     try testing.expectEqual(Overlap{ .first = 0, .second = 1, .start = 0x108, .end = 0x118 }, overlaps[0]);
-    try testing.expectError(error.NoEntryPoint, images[0].entryPoint(.auto));
-    try testing.expectEqual(flash_entry, try images[0].entryPoint(.flash));
+    try testing.expectError(error.NoEntryPoint, images[0].entryPoint(.auto, test_flash_entry));
+    try testing.expectEqual(test_flash_entry, try images[0].entryPoint(.flash, test_flash_entry));
 }

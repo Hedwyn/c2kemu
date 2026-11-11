@@ -908,6 +908,8 @@ const TestEeprom = struct {
     }
 };
 
+const test_device = &@import("../../device/root.zig").f28p65x;
+
 test "i2c_eeprom: driverlib page write, ack polling and read-back against a test EEPROM" {
     const elf_mod = @import("../../elf.zig");
     const loader = @import("../../loader.zig");
@@ -917,7 +919,7 @@ test "i2c_eeprom: driverlib page write, ack polling and read-back against a test
 
     var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("i2c_eeprom_elf"));
     defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: peripherals.Peripherals = .{};
     try periph.attach(&mem, testing.allocator);
@@ -927,7 +929,7 @@ test "i2c_eeprom: driverlib page write, ack polling and read-back against a test
     try bus.attach(0x50, .of(TestEeprom, &eeprom));
     periph.i2ca.bus = &bus;
 
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto));
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     _ = try loader.load(&mem, &elf);
     cpu.reset_controller = &periph.reset_controller;
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());

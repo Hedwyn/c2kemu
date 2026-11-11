@@ -351,12 +351,14 @@ const TestDevice = struct {
 
 const test_base: memory.Address = 0x7000;
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 const TestBench = struct {
     mem: memory.Memory,
     dev: TestDevice = .{},
 
     fn init(b: *TestBench) !void {
-        b.* = .{ .mem = try memory.Memory.init(testing.allocator, &memory.f28p65x_cpu1) };
+        b.* = .{ .mem = try memory.Memory.init(testing.allocator, test_device.regions) };
         try b.mem.attach(testing.allocator, test_base, 8, Device.of(TestDevice, &b.dev));
     }
 

@@ -101,6 +101,8 @@ pub const Markers = struct {
 
 const testing = std.testing;
 
+const test_device = &@import("device/root.zig").f28p65x;
+
 test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPIO12 edges" {
     const elf_mod = @import("elf.zig");
     const loader = @import("loader.zig");
@@ -110,7 +112,7 @@ test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPI
 
     var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
     defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, &memory.f28p65x_cpu1);
+    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: Peripherals = .{};
     try periph.attach(&mem, testing.allocator);

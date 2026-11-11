@@ -94,11 +94,13 @@ pin changes as they happen, with the cycle count and the emulated time. Time
 follows SYSCLK as firmware reconfigures it (2.5 MHz out of reset, 200 MHz for
 `led_blink` once the PLL is set up), in picoseconds.
 
-The output lists the entry point, each loaded section with its word address,
-size in words and the memory region it lands in, the global symbols, then each
-GPIO pin change during the run (with `--log_pins`) and where the run stopped:
+The output lists the emulated device, the entry point, each loaded section with
+its word address, size in words and the memory region it lands in, the global
+symbols, then each GPIO pin change during the run (with `--log_pins`) and where
+the run stopped:
 
 ```
+device: F28P65x
 entry point: 0x000000
 
 sections (words):
@@ -137,6 +139,7 @@ the start address (default `auto`: 0x80000 when the image programs it, the
 ELF entry point otherwise).
 
 ```
+device: F28P65x
 entry point: 0x080000
 
 sections (words):

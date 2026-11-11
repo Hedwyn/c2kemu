@@ -61,6 +61,7 @@ With an export to stdout (`-`), the emulator's text output goes to stderr.
 ## Output format
 
 ```
+device: F28P65x
 entry point: 0x000000
 
 sections (words):
