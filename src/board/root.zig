@@ -8,8 +8,8 @@
 //! register writes.
 //!
 //! ```toml
-//! device = "F28P65x"               # emulated device (default: F28P65x)
-//! preset = "LAUNCHXL-F28P65X"      # defaults, overridden by the file
+//! device = "F28P65x"               # emulated device (default: the preset's, else F28P65x)
+//! preset = "LAUNCHXL-F28P65X"      # defaults (crystal, device), overridden by the file
 //!
 //! [clock]
 //! xtal_hz = 20_000_000             # crystal on X1/X2, 0 for none
@@ -54,11 +54,14 @@ pub const Diagnostic = toml.Diagnostic;
 /// Board defaults selected by `preset`.
 pub const Preset = struct {
     name: []const u8,
+    /// Device fitted on the board, used when the file names none.
+    device: *const device_mod.Device,
     xtal_hz: u64,
 };
 
 pub const presets = [_]Preset{
-    .{ .name = "LAUNCHXL-F28P65X", .xtal_hz = clocks.default_xtal_hz },
+    .{ .name = "LAUNCHXL-F28P65X", .device = &device_mod.f28p65x, .xtal_hz = clocks.default_xtal_hz },
+    .{ .name = "LAUNCHXL-F280049C", .device = &device_mod.f280049, .xtal_hz = 20_000_000 },
 };
 
 comptime {
@@ -157,6 +160,12 @@ pub const Board = struct {
         const arena = self.arena.allocator();
         const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "board" };
 
+        var xtal_hz: ?u64 = null;
+        if (try root.string("preset")) |name| {
+            const preset = presetByName(name) orelse return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
+            xtal_hz = preset.xtal_hz;
+            self.device = preset.device;
+        }
         if (try root.string("device")) |name| {
             self.device = device_mod.byName(name) orelse
                 return diag.fail(root.table.find("device").?.line, "unknown device '{s}' (devices: {f})", .{ name, device_mod.NameList{} });
@@ -164,11 +173,6 @@ pub const Board = struct {
         const instances = self.device.peripherals.i2c;
         self.i2c_buses = try arena.alloc(i2c.Bus, instances.len);
         for (self.i2c_buses, instances) |*bus, entry| bus.* = .init(entry.name);
-        var xtal_hz: ?u64 = null;
-        if (try root.string("preset")) |name| {
-            const preset = presetByName(name) orelse return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
-            xtal_hz = preset.xtal_hz;
-        }
         if (try root.subTable("clock")) |table| {
             const clock: toml.Fields = .{ .table = table, .diag = diag, .context = "clock" };
             if (try clock.integer("xtal_hz")) |hz| {
@@ -493,10 +497,23 @@ test "device selection" {
     try testing.expectEqual(&device_mod.f28p65x, board.device);
 }
 
+test "preset device, overridden by the device key" {
+    var diag: Diagnostic = .{};
+    const launchpad = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F280049C'\n", .{ .native = models.native, .plugins = &.{} }, &diag);
+    defer launchpad.destroy();
+    try testing.expectEqual(&device_mod.f280049, launchpad.device);
+    try testing.expectEqual(20_000_000, launchpad.xtal_hz);
+    try testing.expectEqual(1, launchpad.i2c_buses.len);
+    const custom = try Board.load(testing.allocator, "device = 'F280041'\npreset = 'LAUNCHXL-F280049C'\n", .{ .native = models.native, .plugins = &.{} }, &diag);
+    defer custom.destroy();
+    try testing.expectEqual(&device_mod.f280041, custom.device);
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[[participant]]\nbus = 'i2c.I2CB'\nmodel = 'registers'\naddress = 0x50\n", 3, "unknown bus 'i2c.I2CB' (buses: i2c.I2CA)");
+}
+
 test "rejected boards" {
     try expectRejected("[clock]\n", 0, "no crystal frequency: set clock.xtal_hz or a preset");
-    try expectRejected("preset = 'X'\n", 1, "unknown preset 'X' (presets: LAUNCHXL-F28P65X)");
-    try expectRejected("preset = 'LAUNCHXL-F28P65X'\ndevice = 'F2837xD'\n", 2, "unknown device 'F2837xD' (devices: F28P65x)");
+    try expectRejected("preset = 'X'\n", 1, "unknown preset 'X' (presets: LAUNCHXL-F28P65X, LAUNCHXL-F280049C)");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\ndevice = 'F2837xD'\n", 2, "unknown device 'F2837xD' (devices: F28P65x, F280049, F280041)");
     try expectRejected("[clock]\nxtal_hz = 1\nxtal = 2\n", 3, "clock: unknown key 'xtal'");
     try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[participants]]\n", 2, "board: unknown key 'participants'");
     try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[reset]]\nat = '10'\n", 3, "reset.at: invalid duration '10' (e.g. 10s, 250ms, 50us)");

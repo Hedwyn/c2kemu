@@ -7,7 +7,7 @@ board file describes that hardware, in TOML, and is passed with
 
 Without a board file, the emulator assumes a LAUNCHXL-F28P65X: F28P65x device,
 25 MHz crystal, nothing on the buses. A board file selects the device with the
-`device` key (default `F28P65x`).
+`device` key (default: the device of its preset, else `F28P65x`).
 
 On-chip configuration (pin muxing, peripheral setup) is not part of the board
 file: firmware does it through register writes, as on the device.
@@ -18,7 +18,13 @@ file: firmware does it through register writes, as on the device.
 preset = "LAUNCHXL-F28P65X"
 ```
 
-A preset gives the defaults; the rest of the file overrides them.
+A preset gives the defaults (device, crystal); the rest of the file overrides
+them. For a F28004x board:
+
+```toml
+preset = "LAUNCHXL-F280049C"   # F280049, 20 MHz crystal
+device = "F280041"             # optional: other part, same board defaults
+```
 
 ## Set the crystal
 

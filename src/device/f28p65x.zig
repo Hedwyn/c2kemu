@@ -24,6 +24,8 @@ pub const device: Device = .{
     .flash_api = .f28p65x_v3,
     // Start of flash bank 0.
     .flash_entry = 0x080000,
+    // In boot ROM.
+    .device_cal = 0x3FAAE3,
     .peripherals = .{
         .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
         .dccs = &.{ 0x05E700, 0x05E740, 0x05E780 },

@@ -1,48 +1,56 @@
 # Device support
 
-Emulated device: **TMS320F28P650DK**, CPU1.
+Emulated devices, CPU1 only, selected by the board file (`device` key, or the
+device of its `preset`; default F28P65x):
+
+| Device | Parts | Flash | Default board preset |
+|---|---|---|---|
+| `F28P65x` | TMS320F28P650DK | 5 banks × 128 sectors of 1 KW (0x80000-0x11FFFF) | `LAUNCHXL-F28P65X` |
+| `F280049` | TMS320F280049 | 2 banks × 16 sectors of 4 KW (0x80000-0x9FFFF) | `LAUNCHXL-F280049C` |
+| `F280041` | TMS320F280041 | 1 bank × 16 sectors of 4 KW (0x80000-0x8FFFF) | `LAUNCHXL-F280049C` |
 
 ## CPU
 
 | | Status |
 |---|---|
 | C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
-| FPU32, FPU64, TMU, VCRC | subset, same criterion |
+| FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
 | Cycle counts | per instruction, as documented by TI |
 | Interrupts (PIE, `IER`/`IFR` dispatch) | not emulated |
 | Pipeline effects, flash wait states | not modelled |
-| CPU2, CLA | not emulated |
+| CPU2 (F28P65x), CLA | not emulated |
 
 ## Memory
 
 | | Status |
 |---|---|
-| F28P65x CPU1 memory map (RAM, flash banks, OTP, ROM, peripheral frames) | region addresses and sizes |
-| Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model |
+| Memory map (RAM, flash banks, OTP, ROM, peripheral frames) | region addresses and sizes, per device |
+| Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model (F28P65x) |
 | Access protection (EALLOW, DCSM) | not modelled |
 | Boot ROM | not emulated: execution starts at 0x80000 or at the ELF entry point |
+| `Device_cal` (analog trims, TI OTP or boot ROM) | returns at once, nothing trimmed |
 
 ## Peripherals
 
-| Peripheral | Status |
-|---|---|
-| Clocks: oscillators, PLL, SYSCLK dividers, DCC | modelled; emulated time follows SYSCLK |
-| Watchdog | counter, prescalers, window, resets |
-| Reset causes (`RESC`), `SIMRESET` | modelled |
-| GPIO | output levels |
-| CPU timers 0/1/2 | modelled, polled (no interrupt) |
-| I2C A/B | controller mode, 7-bit addressing, polled |
-| MCAN A/B | classic CAN, filters, RX FIFOs, TX FIFO/buffers, polled |
-| DCAN (CANA) | initialization only |
-| Flash wrapper | registers; programming through TI's Flash API functions |
-| Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written |
+| Peripheral | F28P65x | F280049 / F280041 |
+|---|---|---|
+| Clocks: oscillators, PLL, SYSCLK dividers, DCC | modelled; emulated time follows SYSCLK | same |
+| Watchdog | counter, prescalers, window, resets | same |
+| Reset causes (`RESC`) | modelled, `SIMRESET` included | modelled (no `SIMRESET` on the device) |
+| GPIO | output levels, ports A-H | output levels, ports A, B, H |
+| CPU timers 0/1/2 | modelled, polled (no interrupt) | same |
+| I2C | A/B: controller mode, 7-bit addressing, polled | A: same |
+| MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers, polled | none on the device |
+| DCAN | CANA: initialization only | CANA/CANB: initialization only |
+| Flash wrapper | registers; programming through TI's Flash API functions | registers; Flash API not modelled yet |
+| Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |
 
 ## Resets
 
 | Source | Effect |
 |---|---|
 | Watchdog expiry, service outside the window, wrong `WDCHK` key | warm reset |
-| `SIMRESET` write | warm reset |
+| `SIMRESET` write (F28P65x) | warm reset |
 | Board file `[[reset]]`, `xrs` | warm reset |
 | Board file `[[reset]]`, `por` | power-on reset, RAM cleared |
 

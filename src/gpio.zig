@@ -8,7 +8,8 @@
 //! `GPIO0` to `GPIO255`.
 //!
 //! A pin is driven by its output latch when it is configured as an output (GPxDIR)
-//! and muxed to GPIO (GPxMUX and GPxGMUX fields both 0). Every other pin reads 0:
+//! and muxed to GPIO (GPxMUX and GPxGMUX fields both 0, or a device-specific
+//! mux position, `Gpio.extra_gpio_mux`). Every other pin reads 0:
 //! inputs are not connected to anything, pull-ups, open-drain outputs and pins
 //! muxed to a peripheral are not emulated. Control registers (qualification,
 //! pad, core select, lock) are plain storage: GPxLOCK does not lock anything and
@@ -49,6 +50,15 @@ pub const data_toggle = 0x6;
 
 pub const pin_count = port_count * 32;
 
+/// Mux position other than 0 selecting plain GPIO on a pin (F28004x GPIO23:
+/// position 0 is GPIO23_VSW, the DC-DC switch, and driverlib's `GPIO_23_GPIO23`
+/// is position 4).
+pub const ExtraGpioMux = struct {
+    pin: u8,
+    /// GPxGMUX field << 2 | GPxMUX field.
+    position: u4,
+};
+
 /// Trace signal names, by pin number.
 const pin_names = blk: {
     @setEvalBranchQuota(100_000);
@@ -65,6 +75,8 @@ pub const Gpio = struct {
     /// Ports present on the device, bit n for port n (A = bit 0). Absent ports
     /// ignore writes and read 0; their pins are not signals.
     ports: u8 = 0xFF,
+    /// Pins also driven as GPIO at another mux position.
+    extra_gpio_mux: []const ExtraGpioMux = &.{},
     /// Bus pin changes are published on.
     trace: ?*trace.Bus = null,
     /// Signal of pin 0 of each present port; the 32 pins of a port have
@@ -185,7 +197,7 @@ pub const Gpio = struct {
         return self.ctrl[i] | @as(u32, self.ctrl[i + 1]) << 16;
     }
 
-    /// Pins of `port` whose MUX and GMUX fields both select GPIO.
+    /// Pins of `port` whose MUX and GMUX fields select GPIO.
     fn gpioMuxed(self: *const Gpio, port: usize) u32 {
         // Two bits per pin, pins 0-15 in MUX1/GMUX1 and 16-31 in MUX2/GMUX2.
         const lo = self.ctrl32(port, ctrl_mux1) | self.ctrl32(port, ctrl_gmux1);
@@ -195,6 +207,15 @@ pub const Gpio = struct {
             const shift: u5 = @intCast(2 * i);
             if (lo >> shift & 3 == 0) mask |= @as(u32, 1) << @intCast(i);
             if (hi >> shift & 3 == 0) mask |= @as(u32, 1) << @intCast(i + 16);
+        }
+        for (self.extra_gpio_mux) |extra| {
+            if (extra.pin / 32 != port) continue;
+            const bit = extra.pin % 32;
+            const mux_reg: usize = if (bit < 16) ctrl_mux1 else ctrl_mux2;
+            const gmux_reg: usize = if (bit < 16) ctrl_gmux1 else ctrl_gmux2;
+            const shift: u5 = @intCast(2 * (bit % 16));
+            const position = (self.ctrl32(port, gmux_reg) >> shift & 3) << 2 | (self.ctrl32(port, mux_reg) >> shift & 3);
+            if (position == extra.position) mask |= @as(u32, 1) << @intCast(bit);
         }
         return mask;
     }
@@ -285,6 +306,23 @@ test "output latch drives GPIO-muxed output pins only" {
     try testing.expectEqual(0, gpio.read(gpadat, .w32));
 
     try bench.expectEvents(&.{ .{ 10, 12, 1 }, .{ 15, 12, 0 } });
+}
+
+test "extra GPIO mux position (F28004x GPIO23)" {
+    var bench: Bench = .{};
+    try bench.init();
+    defer bench.deinit();
+    const gpio = &bench.gpio;
+    gpio.extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }};
+    gpio.write(gpaset, 1 << 23, .w32);
+    gpio.write(ctrl_offset + ctrl_dir, 1 << 23, .w32);
+    try testing.expectEqual(1 << 23, gpio.read(gpadat, .w32));
+    // GPIO_setPinConfig(GPIO_23_GPIO23): GMUX 1, MUX 0.
+    gpio.write(ctrl_offset + ctrl_gmux2, 1 << 14, .w32);
+    try testing.expectEqual(1 << 23, gpio.read(gpadat, .w32));
+    // Other positions select peripherals.
+    gpio.write(ctrl_offset + ctrl_mux2, 1 << 14, .w32);
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
 }
 
 test "set, clear and toggle registers" {

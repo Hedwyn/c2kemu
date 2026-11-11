@@ -244,6 +244,13 @@ pub const Hook = struct {
     calls: u64 = 0,
 };
 
+/// Handler of functions whose effect is not modelled: the call returns at once.
+pub const return_at_once: Handler = .{ .ctx = &no_context, .func = returnAtOnce };
+
+var no_context: u8 = 0;
+
+fn returnAtOnce(_: *anyopaque, _: *Call) anyerror!void {}
+
 /// Hook on a function given by its ELF symbol.
 pub const Spec = struct {
     symbol: []const u8,
@@ -496,4 +503,27 @@ test "missing symbols are all reported, optional ones skipped, handler errors st
     try testing.expectEqualStrings("atan2f", table.failure.?.hook);
     try testing.expectEqual(error.NotModelled, table.failure.?.err);
     try testing.expectEqual(table.hooks.items[0].address, rts.cpu.pc);
+}
+
+test "address-keyed hook without symbol: Device_cal returns at once" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (@import("device/root.zig").all) |device| {
+        var mem: memory.Memory = try .init(arena, device.regions);
+        const cal = device.device_cal;
+        // LCR #Device_cal ; NOP
+        try mem.write16(0x8000, 0x7640 | @as(u16, @intCast(cal >> 16)));
+        try mem.write16(0x8001, @truncate(cal));
+        try mem.write16(0x8002, 0x7700);
+        var cpu: Cpu = .init(&mem, 0x8000);
+        var table: Table = .{};
+        try table.add(arena, .{ .name = "Device_cal", .address = cal, .handler = return_at_once });
+        cpu.attachHooks(&table);
+        try testing.expectEqual(.none, try cpu.step());
+        try testing.expectEqual(cal, cpu.pc);
+        try testing.expectEqual(.none, try cpu.step());
+        try testing.expectEqual(0x8002, cpu.pc);
+        try testing.expectEqual(1, table.hooks.items[0].calls);
+    }
 }

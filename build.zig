@@ -86,6 +86,10 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("rts_math_elf", .{
         .root_source_file = b.path("examples/rts_math/rts_math.out"),
     });
+    // F28004x build (`make -C examples/rts_math DEVICE=f28004x`): FPU32 code paths.
+    test_mod.addAnonymousImport("rts_math_f28004x_elf", .{
+        .root_source_file = b.path("examples/rts_math/f28004x/rts_math.out"),
+    });
     test_mod.addAnonymousImport("flash_program_elf", .{
         .root_source_file = b.path("examples/flash_program/flash_program.out"),
     });

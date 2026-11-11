@@ -3,8 +3,11 @@
 // Hot loop of a polled CAN gateway firmware: CPU Timer2 free-runs, the main
 // loop extends its 32-bit count to 64-bit ticks, converts them to
 // milliseconds with 64-bit division (RTS `__c28xabi_divull` / `modull`) and
-// polls the MCANA RX FIFO 0 status. Received frames are acknowledged and
-// counted. MCANA is set up at 500 kbit/s, extended IDs, no interrupts.
+// polls the CAN receive status. Received frames are acknowledged and counted.
+// 500 kbit/s, extended IDs, no interrupts.
+//
+// CAN controller: MCANA RX FIFO 0 on devices with MCAN (F28P65x), otherwise
+// DCAN CANA message object 1 (F28004x).
 //
 // @date: 06.11.2026
 // @author: Baptiste Pestourie
@@ -13,13 +16,21 @@
 #include <string.h>
 #include "board.h"
 
-#define MCAN_BASE        MCANA_DRIVER_BASE
 #define TICKS_PER_MS     (BOARD_SYSCLK_HZ / 1000ULL)
 #define STATUS_PERIOD_MS 1000ULL
 
+#if defined(MCANA_DRIVER_BASE)
+#define MCAN_BASE        MCANA_DRIVER_BASE
 #define ELEM_BYTES       16U
 #define RX_FIFO0_NUM     8U
 #define GFC_ACCEPT_FIFO0 0U
+#else
+#define DCAN_BASE        CANA_BASE
+#define DCAN_RX_OBJ      1U
+#define DCAN_BITRATE     500000UL
+// Bit time in time quanta.
+#define DCAN_BIT_TQ      20U
+#endif
 
 // Counters, inspected from the debugger.
 volatile uint32_t rxCount;       // frames acknowledged from RX FIFO 0
@@ -56,6 +67,7 @@ static uint64_t systemTicks64(void)
     return ticks64;
 }
 
+#if defined(MCANA_DRIVER_BASE)
 static void MCAN_setup(void)
 {
     MCAN_InitParams initParams;
@@ -148,3 +160,49 @@ void main(void)
         }
     }
 }
+
+#else
+// Message object 1 receives any extended-ID data frame (mask 0).
+static void DCAN_setup(void)
+{
+    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_CANA);
+    GPIO_setPinConfig(DEVICE_GPIO_CFG_CANRXA);
+    GPIO_setPinConfig(DEVICE_GPIO_CFG_CANTXA);
+    CAN_initModule(DCAN_BASE);
+    CAN_setBitRate(DCAN_BASE, BOARD_SYSCLK_HZ, DCAN_BITRATE, DCAN_BIT_TQ);
+    CAN_setupMessageObject(DCAN_BASE, DCAN_RX_OBJ, 0U, CAN_MSG_FRAME_EXT,
+                           CAN_MSG_OBJ_TYPE_RX, 0U, CAN_MSG_OBJ_USE_ID_FILTER,
+                           8U);
+    CAN_startModule(DCAN_BASE);
+}
+
+void main(void)
+{
+    uint16_t rxData[8];
+    uint64_t nextStatusMs = STATUS_PERIOD_MS;
+
+    Board_init();
+    Board_initLed();
+    initTimer2();
+    DCAN_setup();
+
+    for(;;)
+    {
+        uint64_t nowMs = systemTicks64() / TICKS_PER_MS;
+
+        uptimeMs = nowMs;
+        if(nowMs >= nextStatusMs)
+        {
+            nextStatusMs += STATUS_PERIOD_MS;
+            statusCount++;
+            GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
+        }
+
+        if((CAN_getNewDataFlags(DCAN_BASE) & (1UL << (DCAN_RX_OBJ - 1U))) != 0U)
+        {
+            CAN_readMessage(DCAN_BASE, DCAN_RX_OBJ, rxData);
+            rxCount++;
+        }
+    }
+}
+#endif

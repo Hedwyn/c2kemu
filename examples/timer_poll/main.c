@@ -10,7 +10,7 @@
 
 #include "board.h"
 
-// Timer2 clocked by SYSCLK / 1: 200,000 ticks per millisecond.
+// Timer2 clocked by SYSCLK / 1.
 #define TICKS_PER_MS   (BOARD_SYSCLK_HZ / 1000UL)
 #define HALF_PERIOD_MS 500UL
 

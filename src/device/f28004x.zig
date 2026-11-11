@@ -1,0 +1,111 @@
+//! F28004x (TMS320F28004x): memory map, flash layout and peripheral instances
+//! of the two flash sizes, F280049 (two flash banks) and F280041 (one bank).
+//!
+//! @date: 11.11.2026
+//! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
+
+const memory = @import("../memory.zig");
+const device_mod = @import("root.zig");
+
+const Device = device_mod.Device;
+const r = memory.mapRegion;
+const instance = device_mod.instance;
+
+pub const f280049: Device = make("F280049", &map_two_banks, 2);
+pub const f280041: Device = make("F280041", &map_one_bank, 1);
+
+/// Descriptor of the F28004x part with `bank_count` flash banks.
+fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16) Device {
+    return .{
+        .name = name,
+        .regions = regions,
+        // Banks of 16 sectors of 8 KB.
+        .flash = .{ .start = 0x080000, .bank_count = bank_count, .sectors_per_bank = 16, .sector_words = 0x1000 },
+        // Provisional: not checked against the datasheet yet; no F28004x Flash
+        // API front-end uses them.
+        .flash_timing = .{ .program_granule_words = 8, .program_granule_ps = 150_000_000, .erase_sector_ps = 20_000_000_000 },
+        .flash_api = null,
+        // Start of flash bank 0.
+        .flash_entry = 0x080000,
+        // In TI OTP.
+        .device_cal = 0x070282,
+        .peripherals = .{
+            .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
+            .dccs = &.{0x05E700},
+            .i2c = &.{instance("I2CA", 0x007300)},
+            .mcan = &.{},
+            .dcan = &.{ instance("CANA", 0x048000), instance("CANB", 0x04A000) },
+            // Ports A, B and H (analog pins). GPIO23 is plain GPIO at mux
+            // position 4 (position 0: DC-DC switch output, GPIO23_VSW).
+            .gpio = .{ .base = 0x007C00, .ports = 0x83, .extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }} },
+            .flash_ctrl = 0x05F800,
+            .flash_ecc = 0x05FB00,
+            .flash_semaphore = null,
+            .variants = .{ .clocks = .f28004x, .reset = .f28004x, .watchdog = .f28004x, .dcc = .f28004x, .flash = .f28004x },
+        },
+        .default_preset = "LAUNCHXL-F280049C",
+    };
+}
+
+/// Memory map of the F28004x part with `flash` banks and `otp_words` of TI
+/// OTP and of DCSM user OTP (one block of each per flash bank), sorted by
+/// address.
+///
+/// RAM blocks follow the device linker command files. Peripheral frames are the
+/// union of the register blocks declared in C2000Ware's
+/// `f28004x_headers_nonbios.cmd`, rounded out to `memory.page_words` granularity.
+fn map(comptime otp_words: u23, comptime flash: []const memory.Region) [flash.len + 23]memory.Region {
+    return .{
+        r("RAMM0", 0x000000, 0x400, .ram),
+        r("RAMM1", 0x000400, 0x400, .ram),
+        // ADC results, CPU timers, PIE control and vector table, DMA, CLA1 registers.
+        r("PERIPH_0800", 0x000800, 0xC80, .peripheral),
+        // CLA1 to CPU and CPU to CLA1 message RAMs.
+        r("CLA1_MSGRAM", 0x001480, 0x100, .ram),
+        // CLA1 to DMA and DMA to CLA1 message RAMs.
+        r("CLA1_DMA_MSGRAM", 0x001680, 0x100, .ram),
+        // CLB, ePWM, eCAP, eQEP, CMPSS, DAC, PGA, SDFM, SPI, PMBus, FSI, LIN,
+        // watchdog, SCI, I2C, ADC, XBARs, GPIO.
+        r("PERIPH_3000", 0x003000, 0x5000, .peripheral),
+        r("RAMLS0", 0x008000, 0x800, .ram),
+        r("RAMLS1", 0x008800, 0x800, .ram),
+        r("RAMLS2", 0x009000, 0x800, .ram),
+        r("RAMLS3", 0x009800, 0x800, .ram),
+        r("RAMLS4", 0x00A000, 0x800, .ram),
+        r("RAMLS5", 0x00A800, 0x800, .ram),
+        r("RAMLS6", 0x00B000, 0x800, .ram),
+        r("RAMLS7", 0x00B800, 0x800, .ram),
+        r("RAMGS0", 0x00C000, 0x2000, .ram),
+        r("RAMGS1", 0x00E000, 0x2000, .ram),
+        r("RAMGS2", 0x010000, 0x2000, .ram),
+        r("RAMGS3", 0x012000, 0x2000, .ram),
+        // DCAN A and B registers and message RAMs.
+        r("PERIPH_48000", 0x048000, 0x4000, .peripheral),
+        // Device configuration, system control, DCC, ERAD, DCSM, memory
+        // config, flash controller.
+        r("PERIPH_5D000", 0x05D000, 0x3000, .peripheral),
+        // TI OTP, holds the device UID and Device_cal.
+        r("TI_OTP", 0x070000, otp_words, .otp),
+        // DCSM user OTP, zones 1 and 2.
+        r("DCSM_OTP", 0x078000, otp_words, .otp),
+    } ++ flash[0..flash.len].* ++ .{
+        // Boot ROM; holds the reset vector at 0x3FFFC0. Contents not emulated yet.
+        r("BOOT_ROM", 0x3F0000, 0x10000, .rom),
+    };
+}
+
+/// F280049 memory map.
+const map_two_banks = map(0x800, &.{
+    r("FLASH_BANK0", 0x080000, 0x10000, .flash),
+    r("FLASH_BANK1", 0x090000, 0x10000, .flash),
+});
+/// F280041 memory map.
+const map_one_bank = map(0x400, &.{
+    r("FLASH_BANK0", 0x080000, 0x10000, .flash),
+});
+
+comptime {
+    memory.assertValidMap(&map_two_banks);
+    memory.assertValidMap(&map_one_bank);
+}

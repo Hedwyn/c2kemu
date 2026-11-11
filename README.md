@@ -4,7 +4,7 @@ Emulator for Texas Instruments C2000 (C28x) devices. It takes executables built
 for a C2000 target (`.out` ELF files from the TI linker) and runs them with
 cycle-accurate timing, virtual peripherals and debugger features.
 
-First target: F28P650DK, CPU1 only (no CLA)
+Devices: F28P650DK and F28004x (F280049, F280041), CPU1 only (no CLA)
 
 ## Documentation
 
@@ -14,7 +14,7 @@ To run the documentation locally (requires `uvx`):
 ## Status
 
 The emulator loads an executable (or an Intel hex image, along with other
-images) into the emulated F28P65x CPU1 memory map the way a debugger or flash
+images) into the emulated device's CPU1 memory map (F28P65x by default) the way a debugger or flash
 programmer would (sections copied to their load
 addresses, flash included) and executes it on a C28x core model with
 per-instruction cycle counts. Flash images start at 0x80000, as after a device
@@ -233,9 +233,10 @@ ELF image.
 
 ## Board file
 
-`--board <file>` describes the hardware around the device, in TOML: crystal
-frequency, external resets, parts on the virtual buses. Without it, the
-emulator assumes the LAUNCHXL-F28P65X crystal (25 MHz) and no external parts.
+`--board <file>` describes the hardware around the device, in TOML: device,
+crystal frequency, external resets, parts on the virtual buses. Without it, the
+emulator assumes a LAUNCHXL-F28P65X (F28P65x, 25 MHz crystal) and no external
+parts; `preset = "LAUNCHXL-F280049C"` selects a F280049 with a 20 MHz crystal.
 
 ```toml
 preset = "LAUNCHXL-F28P65X"      # defaults, overridden by the file

@@ -7,8 +7,9 @@
 //! so SYSCLK changes are reported to the emulated time base. They are also
 //! published on the trace bus, as the `clocks.sysclk_hz` signal.
 //!
-//! The register table, PLL multiplier encoding, X1CNT width and SYSCLK limit
-//! differ between devices (`Variant`).
+//! The register table, PLL multiplier encoding, X1CNT width, SYSCLK limit and
+//! whether a SYSPLLMULT write powers the PLL up differ between devices
+//! (`Variant`).
 //!
 //! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
 //! detection are not emulated. The crystal runs as soon as it is powered up
@@ -47,6 +48,8 @@ pub const xtalcr_oscoff = 0x1;
 pub const Layout = enum {
     /// With AUXPLL, EtherCAT and CLB clock control.
     f28p65x,
+    /// System PLL only, no clock semaphore.
+    f28004x,
 };
 
 /// SYSPLLMULT encoding and the PLL output it gives.
@@ -84,12 +87,23 @@ pub const Variant = struct {
     x1cnt_max: u32,
     /// Highest SYSCLK frequency the device is specified for.
     sysclk_max_hz: u64,
+    /// Writing SYSPLLMULT powers the PLL up (sets SYSPLLCTL1.PLLEN): driverlib
+    /// never sets PLLEN itself on such devices.
+    mult_write_enables_pll: bool = false,
 
     pub const f28p65x: Variant = .{
         .layout = .f28p65x,
         .pll = .imult_refdiv_odiv,
         .x1cnt_max = 0x7FF,
         .sysclk_max_hz = 200_000_000,
+    };
+
+    pub const f28004x: Variant = .{
+        .layout = .f28004x,
+        .pll = .imult_fmult_odiv,
+        .x1cnt_max = 0x3FF,
+        .sysclk_max_hz = 100_000_000,
+        .mult_write_enables_pll = true,
     };
 };
 
@@ -110,7 +124,21 @@ pub const Clocks = struct {
     x1cnt_start_ps: u64 = 0,
 
     // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
-    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28004x = &.{
+        .{ .name = "CLKCFGLOCK1", .offset = 0x02, .width = .w32 },
+        .{ .name = "CLKSRCCTL1", .offset = 0x08, .width = .w32 },
+        .{ .name = "CLKSRCCTL2", .offset = 0x0A, .width = .w32 },
+        .{ .name = "CLKSRCCTL3", .offset = 0x0C, .width = .w32 },
+        .{ .name = "SYSPLLCTL1", .offset = 0x0E, .width = .w32 },
+        .{ .name = "SYSPLLMULT", .offset = 0x14, .width = .w32 },
+        .{ .name = "SYSPLLSTS", .offset = 0x16, .width = .w32, .read_only = 0xFFFF_FFFF },
+        .{ .name = "SYSCLKDIVSEL", .offset = 0x22, .width = .w32, .reset = 0x2 },
+        .{ .name = "XCLKOUTDIVSEL", .offset = 0x28, .width = .w32 },
+        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32 },
+        .{ .name = "MCDCR", .offset = 0x2E, .width = .w32, .read_only = mcdcr_mclksts },
+        .{ .name = "X1CNT", .offset = 0x30, .width = .w32, .read_only = 0xFFFE_FFFF },
+        .{ .name = "XTALCR", .offset = 0x32, .width = .w32, .reset = 0x1 },
+    }, .f28p65x = &.{
         .{ .name = "CLKSEM", .offset = 0x00, .width = .w32, .key = .{ .mask = 0xFFFF_0000, .value = 0xA5A5_0000 } },
         .{ .name = "CLKCFGLOCK1", .offset = 0x02, .width = .w32 },
         // OSCCLKSRCSEL resets to INTOSC2.
@@ -172,6 +200,10 @@ pub const Clocks = struct {
     pub fn write(self: *Clocks, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         const xtal_was_off = self.regs.get("XTALCR") & xtalcr_oscoff != 0;
         self.regs.write(offset, value, width);
+        const mult = Regs.offsetOf("SYSPLLMULT");
+        if (self.variant.mult_write_enables_pll and (offset == mult or offset == mult + 1)) {
+            self.regs.set("SYSPLLCTL1", self.regs.get("SYSPLLCTL1") | syspllctl1_pllen);
+        }
         const xtal_on = self.regs.get("XTALCR") & xtalcr_oscoff == 0;
         if (self.regs.get("X1CNT") & x1cnt_clr != 0 or (xtal_was_off and xtal_on)) {
             self.regs.set("X1CNT", 0);
@@ -269,7 +301,8 @@ test "PLL configuration drives SYSCLK" {
         const divsel = Clocks.Regs.offsetOf("SYSCLKDIVSEL");
         // INTOSC2 * 40 / ODIV 2, encoded alike by every formula.
         clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
-        try testing.expectEqual(0, clk.read(sts, .w16));
+        const locked_by_mult: u32 = if (variant.mult_write_enables_pll) syspllsts_locks else 0;
+        try testing.expectEqual(locked_by_mult, clk.read(sts, .w16));
         clk.write(ctl1, syspllctl1_pllen, .w16);
         try testing.expectEqual(syspllsts_locks, clk.read(sts, .w16));
         try testing.expectEqual(200_000_000, clk.pllRawHz());
@@ -285,6 +318,24 @@ test "PLL configuration drives SYSCLK" {
         try testing.expectEqual(0, clk.read(sts, .w16));
         try testing.expectEqual(3_333_333, clk.sysclkHz());
     }
+}
+
+test "F28004x: SYSPLLMULT write powers the PLL up (SysCtl_setClock)" {
+    var clk: Clocks = .init(.f28004x);
+    clk.xtal_hz = 20_000_000;
+    const ctl1 = Clocks.Regs.offsetOf("SYSPLLCTL1");
+    // XTAL, PLL off, then IMULT 10, ODIV 1: 200 MHz PLLRAWCLK.
+    clk.write(Clocks.Regs.offsetOf("CLKSRCCTL1"), 1, .w16);
+    clk.write(ctl1, 0, .w16);
+    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 10, .w32);
+    try testing.expectEqual(syspllctl1_pllen, clk.read(ctl1, .w16));
+    try testing.expectEqual(syspllsts_locks, clk.read(Clocks.Regs.offsetOf("SYSPLLSTS"), .w16));
+    try testing.expectEqual(200_000_000, clk.pllRawHz());
+    // PLLSYSCLKDIV 1: /2, then PLLCLKEN.
+    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 1, .w16);
+    clk.write(ctl1, clk.read(ctl1, .w16) | syspllctl1_pllclken, .w16);
+    try testing.expectEqual(100_000_000, clk.sysclkHz());
+    try testing.expect(clk.sysclkHz() <= Variant.f28004x.sysclk_max_hz);
 }
 
 test "PLL formulas" {

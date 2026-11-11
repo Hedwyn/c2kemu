@@ -710,6 +710,21 @@ pub const Cpu = struct {
         return self.read32(try self.resolveAs(class, loc, .w32));
     }
 
+    /// Byte operand of the byte loads (`MOVB AX.LSB,loc16`): with
+    /// `*+XARn[offset]` (3-bit, AR0 or AR1 offset), the offset counts bytes, odd
+    /// offsets selecting the high byte of word XARn + offset / 2; the other
+    /// modes read the low byte of the word they address.
+    fn readByteLoc16(self: *Cpu, loc: u8) Error!u8 {
+        const offset: ?u32 = switch (LocClass.of(loc)) {
+            .xar_offset => (loc >> 3) & 7,
+            .xar_indexed => self.ar(@intCast((loc >> 3) & 1)),
+            else => null,
+        };
+        const byte_offset = offset orelse return @truncate(try self.readLoc16(loc));
+        const word = try self.mem.read16(@truncate(self.xar[loc & 7] +% (byte_offset >> 1)));
+        return @truncate(if (byte_offset & 1 != 0) word >> 8 else word);
+    }
+
     inline fn readLoc16(self: *Cpu, loc: u8) Error!u16 {
         return self.read16(try self.resolve(loc, .w16));
     }
@@ -1595,6 +1610,23 @@ pub const Cpu = struct {
                 self.st0.z = self.accP() == 0;
                 self.st0.v = false;
             },
+            .sat64 => {
+                const ovc = self.st0.ovc;
+                if (ovc > 0) self.setAccP(0x7FFF_FFFF_FFFF_FFFF);
+                if (ovc < 0) self.setAccP(0x8000_0000_0000_0000);
+                self.st0.v = ovc != 0;
+                self.st0.ovc = 0;
+                self.st0.c = false;
+                self.st0.n = self.acc & 0x8000_0000 != 0;
+                self.st0.z = self.accP() == 0;
+            },
+            // OVC = loc16(15:10).
+            .mov_ovc_loc16 => self.st0.ovc = @bitCast(@as(u6, @truncate(try self.readLoc16As(class, i.loc) >> 10))),
+            .movb_ax_lsb_loc16 => {
+                const x: u16 = try self.readByteLoc16(i.loc);
+                self.setAx(i.reg, x);
+                self.setNz16(x);
+            },
             .zapa => {
                 self.acc = 0;
                 self.p = 0;
@@ -1961,6 +1993,7 @@ pub const Cpu = struct {
                 if ((opcode == .maxf32 and a < b) or (opcode == .minf32 and a > b)) self.rh[i.reg] = self.rh[i.reg2];
             },
             .cmpf32_zero => self.compareF32(flushDenormal(self.rh[i.reg]), 0),
+            .zero_rah => self.rh[i.reg] = 0,
             .f32toi16 => {
                 const r: i16 = floatToInt(i16, flushDenormal(self.rh[i.reg2]));
                 self.rh[i.reg] = @bitCast(@as(i32, r));

@@ -23,11 +23,16 @@ pub const frdcntl_rwait = 0xF00;
 pub const frd_intf_ctrl_prefetch_en = 0x1;
 pub const frd_intf_ctrl_data_cache_en = 0x2;
 pub const ecc_enable_key = 0xA;
+/// FBPRDY: BANK0RDY, BANK1RDY, PUMPRDY.
+pub const fbprdy_ready = 0x8003;
 
 /// Register tables of the FLASH0CTRL and FLASH0ECC frames.
 pub const Layout = enum {
     /// FLASH0CTRL: FRDCNTL, FLPROT, FRD_INTF_CTRL. FLASH0ECC: ECC_ENABLE.
     f28p65x,
+    /// FLASH0CTRL: FRDCNTL, bank and pump power control (FBAC, FBFALLBACK,
+    /// FBPRDY, FPAC1, FPAC2), FMSTAT, FRD_INTF_CTRL. FLASH0ECC: ECC_ENABLE.
+    f28004x,
 };
 
 /// Flash wrapper as implemented by a device.
@@ -35,6 +40,7 @@ pub const Variant = struct {
     layout: Layout,
 
     pub const f28p65x: Variant = .{ .layout = .f28p65x };
+    pub const f28004x: Variant = .{ .layout = .f28004x };
 };
 
 /// FLASH0CTRL frame. Offsets between the registers are reserved.
@@ -42,11 +48,25 @@ pub const Ctrl = struct {
     /// Defaults to the F28P65x; `init` sets it from a variant.
     regs: Regs = .init(.f28p65x),
 
-    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
-        .{ .name = "FRDCNTL", .offset = 0x0, .width = .w32, .reset = frdcntl_rwait },
-        .{ .name = "FLPROT", .offset = 0x4, .width = .w32 },
-        .{ .name = "FRD_INTF_CTRL", .offset = 0x180, .width = .w32 },
-    } });
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{
+        .f28p65x = &.{
+            .{ .name = "FRDCNTL", .offset = 0x0, .width = .w32, .reset = frdcntl_rwait },
+            .{ .name = "FLPROT", .offset = 0x4, .width = .w32 },
+            .{ .name = "FRD_INTF_CTRL", .offset = 0x180, .width = .w32 },
+        },
+        // Power modes are storage: banks and pump always read ready (FBPRDY),
+        // the flash state machine is idle (FMSTAT).
+        .f28004x = &.{
+            .{ .name = "FRDCNTL", .offset = 0x0, .width = .w32, .reset = frdcntl_rwait },
+            .{ .name = "FBAC", .offset = 0x1E, .width = .w32 },
+            .{ .name = "FBFALLBACK", .offset = 0x20, .width = .w32 },
+            .{ .name = "FBPRDY", .offset = 0x22, .width = .w32, .reset = fbprdy_ready, .read_only = 0xFFFF_FFFF },
+            .{ .name = "FPAC1", .offset = 0x24, .width = .w32 },
+            .{ .name = "FPAC2", .offset = 0x26, .width = .w32 },
+            .{ .name = "FMSTAT", .offset = 0x2A, .width = .w32, .read_only = 0xFFFF_FFFF },
+            .{ .name = "FRD_INTF_CTRL", .offset = 0x180, .width = .w32 },
+        },
+    });
 
     pub fn init(variant: Variant) Ctrl {
         return .{ .regs = .init(variant.layout) };
@@ -88,9 +108,14 @@ pub const Ecc = struct {
     /// Defaults to the F28P65x; `init` sets it from a variant.
     regs: Regs = .init(.f28p65x),
 
-    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
-        .{ .name = "ECC_ENABLE", .offset = 0x0, .width = .w32, .reset = ecc_enable_key },
-    } });
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{
+        .f28p65x = &.{
+            .{ .name = "ECC_ENABLE", .offset = 0x0, .width = .w32, .reset = ecc_enable_key },
+        },
+        .f28004x = &.{
+            .{ .name = "ECC_ENABLE", .offset = 0x0, .width = .w32, .reset = ecc_enable_key },
+        },
+    });
 
     pub fn init(variant: Variant) Ecc {
         return .{ .regs = .init(variant.layout) };

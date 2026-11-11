@@ -33,6 +33,11 @@ Each example produces `<name>.out` (the executable), `<name>.map` and a
 disassembly listing `<name>.dis`. Flash-linked examples also produce
 `<name>.hex`.
 
+`make DEVICE=f28004x` builds the examples ported to the F28004x
+(LAUNCHXL-F280049C clock and pins) into `examples/<name>/f28004x/`; see
+[Compile flags](../how-to/compile-flags.md#target-device). Run them with a board
+file selecting the device, e.g. `preset = "LAUNCHXL-F280049C"`.
+
 ## Run
 
 ```

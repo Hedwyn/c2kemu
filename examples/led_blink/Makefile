@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 NAME    := led_blink
-DEVICES := f28p65x
+DEVICES := f28p65x f28004x
 
 include ../device.mk
 

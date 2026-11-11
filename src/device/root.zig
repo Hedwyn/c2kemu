@@ -18,10 +18,13 @@ const reset = @import("../reset.zig");
 const watchdog = @import("../watchdog.zig");
 const dcc = @import("../dcc.zig");
 const flash = @import("../flash.zig");
+const gpio = @import("../gpio.zig");
 
 const Address = memory.Address;
 
 pub const f28p65x = @import("f28p65x.zig").device;
+pub const f280049 = @import("f28004x.zig").f280049;
+pub const f280041 = @import("f28004x.zig").f280041;
 
 /// Main flash array layout, as seen by the flash programming model: `bank_count`
 /// banks of `sectors_per_bank` sectors, contiguous from `start`.
@@ -129,6 +132,8 @@ pub const PeripheralSet = struct {
         base: Address,
         /// Ports present, bit n for port n (A = bit 0).
         ports: u8,
+        /// Pins also muxed to GPIO at a position other than 0.
+        extra_gpio_mux: []const gpio.ExtraGpioMux = &.{},
     };
 
     /// Comptime checks: instance counts within capacity, names unique per kind.
@@ -173,16 +178,21 @@ pub const Device = struct {
     regions: []const memory.Region,
     flash: FlashGeometry,
     flash_timing: FlashTiming,
-    flash_api: FlashApi,
+    /// Flash API library modelled for the device, null when none is.
+    flash_api: ?FlashApi,
     /// Where the boot ROM branches to in "boot to flash" mode.
     flash_entry: Address,
+    /// Entry point of `Device_cal`, TI's analog trim routine in OTP or boot ROM
+    /// (no ELF symbol: driverlib calls it by address). Trims are not modelled:
+    /// calls return at once.
+    device_cal: Address,
     peripherals: PeripheralSet,
     /// Board preset (`board.presets`) applied when no board file is given.
     default_preset: []const u8,
 };
 
 /// Devices selectable by name.
-pub const all = [_]*const Device{&f28p65x};
+pub const all = [_]*const Device{ &f28p65x, &f280049, &f280041 };
 
 comptime {
     for (all) |device| device.peripherals.assertValid();
@@ -222,7 +232,55 @@ test "instance scope is its name in lower case" {
 test "lookup by name" {
     try testing.expectEqual(&f28p65x, byName("F28P65x").?);
     try testing.expectEqual(&f28p65x, byName("f28p65X").?);
+    try testing.expectEqual(&f280049, byName("f280049").?);
+    try testing.expectEqual(&f280041, byName("F280041").?);
     try testing.expectEqual(null, byName("F28004x"));
+}
+
+test "flash geometry matches the memory map" {
+    for (all) |device| {
+        const geometry = device.flash;
+        try testing.expectEqual(device.flash_entry, geometry.start);
+        var flash_words: u32 = 0;
+        for (device.regions) |entry| {
+            if (entry.kind != .flash) continue;
+            try testing.expect(geometry.contains(entry.start));
+            flash_words += entry.len;
+        }
+        try testing.expectEqual(geometry.end() - geometry.start, flash_words);
+    }
+}
+
+test "every device's peripheral frames and Device_cal are mapped" {
+    for (all) |device| {
+        const set = device.peripherals;
+        var bases: std.ArrayList(Address) = .empty;
+        defer bases.deinit(testing.allocator);
+        try bases.appendSlice(testing.allocator, &set.cpu_timers);
+        try bases.appendSlice(testing.allocator, set.dccs);
+        for ([_][]const Instance{ set.i2c, set.mcan, set.dcan }) |list| {
+            for (list) |entry| try bases.append(testing.allocator, entry.base);
+        }
+        try bases.appendSlice(testing.allocator, &.{ set.gpio.base, set.flash_ctrl, set.flash_ecc, set.variants.reset.base() });
+        if (set.flash_semaphore) |sem| try bases.append(testing.allocator, sem);
+        for (bases.items) |base| {
+            const region = for (device.regions) |entry| {
+                if (entry.contains(base)) break entry;
+            } else return error.Unmapped;
+            try testing.expectEqual(.peripheral, region.kind);
+        }
+        const cal = for (device.regions) |entry| {
+            if (entry.contains(device.device_cal)) break entry;
+        } else return error.Unmapped;
+        try testing.expect(cal.kind == .otp or cal.kind == .rom);
+    }
+}
+
+test "F28004x flash sizes" {
+    try testing.expectEqual(0x0A0000, f280049.flash.end());
+    try testing.expectEqual(0x090000, f280041.flash.end());
+    try testing.expectEqual(15, f280041.flash.sectorInBank(0x08F000));
+    try testing.expectEqual(1, f280049.flash.sectorInBank(0x091FFF));
 }
 
 test "F28P65x flash geometry matches its memory map" {

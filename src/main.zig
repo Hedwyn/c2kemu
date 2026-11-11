@@ -382,17 +382,18 @@ pub fn main(init: std.process.Init) !void {
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
     // Flash API functions linked by the image run as the device's flash API model.
-    var flash_api: emu.flash_api.Model = switch (device.flash_api) {
+    var flash_api: ?emu.flash_api.Model = if (device.flash_api) |api| switch (api) {
         .f28p65x_v3 => .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) },
-    };
+    } else null;
     var hook_table: emu.hooks.Table = .{};
-    const flash_api_specs = flash_api.specs();
-    try hook_table.addSymbols(arena, &elf, &flash_api_specs);
-    try hook_table.connect(arena, &bus);
-    if (hook_table.hooks.items.len != 0) {
-        cpu.attachHooks(&hook_table);
-        try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
+    if (flash_api) |*model| {
+        const flash_api_specs = model.specs();
+        try hook_table.addSymbols(arena, &elf, &flash_api_specs);
+        if (hook_table.hooks.items.len != 0) try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
     }
+    try hook_table.add(arena, .{ .name = "Device_cal", .address = device.device_cal, .handler = emu.hooks.return_at_once });
+    try hook_table.connect(arena, &bus);
+    cpu.attachHooks(&hook_table);
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
     if (board) |b| for (b.i2c_buses) |*i2c_bus| {
@@ -538,7 +539,7 @@ pub fn main(init: std.process.Init) !void {
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
     try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
-    if (flash_api.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{flash_api.fsm.ignored_commands});
+    if (flash_api) |model| if (model.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{model.fsm.ignored_commands});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }

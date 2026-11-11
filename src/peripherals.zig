@@ -64,6 +64,7 @@ pub const Peripherals = struct {
         self.flash_ctrl = .init(variants.flash);
         self.flash_ecc = .init(variants.flash);
         self.gpio.ports = set.gpio.ports;
+        self.gpio.extra_gpio_mux = set.gpio.extra_gpio_mux;
         self.watchdog = .{
             .variant = variants.watchdog,
             .regs = .init(variants.watchdog.layout),

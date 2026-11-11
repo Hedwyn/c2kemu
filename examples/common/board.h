@@ -20,6 +20,8 @@
 #include "board_config.h"
 // LSPCLK = SYSCLK / 4 (reset default divider).
 #define BOARD_LSPCLK_HZ  (BOARD_SYSCLK_HZ / 4UL)
+// SysCtl_delay() counts per millisecond: it burns 5 cycles per count.
+#define BOARD_DELAY_COUNTS_PER_MS (BOARD_SYSCLK_HZ / 5000UL)
 
 // Flash wait states and prefetch/cache for BOARD_SYSCLK_HZ, then SYSCLK.
 // Leaves the watchdog as configured by code_start (disabled).

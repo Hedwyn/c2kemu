@@ -338,11 +338,10 @@ void main(void)
     rts_results.checksum = checksum();
     rts_results.done = 1UL;
 
-    // Results ready: blink at 0.5 Hz (1 s on, 1 s off). SysCtl_delay burns 5
-    // cycles per count at 200 MHz.
+    // Results ready: blink at 0.5 Hz (1 s on, 1 s off).
     for(;;)
     {
         GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
-        SysCtl_delay(40000000UL);
+        SysCtl_delay(BOARD_DELAY_COUNTS_PER_MS * 1000UL);
     }
 }

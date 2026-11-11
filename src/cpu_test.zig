@@ -245,15 +245,26 @@ fn rtsExpected() [@intFromEnum(RtsSlot.count)]?u32 {
 }
 
 test "rts_math results match the host computations" {
+    const devices = @import("device/root.zig");
+    // F28P65x build (FPU64) and F28004x build (FPU32: doubles in software).
+    try expectRtsMathResults(@embedFile("rts_math_elf"), &devices.f28p65x);
+    try expectRtsMathResults(@embedFile("rts_math_f28004x_elf"), &devices.f280049);
+}
+
+fn expectRtsMathResults(image: []const u8, device: *const @import("device/root.zig").Device) !void {
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("rts_math_elf"));
-    var mem = try Memory.init(arena, test_device.regions);
+    var elf = try elf_mod.Elf.parse(arena, image);
+    var mem = try Memory.init(arena, device.regions);
     var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena, &test_device.peripherals);
+    try periph.attach(&mem, arena, &device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    // The F28004x build runs from the crystal: X1CNT counts in emulated time.
+    var time: @import("timebase.zig").TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
     // Results block: value[count] (32-bit), checksum, done (1 once filled).
     const results: Address = @intCast(elf.findSymbol("rts_results").?.value);
     const count = @intFromEnum(RtsSlot.count);
@@ -650,6 +661,79 @@ test "SAT ACC" {
     try b.exec(1, 1);
     try t.expectEqual(42, b.cpu.acc);
     try t.expect(!b.cpu.st0.v);
+}
+
+test "MOV OVC,loc16 / SAT64 ACC:P" {
+    // MOV OVC,@AR4 ; SAT64 ACC:P ; MOV OVC,@AR4 ; SAT64 ACC:P ; SAT64 ACC:P
+    var b = try Bench.init(&.{ 0x5602, 0x00A4, 0x563E, 0x5602, 0x00A4, 0x563E, 0x563E });
+    defer b.deinit();
+    // OVC = AR4(15:10): -1.
+    b.cpu.xar[4] = 0xFC00;
+    try b.exec(1, 2);
+    try t.expectEqual(-1, b.cpu.st0.ovc);
+    try b.exec(1, 1);
+    try t.expectEqual(0x8000_0000, b.cpu.acc);
+    try t.expectEqual(0, b.cpu.p);
+    try t.expect(b.cpu.st0.v);
+    try t.expectEqual(0, b.cpu.st0.ovc);
+    try b.expectNz(true, false);
+    b.cpu.xar[4] = 0x0400;
+    try b.exec(1, 2);
+    try t.expectEqual(1, b.cpu.st0.ovc);
+    b.cpu.st0.c = true;
+    try b.exec(1, 1);
+    try t.expectEqual(0x7FFF_FFFF, b.cpu.acc);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.p);
+    try t.expect(!b.cpu.st0.c);
+    try b.expectNz(false, false);
+    // OVC = 0: unchanged, V cleared.
+    b.cpu.acc = 0;
+    b.cpu.p = 0;
+    try b.exec(1, 1);
+    try t.expect(!b.cpu.st0.v);
+    try b.expectNz(false, true);
+}
+
+test "MOVB AX.LSB,loc16" {
+    // MOVB AL.LSB,*+XAR2[3] ; MOVB AH.LSB,*+XAR2[0] ; MOVB AL.LSB,*+XAR2[AR0] ; MOVB AL.LSB,*XAR4++
+    var b = try Bench.init(&.{ 0xC6DA, 0xC7C2, 0xC692, 0xC684 });
+    defer b.deinit();
+    try b.wr32(data, 0xB3B2_B1B0);
+    try b.wr(data + 2, 0x80C4);
+    b.cpu.xar[2] = data;
+    b.cpu.xar[4] = data + 2;
+    b.cpu.acc = 0xFFFF_FFFF;
+    // Byte offset 3: high byte of the second word.
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFF_00B3, b.cpu.acc);
+    try b.expectNz(false, false);
+    try b.exec(1, 1);
+    try t.expectEqual(0x00B0_00B3, b.cpu.acc);
+    // Byte offset AR0 = 5: high byte of word data + 2.
+    b.cpu.xar[0] = 5;
+    try b.exec(1, 1);
+    try t.expectEqual(0x00B0_0080, b.cpu.acc);
+    // Other modes: low byte of the addressed word.
+    try b.exec(1, 1);
+    try t.expectEqual(0x00B0_00C4, b.cpu.acc);
+    try t.expectEqual(data + 3, b.cpu.xar[4]);
+    try b.wr(data + 3, 0xFF00);
+    b.cpu.xar[4] = data + 3;
+    b.cpu.pc = code_base + 3;
+    try b.exec(1, 1);
+    try t.expectEqual(0x00B0_0000, b.cpu.acc);
+    try b.expectNz(false, true);
+}
+
+test "ZERO RaH" {
+    // ZERO R3H
+    var b = try Bench.init(&.{0xE593});
+    defer b.deinit();
+    b.cpu.rh[3] = 0x3F80_0000;
+    b.cpu.rh[2] = 0x4000_0000;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.rh[3]);
+    try t.expectEqual(0x4000_0000, b.cpu.rh[2]);
 }
 
 test "TEST ACC" {

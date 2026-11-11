@@ -35,7 +35,8 @@ fills that gap:
 * **Automate.** A run is one command with a time budget: it fits in a test
   script or a CI job.
 
-The first supported device is the **F28P650DK** (LAUNCHXL-F28P65X), CPU1.
+Supported devices: **F28P650DK** (LAUNCHXL-F28P65X) and **F28004x** (F280049,
+F280041; LAUNCHXL-F280049C board preset), CPU1.
 
 ## Features
 

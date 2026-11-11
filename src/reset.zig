@@ -50,6 +50,8 @@ pub const simreset_key: mmio.Key = .{ .mask = 0xFFFF_0000, .value = 0xA5A5_0000 
 pub const Layout = enum {
     /// SIMRESET, then RESCCLR and RESC.
     f28p65x,
+    /// TMR2CLKCTL, RESCCLR and RESC, no SIMRESET.
+    f28004x,
 };
 
 /// Reset controller as implemented by a device.
@@ -69,6 +71,13 @@ pub const Variant = struct {
         .frame_offset = 0x60,
         .tmr2clkctl_offset = 0x12,
         .simreset_flags = .{ .cpu1rsn = 0x400, .xrsn = 0x800 },
+    };
+
+    pub const f28004x: Variant = .{
+        .layout = .f28004x,
+        .frame_offset = 0x7C,
+        .tmr2clkctl_offset = 0x0,
+        .simreset_flags = null,
     };
 
     /// Address of the controller frame.
@@ -128,6 +137,10 @@ pub const Controller = struct {
             .{ .name = "RESCCLR", .offset = 0x14, .width = .w32, .write_only = 0x0FFF },
             // Starts with the device: power-on reset.
             .{ .name = "RESC", .offset = 0x16, .width = .w32, .reset = resc_por | resc_xrsn_pin_status, .read_only = 0xFFFF_FFFF },
+        },
+        .f28004x = &.{
+            .{ .name = "RESCCLR", .offset = 0x02, .width = .w32, .write_only = 0x010F },
+            .{ .name = "RESC", .offset = 0x04, .width = .w32, .reset = resc_por | resc_xrsn_pin_status, .read_only = 0xFFFF_FFFF },
         },
     });
 

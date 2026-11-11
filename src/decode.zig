@@ -76,6 +76,8 @@ pub const Op = enum {
     lsr64_imm, // LSR64 ACC:P,#1..16
     lsr64_t, // LSR64 ACC:P,T
     neg64, // NEG64 ACC:P
+    sat64, // SAT64 ACC:P
+    mov_ovc_loc16, // MOV OVC,loc16
     cmp64, // CMP64 ACC:P
     zapa, // ZAPA
 
@@ -87,6 +89,7 @@ pub const Op = enum {
     xor_ax_loc16, // XOR AX,loc16
     cmp_ax_loc16, // CMP AX,loc16
     mov_ax_loc16, // MOV AX,loc16
+    movb_ax_lsb_loc16, // MOVB AX.LSB,loc16 (byte select from *+XARn[offset])
     and_ax_loc16_imm16, // AND AX,loc16,#16bit
     addb_ax_imm8s, // ADDB AX,#8bitSigned
     andb_ax_imm8, // ANDB AX,#8bit
@@ -246,6 +249,7 @@ pub const Op = enum {
     maxf32, // MAXF32 RaH,RbH
     minf32, // MINF32 RaH,RbH
     cmpf32_zero, // CMPF32 RaH,#0.0
+    zero_rah, // ZERO RaH
     f32toi16, // F32TOI16 RaH,RbH
     f32toi32, // F32TOI32 RaH,RbH
     i32tof32, // I32TOF32 RaH,RbH
@@ -398,6 +402,10 @@ pub const Op = enum {
             .lsl64_imm, .lsl64_t => "LSL64",
             .lsr64_imm, .lsr64_t => "LSR64",
             .neg64 => "NEG64",
+            .sat64 => "SAT64",
+            .mov_ovc_loc16 => "MOV",
+            .movb_ax_lsb_loc16 => "MOVB",
+            .zero_rah => "ZERO",
             .cmp64 => "CMP64",
             .zapa => "ZAPA",
             .neg_ax => "NEG",
@@ -670,6 +678,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         },
         0xBE => .{ .op = .movb_xarn_imm8, .reg = 6, .imm = lo },
         0xC0, 0xC1 => .{ .op = .and_loc16_ax, .reg = a, .loc = lo },
+        0xC6, 0xC7 => .{ .op = .movb_ax_lsb_loc16, .reg = a, .loc = lo },
         0xCA, 0xCB => .{ .op = .or_ax_loc16, .reg = a, .loc = lo },
         0xCC, 0xCD => .{ .op = .and_ax_loc16_imm16, .size = 2, .reg = a, .loc = lo, .imm = w1 },
         0xCE, 0xCF => .{ .op = .and_ax_loc16, .reg = a, .loc = lo },
@@ -714,6 +723,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         },
         0xE5 => switch (lo) {
             0x24 => .{ .op = .vcrcclr },
+            0x90...0x97 => .{ .op = .zero_rah, .reg = @truncate(lo) },
             0xA0...0xA7 => .{ .op = .cmpf32_zero, .reg = @truncate(lo) },
             else => null,
         },
@@ -770,6 +780,7 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
     const loc: u8 = @truncate(w1);
     return switch (lo) {
         0x01 => .{ .op = .addl_loc32_acc, .size = 2, .loc = loc },
+        0x02 => if (w1 >> 8 == 0) .{ .op = .mov_ovc_loc16, .size = 2, .loc = loc } else null,
         0x03 => .{ .op = .mov_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
         0x04 => .{ .op = .add_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
         0x05 => .{ .op = .impyl_p_xt_loc32, .size = 2, .loc = loc },
@@ -784,6 +795,7 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x32 => .{ .op = .negtc_acc },
         0x33 => .{ .op = .zapa },
         0x35 => .{ .op = .csb_acc },
+        0x3E => .{ .op = .sat64 },
         0x3B => .{ .op = .lsll_acc_t },
         0x40 => .{ .op = .addcl_acc_loc32, .size = 2, .loc = loc },
         0x41 => .{ .op = .subl_loc32_acc, .size = 2, .loc = loc },

@@ -53,6 +53,8 @@ pub const wdkey_reset = 0xAA;
 pub const Layout = enum {
     /// With SYNCBUSYWD.
     f28p65x,
+    /// Without SYNCBUSYWD.
+    f28004x,
 };
 
 /// Watchdog as implemented by a device.
@@ -60,6 +62,7 @@ pub const Variant = struct {
     layout: Layout,
 
     pub const f28p65x: Variant = .{ .layout = .f28p65x };
+    pub const f28004x: Variant = .{ .layout = .f28004x };
 };
 
 pub const Watchdog = struct {
@@ -83,17 +86,26 @@ pub const Watchdog = struct {
     trace: ?*trace.Bus = null,
     counter_signal: trace.SignalId = 0,
 
-    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
-        // WDOVERRIDE (bit 0) set at reset, cleared by writing 1. WDINTS read-only.
-        .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
-        .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
-        .{ .name = "WDKEY", .offset = 0x25 },
-        .{ .name = "SYNCBUSYWD", .offset = 0x28, .read_only = 0xFFFF },
-        // WDCHK must be written as 0b101 and always reads 0.
-        .{ .name = "WDCR", .offset = 0x29, .write_only = wdcr_wdchk },
-        // FIRSTKEY (bit 8) is read-only.
-        .{ .name = "WDWCR", .offset = 0x2A, .read_only = 0x100 },
-    } });
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{
+        .f28p65x = &.{
+            // WDOVERRIDE (bit 0) set at reset, cleared by writing 1. WDINTS read-only.
+            .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
+            .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
+            .{ .name = "WDKEY", .offset = 0x25 },
+            .{ .name = "SYNCBUSYWD", .offset = 0x28, .read_only = 0xFFFF },
+            // WDCHK must be written as 0b101 and always reads 0.
+            .{ .name = "WDCR", .offset = 0x29, .write_only = wdcr_wdchk },
+            // FIRSTKEY (bit 8) is read-only.
+            .{ .name = "WDWCR", .offset = 0x2A, .read_only = 0x100 },
+        },
+        .f28004x = &.{
+            .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
+            .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
+            .{ .name = "WDKEY", .offset = 0x25 },
+            .{ .name = "WDCR", .offset = 0x29, .write_only = wdcr_wdchk },
+            .{ .name = "WDWCR", .offset = 0x2A, .read_only = 0x100 },
+        },
+    });
 
     comptime {
         for (std.enums.values(Layout)) |layout| std.debug.assert(Regs.frameWords(layout) <= frame_words);

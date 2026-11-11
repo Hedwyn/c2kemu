@@ -33,7 +33,7 @@ to it. The constraints come from what is emulated:
 |---|---|
 | ELF output | `--abi=eabi` |
 | C28x object mode, large memory model | `-v28 -ml -mt` |
-| Device: F28P65x CPU1 | linker command file and driverlib of `f28p65x`, `--define=CPU1` |
+| Device: F28P65x CPU1, F28004x | linker command file and driverlib of the device (`f28p65x`, `f28004x`), `--define=CPU1` |
 
 The examples use two flag sets, both usable as a template.
 
@@ -46,6 +46,15 @@ board clock configuration and the flash linker command file. Each example
 Makefile lists the devices it is ported to (`DEVICES`); building it for another
 device stops with an error. F28P65x outputs are written next to the example
 sources, other devices' into `examples/<example>/<device>/`.
+
+| `DEVICE` | Float / TMU | Board | Ported examples |
+|---|---|---|---|
+| `f28p65x` | FPU64, TMU0 | LAUNCHXL-F28P65X, 200 MHz from INTOSC2 | all |
+| `f28004x` | FPU32, TMU0 | LAUNCHXL-F280049C, 100 MHz from the 20 MHz crystal | `led_blink`, `timer_poll`, `watchdog_reset`, `tick_poll`, `rts_math`, `i2c_eeprom` |
+
+F28004x images use flash bank 0 only, so they run on the F280049 and the
+single-bank F280041 alike. `tick_poll` polls DCAN CANA on the F28004x, which
+has no MCAN.
 
 ### Flash-linked (production)
 

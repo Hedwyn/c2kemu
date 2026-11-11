@@ -61,6 +61,19 @@ pub const Variant = struct {
             .{ .code = 0x6, .source = .sysclk },
         },
     };
+
+    pub const f28004x: Variant = .{
+        .clock0 = &.{
+            .{ .code = 0x0, .source = .xtal },
+            .{ .code = 0x1, .source = .intosc1 },
+            .{ .code = 0x2, .source = .intosc2 },
+        },
+        .clock1 = &.{
+            .{ .code = 0x0, .source = .pllraw },
+            .{ .code = 0x2, .source = .intosc1 },
+            .{ .code = 0x3, .source = .intosc2 },
+        },
+    };
 };
 
 pub const Dcc = struct {

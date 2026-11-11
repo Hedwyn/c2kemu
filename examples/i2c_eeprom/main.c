@@ -7,7 +7,7 @@
 // (so each run writes different data and the previous run's data is visible),
 // writes the page, ack-polls until the internal write cycle completes, then
 // reads the page back with a random-address + sequential read and compares.
-// I2CA (GPIO104 SDA, GPIO105 SCL), FIFO off, 100 kHz, no interrupts.
+// I2CA (LaunchPad SDAA / SCLA pins), FIFO off, 100 kHz, no interrupts.
 //
 // LED4: steady on = pass, fast blink (10 Hz) = failure (see eeprom_status).
 //
@@ -273,7 +273,6 @@ void main(void)
     for(;;)
     {
         GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
-        // 50 ms at 200 MHz, 5 cycles per count.
-        SysCtl_delay(2000000UL);
+        SysCtl_delay(BOARD_DELAY_COUNTS_PER_MS * 50UL);
     }
 }

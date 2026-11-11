@@ -19,8 +19,7 @@
 
 #define BOOT_RECORD_MAGIC 0x57444F47UL // "WDOG"
 
-// SysCtl_delay burns 5 cycles per count: 40,000 counts = 1 ms at 200 MHz.
-#define DELAY_MS(ms) SysCtl_delay(40000UL * (ms))
+#define DELAY_MS(ms) SysCtl_delay(BOARD_DELAY_COUNTS_PER_MS * (ms))
 
 // WDCLK = INTOSC1 (10 MHz) / 4096 / 8 = 305 Hz: the 8-bit counter overflows
 // after 256 / 305 Hz = 839 ms.
