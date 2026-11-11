@@ -1,9 +1,9 @@
 # Connect to a host CAN interface
 
-The emulated MCAN modules (MCANA, MCANB) sit on a virtual CAN bus. `--can`
-bridges that bus to a Linux SocketCAN interface, so that firmware exchanges
-frames with host tools (`candump`, `cansend`, a flashing tool) or, through a
-USB adapter, with real ECUs.
+Each emulated CAN module (MCANA, MCANB, and the DCAN modules CANA, CANB) sits
+on its own virtual CAN bus. `--can` bridges that bus to a Linux SocketCAN
+interface, so that firmware exchanges frames with host tools (`candump`,
+`cansend`, a flashing tool) or, through a USB adapter, with real ECUs.
 
 ## With a virtual interface
 
@@ -55,6 +55,17 @@ zig-out/bin/c2kemu fw.out --can MCANA:can0
 
 The emulated device then appears on the physical bus as a node.
 
+## DCAN modules
+
+DCAN modules are bridged the same way, by name. `dcan_echo` echoes frames
+through CANA on both devices; the F28004x build needs a board file selecting
+the device (`preset = "LAUNCHXL-F280049C"`):
+
+```
+zig-out/bin/c2kemu examples/dcan_echo/dcan_echo.out --can CANA:vcan0
+zig-out/bin/c2kemu examples/dcan_echo/f28004x/dcan_echo.out --board f280049.toml --can CANA:vcan0
+```
+
 ## Several modules
 
 ```
@@ -77,4 +88,3 @@ cost.
 
 * The virtual bus runs at 500 kbit/s.
 * Classic CAN only: FD frames are not forwarded to the host.
-* DCAN (CANA) is not modelled.

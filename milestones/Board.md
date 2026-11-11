@@ -34,7 +34,7 @@ kanban-plugin: board
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` / `--load` #later
 - [ ] Program images: TI-TXT / Motorola S-record / hex2000 boot table formats, `--flash_image` region check when the memory map changes (other devices) #later
 - [ ] Board presets as `--board <preset name>` without a file #later
-- [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN controller #M5
+- [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN and DCAN controllers #M5
 - [ ] CAN bus: error-passive transmitter timing (suspend transmission), identical-identifier collisions, FD dynamic stuff bits #later
 - [ ] MCAN: CAN FD operation (data phase bit timing, TDC, FD frames received with FDOE = 0 as format errors), test and loopback modes, external timestamp counter (TSCC.TSS = 2), message RAM watchdog, ECC aggregator #later
 - [ ] MCAN: check on the LaunchPad the C28x mapping of 16-bit accesses to MCAN registers / message RAM (modelled as byte addresses, half at +2) and the CREL value #later
@@ -53,10 +53,11 @@ kanban-plugin: board
 - [ ] Bench: MIPS move by up to 6 % with the placement of code the bench never runs (`mcan_echo` after the trace ring rewrite); `Cpu.run` aligned to 64 bytes, `mcan_echo` still −3 % vs the M8 baseline. Look at hot loop alignment inside `Cpu.run` #later
 - [ ] CLI: debug builds panic at start when the run is not paced (`Spool.init` with an empty ring buffer, `ring.zig` asserts `len >= 2`); release builds unaffected #later
 - [ ] F021 Flash API (F28004x): FMSTAT error bits (INVDAT when programming a 1 over a 0, CSTAT/PGV/EV), behaviour of commands issued while the FSM is busy (modelled: ignored), `Fapi_issueProgrammingCommandForEccAddresses`, `Fapi_doVerifyBy16bits`, `Fapi_calculateEcc`, OTP programming #later
+- [ ] DCAN: loopback / external loopback / silent+loopback test modes, direct message RAM access (TEST.RDA), DMA requests, debug suspend (INITDBG) #later
+- [ ] DCAN: check on hardware the byte-peripheral mapping of 16-bit / byte accesses (word address = byte address), BUSY duration, ES read-clear (LEC = 7), IF3 update side effects on NEWDAT / INTPND, acceptance with UMASK = 1 and MDIR = 0 (modelled: data frames to receive objects, remote frames to transmit objects only) #later
 ## Todo
 
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
-- [ ] [[M9.7 DCAN controller]] #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M10.1 PIE register model]] #M10
 - [ ] [[M10.2 Interrupt entry and IRET]] #M10
@@ -86,6 +87,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M9.7 DCAN controller]] #M9
 - [x] [[M9.6 F021 Flash API model]] #M9
 - [x] [[M9.5 F28004x device]] #M9
 - [x] [[M9.4 Examples per device]] #M9

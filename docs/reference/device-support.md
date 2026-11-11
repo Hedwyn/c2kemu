@@ -41,7 +41,7 @@ device of its `preset`; default F28P65x):
 | CPU timers 0/1/2 | modelled, polled (no interrupt) | same |
 | I2C | A/B: controller mode, 7-bit addressing, polled | A: same |
 | MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers, polled | none on the device |
-| DCAN | CANA: initialization only | CANA/CANB: initialization only |
+| DCAN | CANA: classic CAN, 32 message objects, acceptance masks, FIFOs, remote frames, polled | CANA/CANB: same |
 | Flash wrapper | registers; programming through TI's Flash API functions | registers; programming through TI's F021 Flash API functions |
 | Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |
 

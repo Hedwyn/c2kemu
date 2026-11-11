@@ -90,6 +90,7 @@ pub const Op = enum {
     cmp_ax_loc16, // CMP AX,loc16
     mov_ax_loc16, // MOV AX,loc16
     movb_ax_lsb_loc16, // MOVB AX.LSB,loc16 (byte select from *+XARn[offset])
+    movb_loc16_ax_lsb, // MOVB loc16,AX.LSB (byte select from *+XARn[offset])
     and_ax_loc16_imm16, // AND AX,loc16,#16bit
     addb_ax_imm8s, // ADDB AX,#8bitSigned
     andb_ax_imm8, // ANDB AX,#8bit
@@ -404,7 +405,7 @@ pub const Op = enum {
             .neg64 => "NEG64",
             .sat64 => "SAT64",
             .mov_ovc_loc16 => "MOV",
-            .movb_ax_lsb_loc16 => "MOVB",
+            .movb_ax_lsb_loc16, .movb_loc16_ax_lsb => "MOVB",
             .zero_rah => "ZERO",
             .cmp64 => "CMP64",
             .zapa => "ZAPA",
@@ -589,6 +590,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x36 => .{ .op = .mpyu_acc_t_loc16, .loc = lo },
         0x37 => .{ .op = .mpyu_p_t_loc16, .loc = lo },
         0x3B => .{ .op = .setc_mode, .imm = lo },
+        0x3C, 0x3D => .{ .op = .movb_loc16_ax_lsb, .reg = a, .loc = lo },
         0x3F => .{ .op = .mov_loc16_p, .loc = lo },
         0x3E => switch (lo) {
             0x60...0x67 => .{ .op = .lcr_xarn, .reg = @truncate(lo) },

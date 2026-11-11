@@ -13,7 +13,7 @@ flowchart LR
     LD --> MEM[memory map]
     subgraph device[Emulated device]
         CPU[C28x core] <--> MEM
-        MEM <--> PER["peripherals<br/>clocks, watchdog, GPIO,<br/>timers, I2C, MCAN, flash"]
+        MEM <--> PER["peripherals<br/>clocks, watchdog, GPIO,<br/>timers, I2C, MCAN, DCAN, flash"]
         CPU -.-> HK["hooks<br/>(Flash API model)"]
     end
     subgraph board[Board]

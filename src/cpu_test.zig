@@ -725,6 +725,30 @@ test "MOVB AX.LSB,loc16" {
     try b.expectNz(false, true);
 }
 
+test "MOVB loc16,AX.LSB" {
+    // MOVB *+XAR2[3],AL.LSB ; MOVB *+XAR2[0],AH.LSB ; MOVB *+XAR2[AR0],AL.LSB ; MOVB *XAR4++,AL.LSB
+    var b = try Bench.init(&.{ 0x3CDA, 0x3DC2, 0x3C92, 0x3C84 });
+    defer b.deinit();
+    try b.wr32(data, 0xB3B2_B1B0);
+    try b.wr(data + 2, 0x80C4);
+    b.cpu.xar[2] = data;
+    b.cpu.xar[4] = data + 2;
+    b.cpu.acc = 0x1122_3344;
+    // Byte offset 3: high byte of the second word, low byte kept.
+    try b.exec(1, 1);
+    try t.expectEqual(0x44B2, try b.cpu.mem.read16(data + 1));
+    try b.exec(1, 1);
+    try t.expectEqual(0xB122, try b.cpu.mem.read16(data));
+    // Byte offset AR0 = 5: high byte of word data + 2.
+    b.cpu.xar[0] = 5;
+    try b.exec(1, 1);
+    try t.expectEqual(0x44C4, try b.cpu.mem.read16(data + 2));
+    // Other modes: low byte of the addressed word.
+    try b.exec(1, 1);
+    try t.expectEqual(0x4444, try b.cpu.mem.read16(data + 2));
+    try t.expectEqual(data + 3, b.cpu.xar[4]);
+}
+
 test "ZERO RaH" {
     // ZERO R3H
     var b = try Bench.init(&.{0xE593});

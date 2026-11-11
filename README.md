@@ -26,8 +26,9 @@ image for missing ones. The peripherals `led_blink` and `flash_blink` use
 their main loop and their LED pin changes are reported with cycle count and
 emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
 virtual I2C buses, where the board file places off-chip parts (see below). The
-MCAN modules (MCANA, MCANB, classic CAN) are modelled against a virtual CAN bus,
-which can be bridged to a host CAN interface (see below). Flash,
+MCAN modules (MCANA, MCANB, classic CAN) and DCAN modules (CANA, CANB) are
+modelled against virtual CAN buses, which can be bridged to host CAN interfaces
+(see below). Flash,
 OTP and ROM ignore CPU writes; firmware programs flash through TI's Flash API,
 whose functions run as a model of the flash state machine (see below). Other
 peripherals are plain memory.
@@ -279,8 +280,8 @@ exports (`i2c.*` signals, below).
 
 ## Host CAN interfaces
 
-`--can <module>:<interface>` (comma-separated for several) bridges an MCAN
-module to a Linux SocketCAN interface, virtual (`vcan0`) or a real adapter, so
+`--can <module>:<interface>` (comma-separated for several) bridges a CAN
+module (MCAN or DCAN, e.g. `MCANA`, `CANA`) to a Linux SocketCAN interface, virtual (`vcan0`) or a real adapter, so
 that firmware exchanges frames with host tools and ECUs:
 
 ```
@@ -429,6 +430,7 @@ for now. Times are in picoseconds, one VCD module per signal scope:
 | `watchdog.WDCNTR` | watchdog counter (8 bits) |
 | `cpu.reset` | pulse during the first instruction after a device reset, holding its cause: 1 = POR, 2 = XRSn, 3 = watchdog, 4 = NMI watchdog, 5 = SIMRESET CPU1RSn, 6 = SIMRESET XRSn |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | MCAN interrupt lines (IR & IE, routed by ILS, enabled by ILE) |
+| `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | DCAN interrupt lines (INT0ID / INT1ID, routed by IP_MUX21, enabled by CTL.IE0 / IE1) |
 | `i2c.<bus>_busy`, `i2c.<bus>_address`, `i2c.<bus>_byte` | with a board file: bus between a start and a stop, address of the last start (7 bits), last byte (8 bits), for I2CA and I2CB |
 | `cpu.halted`, `cpu.stop_reason` | end of run; reason 1 = ESTOP0, 2 = cycle budget, 3 = `--stop_at`, 4 = emulation error, 5 = `--max_time`, 6 = Ctrl-C |
 

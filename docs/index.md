@@ -46,7 +46,7 @@ F280041; LAUNCHXL-F280049C board preset), CPU1.
 * Boot from flash or from RAM, device resets (watchdog, reset pin, power
   cycle) with RAM kept across warm resets
 * On-chip peripherals: clocks and PLL, watchdog, GPIO, CPU timers, I2C, MCAN
-  (classic CAN), flash
+  and DCAN (classic CAN), flash
 * Flash programming through TI's Flash API, flash content kept across runs
 * Board file (TOML): crystal, external resets, parts on the I2C buses
 * Plugins in Zig, C or C++ to model off-chip parts; a 24xx EEPROM is included

@@ -16,9 +16,9 @@
 //! crystal frequency, external resets, parts on the virtual buses, native
 //! models or plugins compiled into the executable (`--list_plugins`). Virtual
 //! bus traffic can be printed as a transaction log (`--log_bus`); bus activity
-//! signals are exported along with the other signals. MCAN modules can be
-//! bridged to host CAN interfaces (`--can MCANA:vcan0`); the run is then paced
-//! to real time.
+//! signals are exported along with the other signals. CAN modules (MCAN,
+//! DCAN) can be bridged to host CAN interfaces (`--can MCANA:vcan0`); the run
+//! is then paced to real time.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -101,7 +101,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
     .{ .name = "load", .help = "Other program image loaded after the program, ELF or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
-    .{ .name = "can", .help = "Bridges MCAN modules to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
+    .{ .name = "can", .help = "Bridges CAN modules (MCAN, DCAN) to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0, CANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
@@ -215,7 +215,14 @@ pub fn main(init: std.process.Init) !void {
             const bridge = openCanBridge(io, out, arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
                 try out.print("--can {s}: ", .{spec});
                 switch (err) {
-                    error.UnknownModule => try out.print("unknown module (MCAN modules: {f})\n", .{emu.device.InstanceList{ .instances = device.peripherals.mcan }}),
+                    error.UnknownModule => {
+                        const set = &device.peripherals;
+                        if (set.mcan.len != 0 and set.dcan.len != 0) {
+                            try out.print("unknown module (CAN modules: {f}, {f})\n", .{ emu.device.InstanceList{ .instances = set.mcan }, emu.device.InstanceList{ .instances = set.dcan } });
+                        } else {
+                            try out.print("unknown module (CAN modules: {f})\n", .{emu.device.InstanceList{ .instances = if (set.mcan.len != 0) set.mcan else set.dcan }});
+                        }
+                    },
                     else => try out.print("{s}\n", .{switch (err) {
                         error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
                         error.ModuleInUse => "module already bridged",
@@ -665,8 +672,8 @@ const BridgeDrain = struct {
     }
 };
 
-/// MCAN module bridged to a host SocketCAN interface: the module and the
-/// bridge are the nodes of a virtual CAN bus.
+/// CAN module (MCAN or DCAN) bridged to a host SocketCAN interface: the module
+/// and the bridge are the nodes of a virtual CAN bus.
 const CanBridge = struct {
     bus: emu.vbus.can.Bus,
     interface: []const u8,
@@ -709,10 +716,9 @@ fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
     if (interface.len == 0) return error.InvalidSpec;
-    const index = emu.device.findInstance(periph.set.mcan, module) orelse return error.UnknownModule;
-    const controller = &periph.mcans()[index];
-    if (controller.bus != null) return error.ModuleInUse;
-    const bus_name = periph.set.mcan[index].name;
+    const controller = periph.canModule(module) orelse return error.UnknownModule;
+    if (controller.attached()) return error.ModuleInUse;
+    const bus_name = controller.name;
     const bridge = try arena.create(CanBridge);
     bridge.* = .{
         .bus = .init(bus_name, .{}),

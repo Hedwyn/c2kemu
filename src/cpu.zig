@@ -725,6 +725,25 @@ pub const Cpu = struct {
         return @truncate(if (byte_offset & 1 != 0) word >> 8 else word);
     }
 
+    /// Byte store of `MOVB loc16,AX.LSB`: same byte selection as
+    /// `readByteLoc16`, the other byte of the word is kept.
+    fn writeByteLoc16(self: *Cpu, loc: u8, value: u8) Error!void {
+        const offset: ?u32 = switch (LocClass.of(loc)) {
+            .xar_offset => (loc >> 3) & 7,
+            .xar_indexed => self.ar(@intCast((loc >> 3) & 1)),
+            else => null,
+        };
+        if (offset) |byte_offset| {
+            const address: Address = @truncate(self.xar[loc & 7] +% (byte_offset >> 1));
+            const word = try self.mem.read16(address);
+            const merged = if (byte_offset & 1 != 0) (word & 0x00FF) | @as(u16, value) << 8 else (word & 0xFF00) | value;
+            return self.mem.write16(address, merged);
+        }
+        const op = try self.resolve(loc, .w16);
+        const merged = (try self.read16(op) & 0xFF00) | value;
+        try self.store16(op, merged);
+    }
+
     inline fn readLoc16(self: *Cpu, loc: u8) Error!u16 {
         return self.read16(try self.resolve(loc, .w16));
     }
@@ -1627,6 +1646,7 @@ pub const Cpu = struct {
                 self.setAx(i.reg, x);
                 self.setNz16(x);
             },
+            .movb_loc16_ax_lsb => try self.writeByteLoc16(i.loc, @truncate(self.getAx(i.reg))),
             .zapa => {
                 self.acc = 0;
                 self.p = 0;

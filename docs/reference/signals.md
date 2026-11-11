@@ -14,6 +14,7 @@ Times are emulated time in picoseconds.
 | `cpu.halted` | 1 | end of run |
 | `cpu.stop_reason` | | reason of the end of run |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
+| `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |
 | `i2c.<bus>_address` | 7 | address of the last start |
 | `i2c.<bus>_byte` | 8 | last byte |

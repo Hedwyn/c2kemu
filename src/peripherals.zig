@@ -18,7 +18,8 @@ const flash = @import("flash.zig");
 const reset = @import("reset.zig");
 const i2c_controller = @import("vbus/i2c/controller.zig");
 const can_controller = @import("vbus/can/controller.zig");
-const dcan = @import("dcan.zig");
+const can_bus = @import("vbus/can/bus.zig");
+const dcan = @import("vbus/can/dcan.zig");
 const trace = @import("trace.zig");
 const device = @import("device/root.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
@@ -53,8 +54,8 @@ pub const Peripherals = struct {
     i2c_instances: [PeripheralSet.max_i2c]i2c_controller.Controller = undefined,
     /// Not connected to any bus until `attachBus`.
     mcan_instances: [PeripheralSet.max_mcan]can_controller.Controller = undefined,
-    /// Initialization stubs only, never on a bus.
-    dcan_instances: [PeripheralSet.max_dcan]dcan.Dcan = undefined,
+    /// Not connected to any bus until `attachBus`.
+    dcan_instances: [PeripheralSet.max_dcan]dcan.Controller = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator, set: *const PeripheralSet) memory.AttachError!void {
         self.set = set;
@@ -83,7 +84,8 @@ pub const Peripherals = struct {
         // The MCAN clock select fields (CLKSRCCTL2, AUXCLKDIVSEL) follow the
         // instance order: MCANA, then MCANB.
         for (self.mcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
-        for (self.dcans()) |*module| module.* = .{};
+        // CLKSRCCTL2 clock select fields: CANA, then CANB.
+        for (self.dcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
 
         try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
@@ -107,13 +109,13 @@ pub const Peripherals = struct {
             try mem.attach(gpa, entry.base, can_controller.frame_words, mmio.Device.of(can_controller.Controller, module));
         }
         for (self.dcans(), set.dcan) |*module, entry| {
-            try mem.attach(gpa, entry.base, dcan.frame_words, mmio.Device.of(dcan.Dcan, module));
+            try mem.attach(gpa, entry.base, dcan.frame_words, mmio.Device.of(dcan.Controller, module));
         }
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
     /// SYSCLK, the watchdog counter, CPU timer flags, `cpu.reset` and the MCAN
-    /// interrupt lines.
+    /// and DCAN interrupt lines.
     pub fn connect(self: *Peripherals, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
         try self.gpio.connect(gpa, bus);
         try self.clocks.connect(gpa, bus);
@@ -121,6 +123,7 @@ pub const Peripherals = struct {
         for (&self.cpu_timers, cpu_timer_scopes) |*timer, scope| try timer.connect(gpa, bus, scope);
         try self.reset_controller.connect(gpa, bus);
         for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
+        for (self.dcans(), self.set.dcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
     }
 
     pub fn dccs(self: *Peripherals) []dcc.Dcc {
@@ -135,7 +138,7 @@ pub const Peripherals = struct {
         return self.mcan_instances[0..self.set.mcan.len];
     }
 
-    pub fn dcans(self: *Peripherals) []dcan.Dcan {
+    pub fn dcans(self: *Peripherals) []dcan.Controller {
         return self.dcan_instances[0..self.set.dcan.len];
     }
 
@@ -149,9 +152,40 @@ pub const Peripherals = struct {
         return &self.mcans()[device.findInstance(self.set.mcan, name) orelse return null];
     }
 
+    /// CAN module (MCAN or DCAN) named `name` (`MCANA`, `CANA`), ignoring case.
+    pub fn canModule(self: *Peripherals, name: []const u8) ?CanModule {
+        if (device.findInstance(self.set.mcan, name)) |i| return .{ .name = self.set.mcan[i].name, .controller = .{ .mcan = &self.mcans()[i] } };
+        if (device.findInstance(self.set.dcan, name)) |i| return .{ .name = self.set.dcan[i].name, .controller = .{ .dcan = &self.dcans()[i] } };
+        return null;
+    }
+
     /// Flash pump semaphore, null on devices without one.
     pub fn flashSemaphore(self: *Peripherals) ?*flash.FlashSemaphore {
         return if (self.set.flash_semaphore != null) &self.flash_semaphore else null;
+    }
+};
+
+/// CAN module of either kind, as a node of a virtual CAN bus.
+pub const CanModule = struct {
+    /// Instance name (`MCANA`, `CANA`), also the name of its bus.
+    name: []const u8,
+    controller: union(enum) {
+        mcan: *can_controller.Controller,
+        dcan: *dcan.Controller,
+    },
+
+    /// Whether the module is already on a bus.
+    pub fn attached(self: CanModule) bool {
+        return switch (self.controller) {
+            inline else => |module| module.bus != null,
+        };
+    }
+
+    /// Connects the module to `bus`.
+    pub fn attachBus(self: CanModule, gpa: std.mem.Allocator, bus: *can_bus.Bus) !void {
+        switch (self.controller) {
+            inline else => |module| try module.attachBus(gpa, bus),
+        }
     }
 };
 
@@ -543,6 +577,8 @@ test "reduced set: absent modules are not attached, have no instance and no sign
     try t.expect(periph.i2cByName("I2CA") != null);
     try t.expectEqual(null, periph.i2cByName("I2CB"));
     try t.expectEqual(null, periph.mcanByName("MCANA"));
+    try t.expectEqual(null, periph.canModule("MCANA"));
+    try t.expectEqualStrings("CANA", periph.canModule("cana").?.name);
     try t.expectEqual(null, periph.flashSemaphore());
     // Plain storage where the modules were: written values read back.
     const full = &test_device.peripherals;

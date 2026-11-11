@@ -22,6 +22,7 @@ pub const i2c_controller = @import("i2c/controller.zig");
 pub const i2c_taps = @import("i2c/taps.zig");
 pub const can = @import("can/bus.zig");
 pub const can_controller = @import("can/controller.zig");
+pub const can_dcan = @import("can/dcan.zig");
 pub const can_frame = @import("can/frame.zig");
 pub const can_candump = @import("can/candump.zig");
 pub const can_scripted = @import("can/scripted.zig");
