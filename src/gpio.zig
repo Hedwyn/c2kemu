@@ -20,15 +20,13 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
-const memory = @import("memory.zig");
 const trace = @import("trace.zig");
 
-/// Ports A to H, 32 pins each.
+/// Ports A to H, 32 pins each. Devices may implement a subset (`Gpio.ports`).
 pub const port_count = 8;
 
 /// The control (GPIOCTRL), data (GPIODATA) and data read (GPIODATAREAD) frames
 /// are attached as a single device, with nothing else in between.
-pub const base: memory.Address = 0x007C00;
 pub const ctrl_offset: mmio.Offset = 0x000;
 pub const data_offset: mmio.Offset = 0x300;
 pub const data_read_offset: mmio.Offset = 0x380;
@@ -64,18 +62,38 @@ pub const Gpio = struct {
     latch: [port_count]u32 = @splat(0),
     /// Pin levels, as read back from GPxDAT and GPxDAT_R.
     level: [port_count]u32 = @splat(0),
-    /// Bus pin changes are published on, and the signal of GPIO0. Pins have
-    /// consecutive signal ids.
+    /// Ports present on the device, bit n for port n (A = bit 0). Absent ports
+    /// ignore writes and read 0; their pins are not signals.
+    ports: u8 = 0xFF,
+    /// Bus pin changes are published on.
     trace: ?*trace.Bus = null,
-    first_signal: trace.SignalId = 0,
+    /// Signal of pin 0 of each present port; the 32 pins of a port have
+    /// consecutive signal ids.
+    port_signals: [port_count]trace.SignalId = @splat(0),
 
-    /// Registers the pins as signals of `bus` and publishes their changes there.
+    /// Registers the pins of the present ports as signals of `bus` and
+    /// publishes their changes there.
     pub fn connect(self: *Gpio, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
-        for (pin_names, 0..) |name, pin| {
-            const id = try bus.register(gpa, .{ .scope = "gpio", .name = name, .initial = @intFromBool(self.pinLevel(@intCast(pin))) });
-            if (pin == 0) self.first_signal = id;
+        for (0..port_count) |port| {
+            if (!self.hasPort(port)) continue;
+            for (0..32) |bit| {
+                const pin = port * 32 + bit;
+                const id = try bus.register(gpa, .{ .scope = "gpio", .name = pin_names[pin], .initial = @intFromBool(self.pinLevel(@intCast(pin))) });
+                if (bit == 0) self.port_signals[port] = id;
+            }
         }
         self.trace = bus;
+    }
+
+    /// Signal of GPIO `pin`, null when its port is absent.
+    pub fn pinSignal(self: *const Gpio, pin: u8) ?trace.SignalId {
+        const port = pin / 32;
+        if (!self.hasPort(port)) return null;
+        return self.port_signals[port] + pin % 32;
+    }
+
+    fn hasPort(self: *const Gpio, port: usize) bool {
+        return self.ports >> @intCast(port) & 1 != 0;
     }
 
     pub fn read(self: *Gpio, offset: mmio.Offset, width: mmio.Width) u32 {
@@ -133,7 +151,7 @@ pub const Gpio = struct {
 
     fn writeWord(self: *Gpio, offset: mmio.Offset, value: u16) void {
         if (offset < data_offset) {
-            if (offset >= self.ctrl.len) return;
+            if (offset >= self.ctrl.len or !self.hasPort(offset / port_words_ctrl)) return;
             self.ctrl[offset] = value;
             self.update(offset / port_words_ctrl);
         } else if (offset < data_read_offset) {
@@ -149,6 +167,7 @@ pub const Gpio = struct {
     fn writeData(self: *Gpio, rel: mmio.Offset, value: u32, lanes: u32) void {
         if (rel >= port_words_data * port_count) return;
         const port = rel / port_words_data;
+        if (!self.hasPort(port)) return;
         const bits = value & lanes;
         const latch = &self.latch[port];
         switch (rel % port_words_data) {
@@ -189,8 +208,7 @@ pub const Gpio = struct {
         const bus = self.trace orelse return;
         while (changed != 0) : (changed &= changed - 1) {
             const bit: u5 = @intCast(@ctz(changed));
-            const pin: trace.SignalId = @intCast(port * 32 + bit);
-            bus.publish(self.first_signal + pin, level >> bit & 1);
+            bus.publish(self.port_signals[port] + bit, level >> bit & 1);
         }
     }
 
@@ -236,7 +254,7 @@ const Bench = struct {
         try testing.expectEqual(expected.len, actual.len);
         for (expected, actual) |e, ev| {
             try testing.expectEqual(e[0], ev.cycle);
-            try testing.expectEqual(e[1], ev.signal - self.gpio.first_signal);
+            try testing.expectEqual(self.gpio.pinSignal(e[1]).?, ev.signal);
             try testing.expectEqual(e[2], ev.value);
         }
     }
@@ -302,4 +320,25 @@ test "ports are independent" {
     try testing.expect(gpio.pinLevel(40));
     try testing.expectEqual(0, gpio.read(gpadat, .w32));
     try testing.expectEqual(0x100, gpio.read(data_read_offset + port_words_data_read, .w32));
+}
+
+test "absent ports ignore writes and have no signals" {
+    var bench: Bench = .{ .gpio = .{ .ports = 0b1000_0001 } };
+    try bench.init();
+    defer bench.deinit();
+    const gpio = &bench.gpio;
+    // Port A, then port H: consecutive signals.
+    try testing.expectEqual(gpio.pinSignal(31).? + 1, gpio.pinSignal(224).?);
+    try testing.expectEqual(null, gpio.pinSignal(40));
+    try testing.expectEqual(64, bench.bus.signals.items.len);
+    // GPIO40: port B, absent.
+    gpio.write(ctrl_offset + port_words_ctrl + ctrl_dir, 0x100, .w32);
+    gpio.write(data_offset + port_words_data + data_set, 0x100, .w32);
+    try testing.expect(!gpio.pinLevel(40));
+    try testing.expectEqual(0, gpio.read(ctrl_offset + port_words_ctrl + ctrl_dir, .w32));
+    // GPIO224: port H, present.
+    gpio.write(ctrl_offset + 7 * port_words_ctrl + ctrl_dir, 0x1, .w32);
+    gpio.write(data_offset + 7 * port_words_data + data_set, 0x1, .w32);
+    try testing.expect(gpio.pinLevel(224));
+    try bench.expectEvents(&.{.{ 0, 224, 1 }});
 }

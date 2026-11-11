@@ -32,7 +32,7 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | Option | Value | Default | Description |
 |---|---|---|---|
 | `--board` | file | LAUNCHXL-F28P65X, no external part | [board file](board-file.md) |
-| `--can` | `<module>:<interface>[,...]` | none | bridges MCAN modules (`MCANA`, `MCANB`) to host SocketCAN interfaces |
+| `--can` | `<module>:<interface>[,...]` | none | bridges MCAN modules of the device (F28P65x: `MCANA`, `MCANB`) to host SocketCAN interfaces |
 | `--list_plugins` | flag | | lists the plugins compiled in and exits |
 
 ## Real time

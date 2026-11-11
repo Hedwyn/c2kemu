@@ -57,7 +57,7 @@ One part on a virtual bus. Repeatable.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bus` | string | required | `"i2c.I2CA"`, `"i2c.I2CB"` |
+| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`) |
 | `model` | string | required | name of a plugin compiled into the emulator (`--list_plugins`) |
 | `role` | string | `"target"` | `"target"`: answers at `address`. `"tap"`: observes the bus |
 | `address` | integer | | targets only: 7-bit I2C address |

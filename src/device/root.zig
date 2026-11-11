@@ -1,10 +1,10 @@
 //! Emulated devices: what differs from one C2000 part to another outside the
 //! CPU core, gathered in one descriptor per device (memory map, flash geometry,
-//! flash entry point, default board preset).
+//! flash entry point, peripheral instances, default board preset).
 //!
 //! The device is selected once at start (board file `device` key) and its
-//! descriptor handed to the parts built from it: memory, loader, Flash API
-//! model.
+//! descriptor handed to the parts built from it: memory, loader, peripherals,
+//! board buses, Flash API model.
 //!
 //! @date: 11.11.2026
 //! @author: Baptiste Pestourie
@@ -49,6 +49,90 @@ pub const FlashGeometry = struct {
     }
 };
 
+/// On-chip module instance: name in board files and on the command line
+/// (`I2CA`, `MCANA`), signal scope (`mcana`) and register frame base.
+pub const Instance = struct {
+    name: []const u8,
+    scope: []const u8,
+    base: Address,
+};
+
+/// Instance `name` at `base`; its signal scope is `name` in lower case.
+pub fn instance(comptime name: []const u8, base: Address) Instance {
+    const scope = comptime blk: {
+        var lower: [name.len]u8 = undefined;
+        _ = std.ascii.lowerString(&lower, name);
+        const final = lower;
+        break :blk &final;
+    };
+    return .{ .name = name, .scope = scope, .base = base };
+}
+
+/// Peripheral instances emulated on the device, with their register frame
+/// bases. Modules absent from a list are absent from the device; their frames
+/// stay plain storage (or unmapped) as in the memory map.
+pub const PeripheralSet = struct {
+    /// CPU timers 0, 1 and 2, present on every C28x device.
+    cpu_timers: [3]Address,
+    dccs: []const Address,
+    i2c: []const Instance,
+    mcan: []const Instance,
+    /// DCAN modules (initialization stub only).
+    dcan: []const Instance,
+    gpio: Gpio,
+    flash_ctrl: Address,
+    flash_ecc: Address,
+    /// FLASHCTLSEM, on multi-core devices only.
+    flash_semaphore: ?Address,
+
+    /// Instance capacities of `Peripherals`.
+    pub const max_dccs = 3;
+    pub const max_i2c = 2;
+    pub const max_mcan = 2;
+    pub const max_dcan = 2;
+
+    pub const Gpio = struct {
+        /// Control frame (GPIOCTRL); the data frames follow at fixed offsets.
+        base: Address,
+        /// Ports present, bit n for port n (A = bit 0).
+        ports: u8,
+    };
+
+    /// Comptime checks: instance counts within capacity, names unique per kind.
+    pub fn assertValid(comptime self: PeripheralSet) void {
+        std.debug.assert(self.dccs.len <= max_dccs);
+        std.debug.assert(self.i2c.len <= max_i2c);
+        std.debug.assert(self.mcan.len <= max_mcan);
+        std.debug.assert(self.dcan.len <= max_dcan);
+        // Board files name buses `can.<name>` for MCAN and DCAN alike.
+        inline for (.{ self.i2c, self.mcan ++ self.dcan }) |list| {
+            for (list, 0..) |a, i| for (list[0..i]) |b| std.debug.assert(!std.mem.eql(u8, a.name, b.name));
+        }
+    }
+};
+
+/// Instance of `list` named `name`, ignoring case.
+pub fn findInstance(list: []const Instance, name: []const u8) ?usize {
+    for (list, 0..) |entry, i| {
+        if (std.ascii.eqlIgnoreCase(entry.name, name)) return i;
+    }
+    return null;
+}
+
+/// Instance names of a list, `<prefix><name>` comma-separated, for diagnostics.
+pub const InstanceList = struct {
+    instances: []const Instance,
+    prefix: []const u8 = "",
+
+    pub fn format(self: InstanceList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.instances.len == 0) return writer.writeAll("none");
+        for (self.instances, 0..) |entry, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writer.print("{s}{s}", .{ self.prefix, entry.name });
+        }
+    }
+};
+
 pub const Device = struct {
     /// Name used in board files (`device = "F28P65x"`) and reports.
     name: []const u8,
@@ -57,12 +141,17 @@ pub const Device = struct {
     flash: FlashGeometry,
     /// Where the boot ROM branches to in "boot to flash" mode.
     flash_entry: Address,
+    peripherals: PeripheralSet,
     /// Board preset (`board.presets`) applied when no board file is given.
     default_preset: []const u8,
 };
 
 /// Devices selectable by name.
 pub const all = [_]*const Device{&f28p65x};
+
+comptime {
+    for (all) |device| device.peripherals.assertValid();
+}
 
 /// Device used when the board file does not name one.
 pub const default: *const Device = &f28p65x;
@@ -86,6 +175,14 @@ pub const NameList = struct {
 };
 
 const testing = std.testing;
+
+test "instance scope is its name in lower case" {
+    const mcan = instance("MCANA", 0x059000);
+    try testing.expectEqualStrings("MCANA", mcan.name);
+    try testing.expectEqualStrings("mcana", mcan.scope);
+    try testing.expectEqual(1, findInstance(f28p65x.peripherals.mcan, "mcanb"));
+    try testing.expectEqual(null, findInstance(f28p65x.peripherals.mcan, "MCANC"));
+}
 
 test "lookup by name" {
     try testing.expectEqual(&f28p65x, byName("F28P65x").?);

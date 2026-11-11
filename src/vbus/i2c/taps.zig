@@ -124,13 +124,14 @@ pub const SignalTap = struct {
     address: i2c.Address = 0,
     byte: u8 = 0,
 
-    /// Registers the signals of bus `bus_name` on `trace_bus`.
-    pub fn connect(gpa: std.mem.Allocator, trace_bus: *trace.Bus, comptime bus_name: []const u8) !SignalTap {
+    /// Registers the signals of bus `bus_name` on `trace_bus`. Their names
+    /// are allocated from `arena`, which must outlive `trace_bus`.
+    pub fn connect(arena: std.mem.Allocator, trace_bus: *trace.Bus, bus_name: []const u8) !SignalTap {
         return .{
             .trace_bus = trace_bus,
-            .busy_signal = try trace_bus.register(gpa, .{ .scope = "i2c", .name = bus_name ++ "_busy" }),
-            .address_signal = try trace_bus.register(gpa, .{ .scope = "i2c", .name = bus_name ++ "_address", .width = 7 }),
-            .byte_signal = try trace_bus.register(gpa, .{ .scope = "i2c", .name = bus_name ++ "_byte", .width = 8 }),
+            .busy_signal = try trace_bus.register(arena, .{ .scope = "i2c", .name = try std.fmt.allocPrint(arena, "{s}_busy", .{bus_name}) }),
+            .address_signal = try trace_bus.register(arena, .{ .scope = "i2c", .name = try std.fmt.allocPrint(arena, "{s}_address", .{bus_name}), .width = 7 }),
+            .byte_signal = try trace_bus.register(arena, .{ .scope = "i2c", .name = try std.fmt.allocPrint(arena, "{s}_byte", .{bus_name}), .width = 8 }),
         };
     }
 
@@ -240,13 +241,15 @@ test "log tap: pending transaction written at the end of the run" {
 test "signal tap: busy, address and byte on the trace bus, stamped with the bus call time" {
     var cycles: u64 = 0;
     var time: timebase.TimeBase = .init(&cycles, 100_000_000);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var trace_bus: trace.Bus = .init(&time);
-    defer trace_bus.deinit(testing.allocator);
-    var signals: SignalTap = try .connect(testing.allocator, &trace_bus, "I2CA");
+    var signals: SignalTap = try .connect(arena, &trace_bus, "I2CA");
     var buffer: [16]trace.Event = undefined;
     var ring: trace.Ring = .init(&buffer);
-    try trace_bus.subscribe(testing.allocator, .{ .ring = &ring });
-    try trace_bus.begin(testing.allocator);
+    try trace_bus.subscribe(arena, .{ .ring = &ring });
+    try trace_bus.begin(arena);
     try testing.expectEqualStrings("I2CA_busy", trace_bus.signals.items[signals.busy_signal].name);
 
     var bus: i2c.Bus = .init("I2CA");

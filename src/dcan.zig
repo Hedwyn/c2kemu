@@ -16,9 +16,7 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
-const memory = @import("memory.zig");
 
-pub const base_cana: memory.Address = 0x048000;
 /// Register frame, IF3 registers included.
 pub const frame_words = 0x200;
 

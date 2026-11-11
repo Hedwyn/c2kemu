@@ -52,9 +52,9 @@ fn runFirmware(loaded: *board.Board) !Outcome {
     var mem = try emu.memory.Memory.init(testing.allocator, emu.device.f28p65x.regions);
     defer mem.deinit(testing.allocator);
     var periph: emu.peripherals.Peripherals = .{};
-    try periph.attach(&mem, testing.allocator);
+    try periph.attach(&mem, testing.allocator, &emu.device.f28p65x.peripherals);
     periph.clocks.xtal_hz = loaded.xtal_hz;
-    periph.i2ca.bus = loaded.i2cBus("I2CA");
+    periph.i2cByName("I2CA").?.bus = loaded.i2cBus("I2CA");
 
     var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.f28p65x.flash_entry));
     _ = try emu.loader.load(&mem, &elf);

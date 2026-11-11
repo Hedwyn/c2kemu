@@ -17,12 +17,6 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
-const memory = @import("memory.zig");
-
-pub const ctrl_base: memory.Address = 0x05F800;
-pub const ecc_base: memory.Address = 0x05FB00;
-/// FLASHCTLSEM, in the IPC_CPUXTOCPUX frame (0x5CE00).
-pub const semaphore_base: memory.Address = 0x05CE24;
 
 pub const frdcntl_rwait = 0xF00;
 pub const frd_intf_ctrl_prefetch_en = 0x1;

@@ -378,7 +378,7 @@ const RtsMath = struct {
         self.mem = try .init(arena, test_device.regions);
         const periph = try arena.create(Peripherals);
         periph.* = .{};
-        try periph.attach(&self.mem, arena);
+        try periph.attach(&self.mem, arena, &test_device.peripherals);
         self.cpu = .init(&self.mem, try loader.load(&self.mem, &self.elf));
         self.results = @intCast(self.elf.findSymbol("rts_results").?.value);
     }

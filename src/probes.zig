@@ -115,7 +115,7 @@ test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPI
     var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, testing.allocator);
+    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
@@ -133,7 +133,7 @@ test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPI
     try bus.subscribe(testing.allocator, .{ .ring = &ring, .patterns = &.{ "GPIO12", "sysclk_hz", "marker.*", "cpu.*" } });
     try bus.begin(testing.allocator);
 
-    const gpio12 = periph.gpio.first_signal + 12;
+    const gpio12 = periph.gpio.pinSignal(12).?;
     for (0..3) |_| {
         try testing.expectEqual(.none, try markers.run(&cpu, cpu.cycles + 1_000_000, toggle));
         try testing.expectEqual(.none, try markers.run(&cpu, cpu.cycles + 1_000, delay));

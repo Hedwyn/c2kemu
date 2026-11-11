@@ -85,7 +85,7 @@ fn runImage(arena: Allocator, io: Io, path: []const u8, cycles: u64) !Result {
     var elf = try emu.elf.Elf.parse(arena, bytes);
     var mem = try emu.memory.Memory.init(arena, emu.device.default.regions);
     var periph: emu.peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &emu.device.default.peripherals);
     _ = try emu.loader.load(&mem, &elf);
 
     var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.default.flash_entry));

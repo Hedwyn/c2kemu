@@ -201,12 +201,11 @@ pub fn main(init: std.process.Init) !void {
     const device = if (board) |b| b.device else emu.device.default;
     var mem = try emu.memory.Memory.init(arena, device.regions);
     var periph: emu.peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &device.peripherals);
     periph.clocks.xtal_hz = emu.board.presetByName(device.default_preset).?.xtal_hz;
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
-        periph.i2ca.bus = b.i2cBus("I2CA");
-        periph.i2cb.bus = b.i2cBus("I2CB");
+        for (periph.i2cs(), b.i2c_buses) |*controller, *bus| controller.bus = bus;
     }
     var bridges: std.ArrayList(*CanBridge) = .empty;
     defer for (bridges.items) |bridge| bridge.socket.close();
@@ -214,14 +213,17 @@ pub fn main(init: std.process.Init) !void {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
             const bridge = openCanBridge(io, out, arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
-                try out.print("--can {s}: {s}\n", .{ spec, switch (err) {
-                    error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
-                    error.UnknownModule => "unknown module, expected MCANA or MCANB",
-                    error.ModuleInUse => "module already bridged",
-                    error.InterfaceNotFound => "no such interface",
-                    error.InterfaceDown => "interface down (ip link set <interface> up)",
-                    else => @errorName(err),
-                } });
+                try out.print("--can {s}: ", .{spec});
+                switch (err) {
+                    error.UnknownModule => try out.print("unknown module (MCAN modules: {f})\n", .{emu.device.InstanceList{ .instances = device.peripherals.mcan }}),
+                    else => try out.print("{s}\n", .{switch (err) {
+                        error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
+                        error.ModuleInUse => "module already bridged",
+                        error.InterfaceNotFound => "no such interface",
+                        error.InterfaceDown => "interface down (ip link set <interface> up)",
+                        else => @errorName(err),
+                    }}),
+                }
                 try out.flush();
                 return;
             };
@@ -354,17 +356,19 @@ pub fn main(init: std.process.Init) !void {
     var bus_logs: std.ArrayList(*LogTap) = .empty;
     if (params.options.log_bus) |text| {
         const patterns = try emu.data_backends.parsePatterns(arena, text);
-        if (board) |b| for (emu.board.i2c_bus_names) |name| {
+        if (board) |b| for (b.i2c_buses) |*bus| {
             const selected = for (patterns) |pattern| {
-                if (emu.trace.matches(pattern, .{ .scope = "i2c", .name = name })) break true;
+                if (emu.trace.matches(pattern, .{ .scope = "i2c", .name = bus.name })) break true;
             } else false;
             if (!selected) continue;
             const log = try arena.create(LogTap);
-            log.* = .init(arena, run_out, try std.fmt.allocPrint(arena, "i2c.{s}", .{name}));
-            try b.attachI2cTap(name, .of(LogTap, log));
+            log.* = .init(arena, run_out, try std.fmt.allocPrint(arena, "i2c.{s}", .{bus.name}));
+            try b.attachI2cTap(bus.name, .of(LogTap, log));
             try bus_logs.append(arena, log);
         };
-        if (bus_logs.items.len == 0) try out.print("\n--log_bus {s}: no board bus matches\n", .{text});
+        if (bus_logs.items.len == 0) {
+            try out.print("\n--log_bus {s}: no board bus matches (buses: {f})\n", .{ text, emu.board.BusList{ .device = device } });
+        }
     }
 
     try out.print("\nrun:\n", .{});
@@ -389,11 +393,11 @@ pub fn main(init: std.process.Init) !void {
     }
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
-    if (board) |b| inline for (emu.board.i2c_bus_names) |name| {
+    if (board) |b| for (b.i2c_buses) |*i2c_bus| {
         const SignalTap = emu.vbus.i2c_taps.SignalTap;
         const signals = try arena.create(SignalTap);
-        signals.* = try .connect(arena, &bus, name);
-        try b.attachI2cTap(name, .of(SignalTap, signals));
+        signals.* = try .connect(arena, &bus, i2c_bus.name);
+        try b.attachI2cTap(i2c_bus.name, .of(SignalTap, signals));
     };
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(run_out, bus.signals.items, &log_buffer);
@@ -690,21 +694,17 @@ fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
     if (interface.len == 0) return error.InvalidSpec;
-    const controller = if (std.ascii.eqlIgnoreCase(module, "MCANA"))
-        &periph.mcana
-    else if (std.ascii.eqlIgnoreCase(module, "MCANB"))
-        &periph.mcanb
-    else
-        return error.UnknownModule;
+    const index = emu.device.findInstance(periph.set.mcan, module) orelse return error.UnknownModule;
+    const controller = &periph.mcans()[index];
     if (controller.bus != null) return error.ModuleInUse;
-    const bus_name = if (controller.instance == .a) "MCANA" else "MCANB";
+    const bus_name = periph.set.mcan[index].name;
     const bridge = try arena.create(CanBridge);
     bridge.* = .{
         .bus = .init(bus_name, .{}),
         .interface = interface,
         .socket = try .open(interface, timestamps),
         .node = undefined,
-        .lag_log = .{ .io = io, .out = out, .name = if (controller.instance == .a) "can MCANA" else "can MCANB" },
+        .lag_log = .{ .io = io, .out = out, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
     };
     bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));
     try controller.attachBus(arena, &bridge.bus);

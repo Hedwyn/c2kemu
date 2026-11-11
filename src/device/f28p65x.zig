@@ -1,13 +1,17 @@
-//! F28P65x CPU1 (TMS320F28P65x): memory map and flash layout.
+//! F28P65x CPU1 (TMS320F28P65x): memory map, flash layout and peripheral
+//! instances.
 //!
 //! @date: 11.11.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const memory = @import("../memory.zig");
-const Device = @import("root.zig").Device;
+const Device = device_mod.Device;
+
+const device_mod = @import("root.zig");
 
 const r = memory.mapRegion;
+const instance = device_mod.instance;
 
 pub const device: Device = .{
     .name = "F28P65x",
@@ -16,6 +20,19 @@ pub const device: Device = .{
     .flash = .{ .start = 0x080000, .bank_count = 5, .sectors_per_bank = 128, .sector_words = 0x400 },
     // Start of flash bank 0.
     .flash_entry = 0x080000,
+    .peripherals = .{
+        .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
+        .dccs = &.{ 0x05E700, 0x05E740, 0x05E780 },
+        .i2c = &.{ instance("I2CA", 0x007300), instance("I2CB", 0x007340) },
+        .mcan = &.{ instance("MCANA", 0x059000), instance("MCANB", 0x05B000) },
+        .dcan = &.{instance("CANA", 0x048000)},
+        // Ports A to H.
+        .gpio = .{ .base = 0x007C00, .ports = 0xFF },
+        .flash_ctrl = 0x05F800,
+        .flash_ecc = 0x05FB00,
+        // In the IPC_CPUXTOCPUX frame (0x5CE00).
+        .flash_semaphore = 0x05CE24,
+    },
     .default_preset = "LAUNCHXL-F28P65X",
 };
 

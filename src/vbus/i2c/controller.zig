@@ -48,8 +48,6 @@ const memory = @import("../../memory.zig");
 const clk = @import("../../clocks.zig");
 const i2c = @import("bus.zig");
 
-pub const base_i2ca: memory.Address = 0x007300;
-pub const base_i2cb: memory.Address = 0x007340;
 pub const frame_words = 0x40;
 
 pub const mdr_irs = 0x20;
@@ -922,12 +920,12 @@ test "i2c_eeprom: driverlib page write, ack polling and read-back against a test
     var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, testing.allocator);
+    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
     var bus: i2c.Bus = .init("I2CA");
     defer bus.deinit(testing.allocator);
     var eeprom: TestEeprom = .{};
     try bus.attach(0x50, .of(TestEeprom, &eeprom));
-    periph.i2ca.bus = &bus;
+    periph.i2cByName("I2CA").?.bus = &bus;
 
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     _ = try loader.load(&mem, &elf);

@@ -158,13 +158,13 @@ test "flash programmed by flash_program is there in a second run, along with an 
         var image = try loader.Image.parse(arena, "flash_program.out", @embedFile("flash_program_elf"), null);
         var mem = try Memory.init(arena, test_device.regions);
         var periph: Peripherals = .{};
-        try periph.attach(&mem, arena);
+        try periph.attach(&mem, arena, &test_device.peripherals);
         try image.load(&mem);
         var cpu = Cpu.init(&mem, try image.entryPoint(.auto, test_device.flash_entry));
         cpu.reset_controller = &periph.reset_controller;
         var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
         periph.clocks.time_base = &time;
-        var model: flash_api.Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+        var model: flash_api.Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = periph.flashSemaphore() };
         var table: hooks.Table = .{};
         const specs = model.specs();
         try table.addSymbols(arena, &image.elf.?, &specs);

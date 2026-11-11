@@ -27,6 +27,8 @@
 //! params = { part = "24AA256UID", file = "eeprom.bin" }
 //! ```
 //!
+//! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
+//! `can.<name>` for its CAN modules (not emulated yet as board buses).
 //! Unknown keys, buses, models and model parameters are rejected. The same model
 //! can be instantiated any number of times. The board owns the virtual buses and
 //! the model instances; pin aliases are meant to be added as a `[pins]` table.
@@ -70,12 +72,6 @@ pub fn presetByName(name: []const u8) ?*const Preset {
     return null;
 }
 
-/// I2C buses of the device, by board file name (`i2c.<name>`).
-pub const i2c_bus_names = [_][]const u8{ "I2CA", "I2CB" };
-
-/// Buses of the device that participants cannot be placed on yet.
-const unsupported_buses = [_][]const u8{"can.MCANA"};
-
 /// Reset applied by the board at a given emulated time.
 pub const ResetStimulus = struct {
     at_ps: u64,
@@ -90,7 +86,8 @@ pub const Board = struct {
     xtal_hz: u64,
     /// By time.
     resets: []const ResetStimulus,
-    i2c_buses: [i2c_bus_names.len]i2c.Bus,
+    /// One per I2C module of the device, in the device's order.
+    i2c_buses: []i2c.Bus,
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -110,10 +107,9 @@ pub const Board = struct {
             .device = device_mod.default,
             .xtal_hz = 0,
             .resets = &.{},
-            .i2c_buses = undefined,
+            .i2c_buses = &.{},
         };
         errdefer self.destroy();
-        for (&self.i2c_buses, i2c_bus_names) |*bus, name| bus.* = .init(name);
         try self.build(source, registry, diag);
         return self;
     }
@@ -131,8 +127,8 @@ pub const Board = struct {
 
     /// I2C bus by name (`I2CA`).
     pub fn i2cBus(self: *Board, name: []const u8) ?*i2c.Bus {
-        for (&self.i2c_buses, i2c_bus_names) |*bus, bus_name| {
-            if (std.mem.eql(u8, bus_name, name)) return bus;
+        for (self.i2c_buses) |*bus| {
+            if (std.mem.eql(u8, bus.name, name)) return bus;
         }
         return null;
     }
@@ -147,7 +143,7 @@ pub const Board = struct {
     /// have been tried.
     pub fn persist(self: *const Board) anyerror!void {
         var first_err: ?anyerror = null;
-        for (&self.i2c_buses) |*bus| bus.persist() catch |err| {
+        for (self.i2c_buses) |*bus| bus.persist() catch |err| {
             first_err = first_err orelse err;
         };
         if (first_err) |err| return err;
@@ -165,6 +161,9 @@ pub const Board = struct {
             self.device = device_mod.byName(name) orelse
                 return diag.fail(root.table.find("device").?.line, "unknown device '{s}' (devices: {f})", .{ name, device_mod.NameList{} });
         }
+        const instances = self.device.peripherals.i2c;
+        self.i2c_buses = try arena.alloc(i2c.Bus, instances.len);
+        for (self.i2c_buses, instances) |*bus, entry| bus.* = .init(entry.name);
         var xtal_hz: ?u64 = null;
         if (try root.string("preset")) |name| {
             const preset = presetByName(name) orelse return diag.fail(root.table.find("preset").?.line, "unknown preset '{s}' (presets: {f})", .{ name, PresetList{} });
@@ -223,10 +222,8 @@ pub const Board = struct {
         const bus_line = table.find("bus").?.line;
         const bus = if (std.mem.startsWith(u8, bus_name, "i2c.")) self.i2cBus(bus_name["i2c.".len..]) else null;
         const i2c_bus = bus orelse {
-            for (unsupported_buses) |name| {
-                if (std.mem.eql(u8, name, bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
-            }
-            return diag.fail(bus_line, "unknown bus '{s}' (buses: {f})", .{ bus_name, BusList{} });
+            if (self.isCanBus(bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
+            return diag.fail(bus_line, "unknown bus '{s}' (buses: {f})", .{ bus_name, BusList{ .device = self.device } });
         };
 
         const model = registry.find(model_name) orelse return diag.fail(
@@ -258,6 +255,16 @@ pub const Board = struct {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for an I2C bus (target, tap)", .{role_name});
         }
         self.participant_count += 1;
+    }
+
+    /// Whether `bus_name` is `can.<name>` of a CAN module of the device.
+    fn isCanBus(self: *const Board, bus_name: []const u8) bool {
+        if (!std.mem.startsWith(u8, bus_name, "can.")) return false;
+        const name = bus_name["can.".len..];
+        inline for (.{ self.device.peripherals.mcan, self.device.peripherals.dcan }) |list| {
+            for (list) |entry| if (std.mem.eql(u8, entry.name, name)) return true;
+        }
+        return false;
     }
 
     /// Builds a model instance; its parameters must all be read.
@@ -316,12 +323,12 @@ const PresetList = struct {
     }
 };
 
-const BusList = struct {
-    pub fn format(_: BusList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (i2c_bus_names, 0..) |name, i| {
-            if (i != 0) try writer.writeAll(", ");
-            try writer.print("i2c.{s}", .{name});
-        }
+/// Board file names of the device's buses (`i2c.I2CA, i2c.I2CB`).
+pub const BusList = struct {
+    device: *const device_mod.Device,
+
+    pub fn format(self: BusList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{f}", .{device_mod.InstanceList{ .instances = self.device.peripherals.i2c, .prefix = "i2c." }});
     }
 };
 

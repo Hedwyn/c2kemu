@@ -25,13 +25,9 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
-const memory = @import("memory.zig");
 const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
 
-pub const base_timer0: memory.Address = 0x000C00;
-pub const base_timer1: memory.Address = 0x000C08;
-pub const base_timer2: memory.Address = 0x000C10;
 pub const frame_words = CpuTimer.Regs.len;
 
 pub const tcr_tss = 0x10;

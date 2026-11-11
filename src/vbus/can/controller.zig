@@ -50,8 +50,6 @@ const can = @import("bus.zig");
 
 const Frame = can.Frame;
 
-pub const base_mcana: memory.Address = 0x059000;
-pub const base_mcanb: memory.Address = 0x05B000;
 /// Message RAM, MCANSS, M_CAN core and ECC aggregator, up to the next frame
 /// (IPC_CPUXTOCPUX at 0x5CE00 after MCANB).
 pub const frame_words = 0x1E00;
@@ -1576,7 +1574,7 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     var elf = try elf_mod.Elf.parse(arena, @embedFile("mcan_echo_elf"));
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
@@ -1609,7 +1607,7 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     var bus: can.Bus = .init("MCANA", .{});
     bus.time_base = &time;
     _ = try bus.attach(arena, .of(scripted.ScriptedNode, &node));
-    try periph.mcana.attachBus(arena, &bus);
+    try periph.mcans()[0].attachBus(arena, &bus);
     var tap: StartTap = .{};
     try bus.attachTap(arena, .of(StartTap, &tap));
 
@@ -1620,8 +1618,8 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
         try testing.expect(cpu.cycles < 10_000_000);
     }
     // 500 kbit/s from SYSCLK / 5 = 40 MHz.
-    try testing.expectEqual(40_000_000, periph.mcana.clockHz());
-    try testing.expectEqual(2_000_000, periph.mcana.bitTimePs());
+    try testing.expectEqual(40_000_000, periph.mcans()[0].clockHz());
+    try testing.expectEqual(2_000_000, periph.mcans()[0].bitTimePs());
 
     // Every accepted frame echoed once, with the same data, after its own end.
     try testing.expectEqual(accepted.len, node.received.items.len);
@@ -1649,8 +1647,8 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "busOffCount")));
     try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "txErrCount")));
     // TX FIFO drained.
-    try testing.expectEqual(8, periph.mcana.txFifoFree());
-    try testing.expectEqual(0, periph.mcana.regs.get("TXBRP"));
+    try testing.expectEqual(8, periph.mcans()[0].txFifoFree());
+    try testing.expectEqual(0, periph.mcans()[0].regs.get("TXBRP"));
 
     // Last received frame (MCAN_RxBufElement: id, rtr, xtd, esi, rxts, dlc,
     // ..., data): RXTS counts 15 bit times per tick from reset.

@@ -1,5 +1,6 @@
-//! Device models of the F28P65x CPU1 peripherals, and their attachment to the
-//! CPU1 address space. Peripherals without a model stay plain storage.
+//! Device models of the C28x peripherals, and their attachment to the CPU
+//! address space as listed by the device's peripheral set. Peripherals without
+//! a model stay plain storage.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -11,7 +12,7 @@ const memory = @import("memory.zig");
 const dcc = @import("dcc.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
-const cpu_timers = @import("cpu_timers.zig");
+const timers = @import("cpu_timers.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
 const reset = @import("reset.zig");
@@ -19,67 +20,84 @@ const i2c_controller = @import("vbus/i2c/controller.zig");
 const can_controller = @import("vbus/can/controller.zig");
 const dcan = @import("dcan.zig");
 const trace = @import("trace.zig");
+const device = @import("device/root.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
+
+const PeripheralSet = device.PeripheralSet;
+
+/// Signal scopes of CPU timers 0 to 2.
+const cpu_timer_scopes = [_][]const u8{ "cpu_timer0", "cpu_timer1", "cpu_timer2" };
 
 /// Devices are referenced by address once attached: a `Peripherals` must not
 /// move or be freed while its `Memory` is in use.
+///
+/// Instance arrays are sized for the largest set; only the instances of the
+/// attached set are valid (`dccs()`, `i2cs()`, `mcans()`, `dcans()`).
 pub const Peripherals = struct {
     clocks: clocks.Clocks = .{},
     gpio: gpio.Gpio = .{},
     flash_ctrl: flash.Ctrl = .{},
     flash_ecc: flash.Ecc = .{},
+    /// Attached only when the set has one, see `flashSemaphore`.
     flash_semaphore: flash.FlashSemaphore = .{},
     reset_controller: reset.Controller = .{},
-    // The watchdog, CPU timers and DCCs reference `clocks`, they are created by `attach`.
+    /// Set by `attach`.
+    set: *const PeripheralSet = undefined,
+    // The watchdog, CPU timers, DCCs and controllers reference `clocks`, they
+    // are created by `attach`.
     watchdog: watchdog.Watchdog = undefined,
-    cpu_timer0: cpu_timers.CpuTimer = undefined,
-    cpu_timer1: cpu_timers.CpuTimer = undefined,
-    cpu_timer2: cpu_timers.CpuTimer = undefined,
-    timer2_clock_ctl: cpu_timers.Timer2ClockCtl = undefined,
-    dcc0: dcc.Dcc = undefined,
-    dcc1: dcc.Dcc = undefined,
-    dcc2: dcc.Dcc = undefined,
+    cpu_timers: [3]timers.CpuTimer = undefined,
+    timer2_clock_ctl: timers.Timer2ClockCtl = undefined,
+    dcc_instances: [PeripheralSet.max_dccs]dcc.Dcc = undefined,
     /// Not connected to any bus until `bus` is set.
-    i2ca: i2c_controller.Controller = undefined,
-    i2cb: i2c_controller.Controller = undefined,
+    i2c_instances: [PeripheralSet.max_i2c]i2c_controller.Controller = undefined,
     /// Not connected to any bus until `attachBus`.
-    mcana: can_controller.Controller = undefined,
-    mcanb: can_controller.Controller = undefined,
-    /// Initialization stub only, never on a bus.
-    cana: dcan.Dcan = .{},
+    mcan_instances: [PeripheralSet.max_mcan]can_controller.Controller = undefined,
+    /// Initialization stubs only, never on a bus.
+    dcan_instances: [PeripheralSet.max_dcan]dcan.Dcan = undefined,
 
-    pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator) memory.AttachError!void {
+    pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator, set: *const PeripheralSet) memory.AttachError!void {
+        self.set = set;
+        self.gpio.ports = set.gpio.ports;
         self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
-        self.cpu_timer0 = .{ .clocks = &self.clocks };
-        self.cpu_timer1 = .{ .clocks = &self.clocks };
-        self.cpu_timer2 = .{ .clocks = &self.clocks, .clock_ctl = &self.timer2_clock_ctl };
-        self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timer2 };
-        self.reset_controller.timer2_clock_ctl = mmio.Device.of(cpu_timers.Timer2ClockCtl, &self.timer2_clock_ctl);
-        self.dcc0 = .{ .clocks = &self.clocks };
-        self.dcc1 = .{ .clocks = &self.clocks };
-        self.dcc2 = .{ .clocks = &self.clocks };
-        self.i2ca = .{ .clocks = &self.clocks };
-        self.i2cb = .{ .clocks = &self.clocks };
-        self.mcana = .{ .clocks = &self.clocks, .instance = .a };
-        self.mcanb = .{ .clocks = &self.clocks, .instance = .b };
+        self.cpu_timers = .{
+            .{ .clocks = &self.clocks },
+            .{ .clocks = &self.clocks },
+            .{ .clocks = &self.clocks, .clock_ctl = &self.timer2_clock_ctl },
+        };
+        self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timers[2] };
+        self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
+        for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks };
+        for (self.i2cs()) |*module| module.* = .{ .clocks = &self.clocks };
+        // The MCAN clock select fields (CLKSRCCTL2, AUXCLKDIVSEL) follow the
+        // instance order: MCANA, then MCANB.
+        for (self.mcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
+        for (self.dcans()) |*module| module.* = .{};
+
         try mem.attach(gpa, clocks.base, clocks.frame_words, mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
-        try mem.attach(gpa, cpu_timers.base_timer0, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer0));
-        try mem.attach(gpa, cpu_timers.base_timer1, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer1));
-        try mem.attach(gpa, cpu_timers.base_timer2, cpu_timers.frame_words, mmio.Device.of(cpu_timers.CpuTimer, &self.cpu_timer2));
-        try mem.attach(gpa, dcc.base_dcc0, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc0));
-        try mem.attach(gpa, dcc.base_dcc1, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc1));
-        try mem.attach(gpa, dcc.base_dcc2, dcc.frame_words, mmio.Device.of(dcc.Dcc, &self.dcc2));
-        try mem.attach(gpa, gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
-        try mem.attach(gpa, flash.ctrl_base, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
-        try mem.attach(gpa, flash.ecc_base, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
-        try mem.attach(gpa, flash.semaphore_base, flash.FlashSemaphore.frame_words, mmio.Device.of(flash.FlashSemaphore, &self.flash_semaphore));
+        for (&self.cpu_timers, set.cpu_timers) |*timer, base| {
+            try mem.attach(gpa, base, timers.frame_words, mmio.Device.of(timers.CpuTimer, timer));
+        }
+        for (self.dccs(), set.dccs) |*module, base| {
+            try mem.attach(gpa, base, dcc.frame_words, mmio.Device.of(dcc.Dcc, module));
+        }
+        try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
+        try mem.attach(gpa, set.flash_ctrl, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
+        try mem.attach(gpa, set.flash_ecc, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
+        if (set.flash_semaphore) |base| {
+            try mem.attach(gpa, base, flash.FlashSemaphore.frame_words, mmio.Device.of(flash.FlashSemaphore, &self.flash_semaphore));
+        }
         try mem.attach(gpa, reset.base, reset.frame_words, mmio.Device.of(reset.Controller, &self.reset_controller));
-        try mem.attach(gpa, i2c_controller.base_i2ca, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2ca));
-        try mem.attach(gpa, i2c_controller.base_i2cb, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, &self.i2cb));
-        try mem.attach(gpa, can_controller.base_mcana, can_controller.frame_words, mmio.Device.of(can_controller.Controller, &self.mcana));
-        try mem.attach(gpa, can_controller.base_mcanb, can_controller.frame_words, mmio.Device.of(can_controller.Controller, &self.mcanb));
-        try mem.attach(gpa, dcan.base_cana, dcan.frame_words, mmio.Device.of(dcan.Dcan, &self.cana));
+        for (self.i2cs(), set.i2c) |*module, entry| {
+            try mem.attach(gpa, entry.base, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, module));
+        }
+        for (self.mcans(), set.mcan) |*module, entry| {
+            try mem.attach(gpa, entry.base, can_controller.frame_words, mmio.Device.of(can_controller.Controller, module));
+        }
+        for (self.dcans(), set.dcan) |*module, entry| {
+            try mem.attach(gpa, entry.base, dcan.frame_words, mmio.Device.of(dcan.Dcan, module));
+        }
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
@@ -89,16 +107,44 @@ pub const Peripherals = struct {
         try self.gpio.connect(gpa, bus);
         try self.clocks.connect(gpa, bus);
         try self.watchdog.connect(gpa, bus);
-        try self.cpu_timer0.connect(gpa, bus, "cpu_timer0");
-        try self.cpu_timer1.connect(gpa, bus, "cpu_timer1");
-        try self.cpu_timer2.connect(gpa, bus, "cpu_timer2");
+        for (&self.cpu_timers, cpu_timer_scopes) |*timer, scope| try timer.connect(gpa, bus, scope);
         try self.reset_controller.connect(gpa, bus);
-        try self.mcana.connect(gpa, bus, "mcana");
-        try self.mcanb.connect(gpa, bus, "mcanb");
+        for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
+    }
+
+    pub fn dccs(self: *Peripherals) []dcc.Dcc {
+        return self.dcc_instances[0..self.set.dccs.len];
+    }
+
+    pub fn i2cs(self: *Peripherals) []i2c_controller.Controller {
+        return self.i2c_instances[0..self.set.i2c.len];
+    }
+
+    pub fn mcans(self: *Peripherals) []can_controller.Controller {
+        return self.mcan_instances[0..self.set.mcan.len];
+    }
+
+    pub fn dcans(self: *Peripherals) []dcan.Dcan {
+        return self.dcan_instances[0..self.set.dcan.len];
+    }
+
+    /// I2C controller named `name` (`I2CA`), ignoring case.
+    pub fn i2cByName(self: *Peripherals, name: []const u8) ?*i2c_controller.Controller {
+        return &self.i2cs()[device.findInstance(self.set.i2c, name) orelse return null];
+    }
+
+    /// MCAN controller named `name` (`MCANA`), ignoring case.
+    pub fn mcanByName(self: *Peripherals, name: []const u8) ?*can_controller.Controller {
+        return &self.mcans()[device.findInstance(self.set.mcan, name) orelse return null];
+    }
+
+    /// Flash pump semaphore, null on devices without one.
+    pub fn flashSemaphore(self: *Peripherals) ?*flash.FlashSemaphore {
+        return if (self.set.flash_semaphore != null) &self.flash_semaphore else null;
     }
 };
 
-const test_device = &@import("device/root.zig").f28p65x;
+const test_device = &device.f28p65x;
 
 test "led_blink: DCC0 status reads 0 after clearing its flags" {
     const t = std.testing;
@@ -111,7 +157,7 @@ test "led_blink: DCC0 status reads 0 after clearing its flags" {
     var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, t.allocator);
+    try periph.attach(&mem, t.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     // SysCtl_isPLLValid disables DCC0 right after DCC_clearErrorFlag and
@@ -119,7 +165,7 @@ test "led_blink: DCC0 status reads 0 after clearing its flags" {
     const stop: memory.Address = @intCast(elf.findSymbol("DCC_disableModule").?.value);
     try t.expectEqual(.none, try cpu.runUntil(stop, 1_000_000));
     try t.expectEqual(stop, cpu.pc);
-    try t.expectEqual(0, try mem.read16(dcc.base_dcc0 + dcc.Dcc.Regs.offsetOf("STATUS")));
+    try t.expectEqual(0, try mem.read16(test_device.peripherals.dccs[0] + dcc.Dcc.Regs.offsetOf("STATUS")));
 }
 
 test "led_blink: reaches its main loop at 200 MHz with the watchdog disabled" {
@@ -133,7 +179,7 @@ test "led_blink: reaches its main loop at 200 MHz with the watchdog disabled" {
     var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, t.allocator);
+    try periph.attach(&mem, t.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     // GPIO_togglePin is only called from the main loop. An ESTOP0 in
@@ -156,7 +202,7 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
     var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, t.allocator);
+    try periph.attach(&mem, t.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
@@ -171,7 +217,7 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
 
     const toggle: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
     const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
-    const gpadat = gpio.base + gpio.data_offset + gpio.data_dat;
+    const gpadat = test_device.peripherals.gpio.base + gpio.data_offset + gpio.data_dat;
     for (0..3) |i| {
         try t.expectEqual(.none, try cpu.runUntil(toggle, cpu.cycles + 1_000_000));
         try t.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 1_000));
@@ -183,7 +229,7 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
     }
     const events = ring.readable();
     for (events, 0..) |event, i| {
-        try t.expectEqual(periph.gpio.first_signal + 12, event.signal);
+        try t.expectEqual(periph.gpio.pinSignal(12).?, event.signal);
         try t.expectEqual(@intFromBool(i % 2 == 0), event.value);
         if (i > 0) try t.expect(event.cycle > events[i - 1].cycle);
     }
@@ -200,7 +246,7 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, t.allocator);
+    try periph.attach(&mem, t.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
@@ -243,7 +289,7 @@ test "flash_blink: boots from flash, copies its RAM functions, blinks like led_b
     var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_blink_elf"));
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     const entry = try loader.entryPoint(&elf, .auto, test_device.flash_entry);
     try t.expectEqual(test_device.flash_entry, entry);
@@ -289,7 +335,7 @@ test "flash_blink: boots from flash, copies its RAM functions, blinks like led_b
     try t.expectEqual(200_000_000, periph.clocks.sysclkHz());
 
     const events = ring.readable();
-    for (events) |event| try t.expectEqual(periph.gpio.first_signal + 12, event.signal);
+    for (events) |event| try t.expectEqual(periph.gpio.pinSignal(12).?, event.signal);
     // Loop overhead: 22 cycles at -O4 (GPIO_togglePin inlined), 46 for led_blink.
     try t.expectEqual(5 * half_period_counts + 22, events[2].cycle - events[1].cycle);
     // No CPU write hit flash.
@@ -303,7 +349,7 @@ test "device reset: RAM kept by a warm reset, cleared by POR, RESC shows the cau
     var mem = try memory.Memory.init(t.allocator, test_device.regions);
     defer mem.deinit(t.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, t.allocator);
+    try periph.attach(&mem, t.allocator, &test_device.peripherals);
     const ram: memory.Address = 0xB000;
     const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
     var cpu = Cpu.init(&mem, 0x8000);
@@ -350,7 +396,7 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
     var elf = try elf_mod.Elf.parse(arena, @embedFile("watchdog_reset_elf"));
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
@@ -426,7 +472,7 @@ test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
     var elf = try elf_mod.Elf.parse(arena, @embedFile("timer_poll_elf"));
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
@@ -446,7 +492,7 @@ test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
     }
     // Timer2: SYSCLK / 1, PRD = 199,999, 1 ms per overflow.
     try t.expectEqual(200_000_000, periph.clocks.sysclkHz());
-    try t.expectEqual(199_999, periph.cpu_timer2.regs.get("PRD"));
+    try t.expectEqual(199_999, periph.cpu_timers[2].regs.get("PRD"));
     const millis: memory.Address = @intCast(elf.findSymbol("millis").?.value);
     // Runs stop at most 1,000,000 cycles (5 ms) after the third toggle.
     const millis_value = try mem.read32(millis);
@@ -462,4 +508,41 @@ test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
     }
     // Period starts at the timer start, before the first toggle.
     try t.expect(events[1].time_ps > half_period_ps and events[1].time_ps < half_period_ps + 50 * 1_000_000_000);
+}
+
+test "reduced set: absent modules are not attached, have no instance and no signal" {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // F28P65x frames without I2CB, MCAN and the flash semaphore, GPIO ports A and B only.
+    var set = test_device.peripherals;
+    set.i2c = set.i2c[0..1];
+    set.mcan = &.{};
+    set.flash_semaphore = null;
+    set.gpio.ports = 0b11;
+
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &set);
+    try t.expectEqual(1, periph.i2cs().len);
+    try t.expect(periph.i2cByName("I2CA") != null);
+    try t.expectEqual(null, periph.i2cByName("I2CB"));
+    try t.expectEqual(null, periph.mcanByName("MCANA"));
+    try t.expectEqual(null, periph.flashSemaphore());
+    // Plain storage where the modules were: written values read back.
+    const full = &test_device.peripherals;
+    for ([_]memory.Address{ full.i2c[1].base, full.mcan[0].base, full.mcan[1].base, full.flash_semaphore.? }) |base| {
+        try mem.write16(base, 0x1234);
+        try t.expectEqual(0x1234, try mem.read16(base));
+    }
+
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    for (bus.signals.items) |signal| try t.expect(!std.mem.startsWith(u8, signal.scope, "mcan"));
+    try t.expectEqual(null, periph.gpio.pinSignal(64));
+    try t.expect(periph.gpio.pinSignal(63) != null);
 }

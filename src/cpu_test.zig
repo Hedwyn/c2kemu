@@ -251,7 +251,7 @@ test "rts_math results match the host computations" {
     var elf = try elf_mod.Elf.parse(arena, @embedFile("rts_math_elf"));
     var mem = try Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     // Results block: value[count] (32-bit), checksum, done (1 once filled).

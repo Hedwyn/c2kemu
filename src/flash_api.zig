@@ -16,8 +16,8 @@
 //! * the FSM stays busy for the datasheet's typical duration of the command;
 //!   the flash content changes when the command is issued (the device forbids
 //!   reading the bank meanwhile);
-//! * commands are ignored while CPU1 does not hold the flash pump semaphore
-//!   (`flash.FlashSemaphore`), as FMC writes are on the device.
+//! * on devices with a flash pump semaphore (`flash.FlashSemaphore`), commands
+//!   are ignored while CPU1 does not hold it, as FMC writes are on the device.
 //!
 //! Not modelled: ECC (`Fapi_calculateEcc` returns 0, ECC buffers are ignored),
 //! OTP programming, bank erase, FSM suspend, the CPU time of blank check and
@@ -97,7 +97,9 @@ pub const Model = struct {
     /// Main flash array of the device.
     geometry: device.FlashGeometry,
     clocks: *const clocks_mod.Clocks,
-    semaphore: *const flash.FlashSemaphore,
+    /// Flash pump semaphore; null on devices without one, commands are then
+    /// never gated.
+    semaphore: ?*const flash.FlashSemaphore,
     /// FMC registers base, set by `Fapi_initializeAPI`.
     fmc_base: ?Address = null,
     active_bank: u16 = 0,
@@ -289,7 +291,8 @@ pub const Model = struct {
 
     /// Whether the FSM takes a command, counting the ignored ones.
     fn accepts(self: *Model) bool {
-        if (self.semaphore.owner == .cpu1) return true;
+        const semaphore = self.semaphore orelse return true;
+        if (semaphore.owner == .cpu1) return true;
         self.ignored_commands += 1;
         return false;
     }
@@ -361,10 +364,10 @@ const Fixture = struct {
         const self = try arena.create(Fixture);
         self.mem = try .init(arena, test_device.regions);
         self.periph = .{};
-        try self.periph.attach(&self.mem, arena);
+        try self.periph.attach(&self.mem, arena, &test_device.peripherals);
         self.cpu = .init(&self.mem, 0);
         self.cpu.sp = 0x400;
-        self.model = .{ .geometry = test_device.flash, .clocks = &self.periph.clocks, .semaphore = &self.periph.flash_semaphore };
+        self.model = .{ .geometry = test_device.flash, .clocks = &self.periph.clocks, .semaphore = self.periph.flashSemaphore() };
         self.periph.flash_semaphore.owner = .cpu1;
         self.cpu.xar[4] = fmc_base;
         self.cpu.acc = 200;
@@ -554,7 +557,7 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_program_elf"));
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, arena);
+    try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
@@ -565,7 +568,7 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     const sector = Fixture.sector;
     for (0..sector_words) |k| try mem.program16(sector + @as(Address, @intCast(k)), 0x1234);
 
-    var model: Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+    var model: Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = periph.flashSemaphore() };
     var table: hooks.Table = .{};
     const fapi_specs = model.specs();
     try table.addSymbols(arena, &elf, &fapi_specs);

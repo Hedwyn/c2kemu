@@ -20,12 +20,8 @@
 
 const std = @import("std");
 const mmio = @import("mmio.zig");
-const memory = @import("memory.zig");
 const clk = @import("clocks.zig");
 
-pub const base_dcc0: memory.Address = 0x05E700;
-pub const base_dcc1: memory.Address = 0x05E740;
-pub const base_dcc2: memory.Address = 0x05E780;
 pub const frame_words = 0x40;
 
 pub const status_err = 0x1;

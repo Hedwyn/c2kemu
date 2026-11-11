@@ -304,7 +304,7 @@ test "led_blink: golden VCD of GPIO12 toggles" {
     var mem = try memory.Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     var periph: Peripherals = .{};
-    try periph.attach(&mem, testing.allocator);
+    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
 
     var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
