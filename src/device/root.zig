@@ -1,6 +1,7 @@
 //! Emulated devices: what differs from one C2000 part to another outside the
-//! CPU core, gathered in one descriptor per device (memory map, flash geometry,
-//! flash entry point, peripheral instances, default board preset).
+//! CPU core, gathered in one descriptor per device (memory map, flash geometry
+//! and timings, flash entry point, peripheral instances and model variants,
+//! Flash API library, default board preset).
 //!
 //! The device is selected once at start (board file `device` key) and its
 //! descriptor handed to the parts built from it: memory, loader, peripherals,
@@ -12,6 +13,11 @@
 
 const std = @import("std");
 const memory = @import("../memory.zig");
+const clocks = @import("../clocks.zig");
+const reset = @import("../reset.zig");
+const watchdog = @import("../watchdog.zig");
+const dcc = @import("../dcc.zig");
+const flash = @import("../flash.zig");
 
 const Address = memory.Address;
 
@@ -49,6 +55,22 @@ pub const FlashGeometry = struct {
     }
 };
 
+/// Typical flash command durations (datasheet flash parameters), during which
+/// the flash state machine stays busy.
+pub const FlashTiming = struct {
+    /// Data programmed per `program_granule_ps`.
+    program_granule_words: u16,
+    program_granule_ps: u64,
+    erase_sector_ps: u64,
+};
+
+/// TI Flash API library linked by firmware for the device, modelled by a
+/// front-end of the flash state machine model.
+pub const FlashApi = enum {
+    /// `FAPI_F28P65x_EABI_v3` (`flash_api.zig`).
+    f28p65x_v3,
+};
+
 /// On-chip module instance: name in board files and on the command line
 /// (`I2CA`, `MCANA`), signal scope (`mcana`) and register frame base.
 pub const Instance = struct {
@@ -84,12 +106,23 @@ pub const PeripheralSet = struct {
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
     flash_semaphore: ?Address,
+    variants: Variants,
 
     /// Instance capacities of `Peripherals`.
     pub const max_dccs = 3;
     pub const max_i2c = 2;
     pub const max_mcan = 2;
     pub const max_dcan = 2;
+
+    /// Device-specific parameters of the system control and flash wrapper
+    /// models (register tables, encodings, limits).
+    pub const Variants = struct {
+        clocks: clocks.Variant,
+        reset: reset.Variant,
+        watchdog: watchdog.Variant,
+        dcc: dcc.Variant,
+        flash: flash.Variant,
+    };
 
     pub const Gpio = struct {
         /// Control frame (GPIOCTRL); the data frames follow at fixed offsets.
@@ -139,6 +172,8 @@ pub const Device = struct {
     /// Memory map of the emulated CPU, sorted by address.
     regions: []const memory.Region,
     flash: FlashGeometry,
+    flash_timing: FlashTiming,
+    flash_api: FlashApi,
     /// Where the boot ROM branches to in "boot to flash" mode.
     flash_entry: Address,
     peripherals: PeripheralSet,

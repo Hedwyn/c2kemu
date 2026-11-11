@@ -7,10 +7,14 @@
 //! so SYSCLK changes are reported to the emulated time base. They are also
 //! published on the trace bus, as the `clocks.sysclk_hz` signal.
 //!
+//! The register table, PLL multiplier encoding, X1CNT width and SYSCLK limit
+//! differ between devices (`Variant`).
+//!
 //! The PLL locks as soon as it is enabled: lock time, slip and missing-clock
 //! detection are not emulated. The crystal runs as soon as it is powered up
 //! (no start-up time): X1CNT counts its cycles from then on, which is what
-//! driverlib polls before switching to it. AUXPLL registers are storage only.
+//! driverlib polls before switching to it. AUXPLL registers, on devices that
+//! have one, are storage only.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -23,7 +27,6 @@ const trace = @import("trace.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
 
 pub const base: memory.Address = 0x05D200;
-pub const frame_words = Clocks.Regs.len;
 
 pub const intosc1_hz: u64 = 10_000_000;
 pub const intosc2_hz: u64 = 10_000_000;
@@ -37,12 +40,63 @@ pub const syspllsts_locks = 0x1;
 pub const sysclkdivsel_div = 0x3F;
 pub const sysclkdivsel_lsb = 0x100;
 pub const mcdcr_mclksts = 0x1;
-pub const x1cnt_max = 0x7FF;
 pub const x1cnt_clr = 0x1_0000;
 pub const xtalcr_oscoff = 0x1;
 
+/// Register tables, see `Clocks.Regs`.
+pub const Layout = enum {
+    /// With AUXPLL, EtherCAT and CLB clock control.
+    f28p65x,
+};
+
+/// SYSPLLMULT encoding and the PLL output it gives.
+pub const PllFormula = enum {
+    /// OSCCLK * IMULT / ((REFDIV + 1) * (ODIV + 1)); IMULT bits 7:0, ODIV bits
+    /// 20:16, REFDIV bits 28:24.
+    imult_refdiv_odiv,
+    /// OSCCLK * (IMULT + FMULT / 4) / (ODIV + 1); IMULT bits 6:0, FMULT
+    /// (quarters) bits 9:8, ODIV bits 18:16.
+    imult_fmult_odiv,
+
+    /// PLLRAWCLK for an OSCCLK of `oscclk_hz` and a SYSPLLMULT of `mult`.
+    pub fn outputHz(self: PllFormula, oscclk_hz: u64, mult: u32) u64 {
+        switch (self) {
+            .imult_refdiv_odiv => {
+                const imult: u64 = mult & 0xFF;
+                const odiv: u64 = (mult >> 16) & 0x1F;
+                const refdiv: u64 = (mult >> 24) & 0x1F;
+                return oscclk_hz * imult / ((refdiv + 1) * (odiv + 1));
+            },
+            .imult_fmult_odiv => {
+                const quarters: u64 = 4 * @as(u64, mult & 0x7F) + ((mult >> 8) & 0x3);
+                const odiv: u64 = (mult >> 16) & 0x7;
+                return oscclk_hz * quarters / (4 * (odiv + 1));
+            },
+        }
+    }
+};
+
+/// Clock control as implemented by a device.
+pub const Variant = struct {
+    layout: Layout,
+    pll: PllFormula,
+    /// Value X1CNT saturates at (counter width).
+    x1cnt_max: u32,
+    /// Highest SYSCLK frequency the device is specified for.
+    sysclk_max_hz: u64,
+
+    pub const f28p65x: Variant = .{
+        .layout = .f28p65x,
+        .pll = .imult_refdiv_odiv,
+        .x1cnt_max = 0x7FF,
+        .sysclk_max_hz = 200_000_000,
+    };
+};
+
 pub const Clocks = struct {
-    regs: Regs = .init,
+    /// Defaults to the F28P65x; `init` sets both from a variant.
+    variant: Variant = .f28p65x,
+    regs: Regs = .init(.f28p65x),
     xtal_hz: u64 = default_xtal_hz,
     /// Told the SYSCLK frequency after every register write.
     time_base: ?*TimeBase = null,
@@ -56,7 +110,7 @@ pub const Clocks = struct {
     x1cnt_start_ps: u64 = 0,
 
     // Registers are 32-bit; driverlib mostly uses 16-bit accesses to the low half.
-    pub const Regs = mmio.RegisterFile(&.{
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
         .{ .name = "CLKSEM", .offset = 0x00, .width = .w32, .key = .{ .mask = 0xFFFF_0000, .value = 0xA5A5_0000 } },
         .{ .name = "CLKCFGLOCK1", .offset = 0x02, .width = .w32 },
         // OSCCLKSRCSEL resets to INTOSC2.
@@ -86,7 +140,16 @@ pub const Clocks = struct {
         .{ .name = "CLKFAILCFG", .offset = 0x3C, .width = .w32 },
         .{ .name = "ETHERCATCLKCTL", .offset = 0x40, .width = .w32 },
         .{ .name = "SYNCBUSY", .offset = 0x42, .width = .w32, .read_only = 0xFFFF_FFFF },
-    });
+    } });
+
+    pub fn init(variant: Variant) Clocks {
+        return .{ .variant = variant, .regs = .init(variant.layout) };
+    }
+
+    /// Words of the register frame.
+    pub fn frameWords(self: *const Clocks) mmio.Offset {
+        return Regs.frameWords(self.variant.layout);
+    }
 
     /// Registers `sysclk_hz` as a signal of `bus` and publishes its changes there.
     pub fn connect(self: *Clocks, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
@@ -117,14 +180,16 @@ pub const Clocks = struct {
         self.update();
     }
 
-    /// X1CNT: crystal cycles since the last restart, saturating at `x1cnt_max`.
+    /// X1CNT: crystal cycles since the last restart, saturating at the
+    /// variant's `x1cnt_max`.
     /// Stays 0 while the crystal is powered down. Without a time base, the
     /// counter reads saturated.
     fn x1Count(self: *const Clocks) u32 {
         if (self.regs.get("XTALCR") & xtalcr_oscoff != 0) return 0;
-        const time = self.time_base orelse return x1cnt_max;
+        const max = self.variant.x1cnt_max;
+        const time = self.time_base orelse return max;
         const cycles = (time.nowPs() - self.x1cnt_start_ps) * self.xtal_hz / 1_000_000_000_000;
-        return @intCast(@min(cycles, x1cnt_max));
+        return @intCast(@min(cycles, max));
     }
 
     fn nowPs(self: *const Clocks) u64 {
@@ -134,7 +199,7 @@ pub const Clocks = struct {
     /// Device reset hook: back to INTOSC2 / 4.
     pub fn reset(self: *Clocks, kind: mmio.ResetKind) void {
         _ = kind;
-        self.regs = .init;
+        self.regs = .init(self.variant.layout);
         self.x1cnt_start_ps = self.nowPs();
         self.update();
     }
@@ -163,11 +228,7 @@ pub const Clocks = struct {
     /// PLLRAWCLK: system PLL output, 0 while the PLL is powered down.
     pub fn pllRawHz(self: *const Clocks) u64 {
         if (self.regs.get("SYSPLLCTL1") & syspllctl1_pllen == 0) return 0;
-        const mult = self.regs.get("SYSPLLMULT");
-        const imult: u64 = mult & 0xFF;
-        const odiv: u64 = (mult >> 16) & 0x1F;
-        const refdiv: u64 = (mult >> 24) & 0x1F;
-        return self.oscclkHz() * imult / ((refdiv + 1) * (odiv + 1));
+        return self.variant.pll.outputHz(self.oscclkHz(), self.regs.get("SYSPLLMULT"));
     }
 
     /// PLLSYSCLK divided by SYSCLKDIVSEL. CPU cycles are SYSCLK cycles.
@@ -182,107 +243,144 @@ pub const Clocks = struct {
     }
 };
 
+const testing = std.testing;
+
+/// Clock variants of the emulated devices.
+const test_variants = blk: {
+    const devices = @import("device/root.zig").all;
+    var list: [devices.len]Variant = undefined;
+    for (devices, &list) |device, *variant| variant.* = device.peripherals.variants.clocks;
+    break :blk list;
+};
+
 test "SYSCLK at reset is INTOSC2 / 4" {
-    var clk: Clocks = .{};
-    try std.testing.expectEqual(2_500_000, clk.sysclkHz());
-    try std.testing.expectEqual(2_500_000, clk.sysclk_hz);
+    for (test_variants) |variant| {
+        const clk: Clocks = .init(variant);
+        try testing.expectEqual(2_500_000, clk.sysclkHz());
+        try testing.expectEqual(2_500_000, clk.sysclk_hz);
+    }
 }
 
 test "PLL configuration drives SYSCLK" {
-    var clk: Clocks = .{};
-    const ctl1 = Clocks.Regs.offsetOf("SYSPLLCTL1");
-    const sts = Clocks.Regs.offsetOf("SYSPLLSTS");
-    // INTOSC2 * 40 / (REFDIV 1 * ODIV 2).
-    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
-    try std.testing.expectEqual(0, clk.read(sts, .w16));
-    clk.write(ctl1, syspllctl1_pllen, .w16);
-    try std.testing.expectEqual(syspllsts_locks, clk.read(sts, .w16));
-    try std.testing.expectEqual(200_000_000, clk.pllRawHz());
-    // PLL locked but still bypassed.
-    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
-    try std.testing.expectEqual(10_000_000, clk.sysclkHz());
-    clk.write(ctl1, syspllctl1_pllen | syspllctl1_pllclken, .w16);
-    try std.testing.expectEqual(200_000_000, clk.sysclkHz());
-    // /3.
-    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 1 | sysclkdivsel_lsb, .w16);
-    try std.testing.expectEqual(66_666_666, clk.sysclkHz());
-    clk.write(ctl1, 0, .w16);
-    try std.testing.expectEqual(0, clk.read(sts, .w16));
-    try std.testing.expectEqual(3_333_333, clk.sysclkHz());
+    for (test_variants) |variant| {
+        var clk: Clocks = .init(variant);
+        const ctl1 = Clocks.Regs.offsetOf("SYSPLLCTL1");
+        const sts = Clocks.Regs.offsetOf("SYSPLLSTS");
+        const divsel = Clocks.Regs.offsetOf("SYSCLKDIVSEL");
+        // INTOSC2 * 40 / ODIV 2, encoded alike by every formula.
+        clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+        try testing.expectEqual(0, clk.read(sts, .w16));
+        clk.write(ctl1, syspllctl1_pllen, .w16);
+        try testing.expectEqual(syspllsts_locks, clk.read(sts, .w16));
+        try testing.expectEqual(200_000_000, clk.pllRawHz());
+        // PLL locked but still bypassed.
+        clk.write(divsel, 0, .w16);
+        try testing.expectEqual(10_000_000, clk.sysclkHz());
+        clk.write(ctl1, syspllctl1_pllen | syspllctl1_pllclken, .w16);
+        try testing.expectEqual(200_000_000, clk.sysclkHz());
+        // /3.
+        clk.write(divsel, 1 | sysclkdivsel_lsb, .w16);
+        try testing.expectEqual(66_666_666, clk.sysclkHz());
+        clk.write(ctl1, 0, .w16);
+        try testing.expectEqual(0, clk.read(sts, .w16));
+        try testing.expectEqual(3_333_333, clk.sysclkHz());
+    }
+}
+
+test "PLL formulas" {
+    const f = 10_000_000;
+    // IMULT 40, ODIV 2, REFDIV 2.
+    try testing.expectEqual(100_000_000, PllFormula.imult_refdiv_odiv.outputHz(f, 40 | 1 << 16 | 1 << 24));
+    // IMULT 0xFF: no bit lost.
+    try testing.expectEqual(2_550_000_000, PllFormula.imult_refdiv_odiv.outputHz(f, 0xFF));
+    // (IMULT 10 + FMULT 3 / 4) / ODIV 1: 107.5 MHz.
+    try testing.expectEqual(107_500_000, PllFormula.imult_fmult_odiv.outputHz(f, 10 | 3 << 8));
+    // IMULT 0x7F, ODIV 8; bits 7 and 24 are not part of the fields.
+    try testing.expectEqual(158_750_000, PllFormula.imult_fmult_odiv.outputHz(f, 0xFF | 7 << 16 | 1 << 24));
 }
 
 test "SYSCLK changes open time base segments" {
-    var clk: Clocks = .{};
-    var cycles: u64 = 0;
-    var time: TimeBase = .init(&cycles, clk.sysclkHz());
-    clk.time_base = &time;
-    // 100 cycles at 2.5 MHz, then /1: 10 MHz.
-    cycles = 100;
-    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
-    try std.testing.expectEqual(2, time.segment_count);
-    try std.testing.expectEqual(40_000_000, time.start_ps);
-    cycles = 1_100;
-    try std.testing.expectEqual(140_000_000, time.nowPs());
-    // PLL locked but bypassed: same segment.
-    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
-    clk.write(Clocks.Regs.offsetOf("SYSPLLCTL1"), syspllctl1_pllen, .w16);
-    try std.testing.expectEqual(2, time.segment_count);
-    clk.write(Clocks.Regs.offsetOf("SYSPLLCTL1"), syspllctl1_pllen | syspllctl1_pllclken, .w16);
-    try std.testing.expectEqual(3, time.segment_count);
-    try std.testing.expectEqual(1_100, time.start_cycle);
-    cycles = 1_300;
-    try std.testing.expectEqual(141_000_000, time.nowPs());
+    for (test_variants) |variant| {
+        var clk: Clocks = .init(variant);
+        const divsel = Clocks.Regs.offsetOf("SYSCLKDIVSEL");
+        const ctl1 = Clocks.Regs.offsetOf("SYSPLLCTL1");
+        var cycles: u64 = 0;
+        var time: TimeBase = .init(&cycles, clk.sysclkHz());
+        clk.time_base = &time;
+        // 100 cycles at 2.5 MHz, then /1: 10 MHz.
+        cycles = 100;
+        clk.write(divsel, 0, .w16);
+        try testing.expectEqual(2, time.segment_count);
+        try testing.expectEqual(40_000_000, time.start_ps);
+        cycles = 1_100;
+        try testing.expectEqual(140_000_000, time.nowPs());
+        // PLL locked but bypassed: same segment.
+        clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+        clk.write(ctl1, syspllctl1_pllen, .w16);
+        try testing.expectEqual(2, time.segment_count);
+        clk.write(ctl1, syspllctl1_pllen | syspllctl1_pllclken, .w16);
+        try testing.expectEqual(3, time.segment_count);
+        try testing.expectEqual(1_100, time.start_cycle);
+        cycles = 1_300;
+        try testing.expectEqual(141_000_000, time.nowPs());
+    }
 }
 
 test "SYSCLK changes are published" {
-    var clk: Clocks = .{};
-    var cycles: u64 = 0;
-    var time: TimeBase = .init(&cycles, clk.sysclkHz());
-    clk.time_base = &time;
-    var bus: trace.Bus = .init(&time);
-    defer bus.deinit(std.testing.allocator);
-    try clk.connect(std.testing.allocator, &bus);
-    var buffer: [4]trace.Event = undefined;
-    var ring: trace.Ring = .init(&buffer);
-    try bus.subscribe(std.testing.allocator, .{ .ring = &ring });
-    try bus.begin(std.testing.allocator);
+    for (test_variants) |variant| {
+        var clk: Clocks = .init(variant);
+        var cycles: u64 = 0;
+        var time: TimeBase = .init(&cycles, clk.sysclkHz());
+        clk.time_base = &time;
+        var bus: trace.Bus = .init(&time);
+        defer bus.deinit(testing.allocator);
+        try clk.connect(testing.allocator, &bus);
+        var buffer: [4]trace.Event = undefined;
+        var ring: trace.Ring = .init(&buffer);
+        try bus.subscribe(testing.allocator, .{ .ring = &ring });
+        try bus.begin(testing.allocator);
 
-    try std.testing.expectEqual(2_500_000, bus.signals.items[clk.sysclk_signal].initial);
-    cycles = 100;
-    clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
-    // No change: nothing published.
-    clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
-    try std.testing.expectEqualSlices(trace.Event, &.{
-        .{ .cycle = 100, .time_ps = 40_000_000, .signal = clk.sysclk_signal, .value = 10_000_000 },
-    }, ring.readable());
+        try testing.expectEqual(2_500_000, bus.signals.items[clk.sysclk_signal].initial);
+        cycles = 100;
+        clk.write(Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0, .w16);
+        // No change: nothing published.
+        clk.write(Clocks.Regs.offsetOf("SYSPLLMULT"), 40 | 1 << 16, .w32);
+        try testing.expectEqualSlices(trace.Event, &.{
+            .{ .cycle = 100, .time_ps = 40_000_000, .signal = clk.sysclk_signal, .value = 10_000_000 },
+        }, ring.readable());
+    }
 }
 
 test "oscillator source selection" {
-    var clk: Clocks = .{};
-    const sel = Clocks.Regs.offsetOf("CLKSRCCTL1");
-    clk.write(sel, 1, .w16);
-    try std.testing.expectEqual(default_xtal_hz, clk.oscclkHz());
-    clk.write(sel, 2, .w16);
-    try std.testing.expectEqual(intosc1_hz, clk.oscclkHz());
+    for (test_variants) |variant| {
+        var clk: Clocks = .init(variant);
+        const sel = Clocks.Regs.offsetOf("CLKSRCCTL1");
+        clk.write(sel, 1, .w16);
+        try testing.expectEqual(default_xtal_hz, clk.oscclkHz());
+        clk.write(sel, 2, .w16);
+        try testing.expectEqual(intosc1_hz, clk.oscclkHz());
+    }
 }
 
 test "X1CNT counts crystal cycles once powered up, saturates, restarts on CLR" {
-    var clk: Clocks = .{};
-    var cycles: u64 = 0;
-    var time: TimeBase = .init(&cycles, clk.sysclkHz());
-    clk.time_base = &time;
-    const x1cnt = Clocks.Regs.offsetOf("X1CNT");
-    // Crystal powered down at reset.
-    cycles = 1000;
-    try std.testing.expectEqual(0, clk.read(x1cnt, .w32));
-    clk.write(Clocks.Regs.offsetOf("XTALCR"), 0, .w16);
-    // 10 SYSCLK cycles at 2.5 MHz: 100 cycles of the 25 MHz crystal.
-    cycles = 1010;
-    try std.testing.expectEqual(100, clk.read(x1cnt, .w16));
-    cycles = 2000;
-    try std.testing.expectEqual(x1cnt_max, clk.read(x1cnt, .w32));
-    clk.write(x1cnt, x1cnt_max | x1cnt_clr, .w32);
-    try std.testing.expectEqual(0, clk.read(x1cnt, .w32));
-    cycles = 2001;
-    try std.testing.expectEqual(10, clk.read(x1cnt, .w32));
+    for (test_variants) |variant| {
+        var clk: Clocks = .init(variant);
+        var cycles: u64 = 0;
+        var time: TimeBase = .init(&cycles, clk.sysclkHz());
+        clk.time_base = &time;
+        const x1cnt = Clocks.Regs.offsetOf("X1CNT");
+        // Crystal powered down at reset.
+        cycles = 1000;
+        try testing.expectEqual(0, clk.read(x1cnt, .w32));
+        clk.write(Clocks.Regs.offsetOf("XTALCR"), 0, .w16);
+        // 10 SYSCLK cycles at 2.5 MHz: 100 cycles of the 25 MHz crystal.
+        cycles = 1010;
+        try testing.expectEqual(100, clk.read(x1cnt, .w16));
+        cycles = 2000;
+        try testing.expectEqual(variant.x1cnt_max, clk.read(x1cnt, .w32));
+        clk.write(x1cnt, variant.x1cnt_max | x1cnt_clr, .w32);
+        try testing.expectEqual(0, clk.read(x1cnt, .w32));
+        cycles = 2001;
+        try testing.expectEqual(10, clk.read(x1cnt, .w32));
+    }
 }

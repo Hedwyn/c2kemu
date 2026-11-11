@@ -58,8 +58,18 @@ pub const Peripherals = struct {
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator, set: *const PeripheralSet) memory.AttachError!void {
         self.set = set;
+        const variants = set.variants;
+        self.clocks = .init(variants.clocks);
+        self.reset_controller = .init(variants.reset);
+        self.flash_ctrl = .init(variants.flash);
+        self.flash_ecc = .init(variants.flash);
         self.gpio.ports = set.gpio.ports;
-        self.watchdog = .{ .clocks = &self.clocks, .reset_controller = &self.reset_controller };
+        self.watchdog = .{
+            .variant = variants.watchdog,
+            .regs = .init(variants.watchdog.layout),
+            .clocks = &self.clocks,
+            .reset_controller = &self.reset_controller,
+        };
         self.cpu_timers = .{
             .{ .clocks = &self.clocks },
             .{ .clocks = &self.clocks },
@@ -67,14 +77,14 @@ pub const Peripherals = struct {
         };
         self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timers[2] };
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
-        for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks };
+        for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
         for (self.i2cs()) |*module| module.* = .{ .clocks = &self.clocks };
         // The MCAN clock select fields (CLKSRCCTL2, AUXCLKDIVSEL) follow the
         // instance order: MCANA, then MCANB.
         for (self.mcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
         for (self.dcans()) |*module| module.* = .{};
 
-        try mem.attach(gpa, clocks.base, clocks.frame_words, mmio.Device.of(clocks.Clocks, &self.clocks));
+        try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
         for (&self.cpu_timers, set.cpu_timers) |*timer, base| {
             try mem.attach(gpa, base, timers.frame_words, mmio.Device.of(timers.CpuTimer, timer));
@@ -83,12 +93,12 @@ pub const Peripherals = struct {
             try mem.attach(gpa, base, dcc.frame_words, mmio.Device.of(dcc.Dcc, module));
         }
         try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
-        try mem.attach(gpa, set.flash_ctrl, flash.Ctrl.frame_words, mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
-        try mem.attach(gpa, set.flash_ecc, flash.Ecc.frame_words, mmio.Device.of(flash.Ecc, &self.flash_ecc));
+        try mem.attach(gpa, set.flash_ctrl, self.flash_ctrl.frameWords(), mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
+        try mem.attach(gpa, set.flash_ecc, self.flash_ecc.frameWords(), mmio.Device.of(flash.Ecc, &self.flash_ecc));
         if (set.flash_semaphore) |base| {
             try mem.attach(gpa, base, flash.FlashSemaphore.frame_words, mmio.Device.of(flash.FlashSemaphore, &self.flash_semaphore));
         }
-        try mem.attach(gpa, reset.base, reset.frame_words, mmio.Device.of(reset.Controller, &self.reset_controller));
+        try mem.attach(gpa, variants.reset.base(), variants.reset.frameWords(), mmio.Device.of(reset.Controller, &self.reset_controller));
         for (self.i2cs(), set.i2c) |*module, entry| {
             try mem.attach(gpa, entry.base, i2c_controller.frame_words, mmio.Device.of(i2c_controller.Controller, module));
         }
@@ -351,7 +361,10 @@ test "device reset: RAM kept by a warm reset, cleared by POR, RESC shows the cau
     var periph: Peripherals = .{};
     try periph.attach(&mem, t.allocator, &test_device.peripherals);
     const ram: memory.Address = 0xB000;
-    const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
+    const ctl = &periph.reset_controller;
+    const reset_base = test_device.peripherals.variants.reset.base();
+    const resc = reset_base + ctl.regs.find("RESC").?;
+    const flags = test_device.peripherals.variants.reset.simreset_flags.?;
     var cpu = Cpu.init(&mem, 0x8000);
     cpu.reset_controller = &periph.reset_controller;
     try t.expectEqual(reset.resc_por | reset.resc_xrsn_pin_status, try mem.read32(resc));
@@ -359,29 +372,29 @@ test "device reset: RAM kept by a warm reset, cleared by POR, RESC shows the cau
     for (0..4) |i| try mem.write16(ram + @as(memory.Address, @intCast(i)), 0xA5A5);
     try mem.write16(clocks.base + clocks.Clocks.Regs.offsetOf("SYSCLKDIVSEL"), 0);
     try mem.write16(watchdog.base + watchdog.Watchdog.Regs.offsetOf("WDCR"), 0x28 | watchdog.wdcr_wddis);
-    try mem.write32(reset.base + reset.Controller.Regs.offsetOf("RESCCLR"), reset.resc_por);
+    try mem.write32(reset_base + ctl.regs.find("RESCCLR").?, reset.resc_por);
     cpu.acc = 0x1234;
     cpu.pc = 0x8100;
     try mem.write16(cpu.pc, 0x7700); // NOP
 
     // SIMRESET.CPU1RSn: applied at the end of the next instruction.
-    try mem.write32(reset.base, reset.simreset_key.value | reset.simreset_cpu1rsn);
+    try mem.write32(reset_base + ctl.regs.find("SIMRESET").?, reset.simreset_key.value | reset.simreset_cpu1rsn);
     _ = try cpu.step();
     try t.expectEqual(0x8000, cpu.pc);
     try t.expectEqual(0, cpu.acc);
     try t.expectEqual(0xA5A5, try mem.read16(ram + 3));
-    try t.expectEqual(reset.resc_simreset_cpu1rsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
+    try t.expectEqual(flags.cpu1rsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
     try t.expect(periph.watchdog.enabled());
     try t.expectEqual(2_500_000, periph.clocks.sysclkHz());
 
     cpu.reset(.wdrs);
     try t.expectEqual(0xA5A5, try mem.read16(ram));
-    try t.expectEqual(reset.resc_simreset_cpu1rsn | reset.resc_wdrsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
+    try t.expectEqual(flags.cpu1rsn | reset.resc_wdrsn | reset.resc_xrsn_pin_status, try mem.read32(resc));
 
     cpu.reset(.por);
     try t.expectEqual(0, try mem.read16(ram));
     try t.expectEqual(reset.resc_por | reset.resc_xrsn_pin_status, try mem.read32(resc));
-    try t.expectEqual(3, periph.reset_controller.reset_count);
+    try t.expectEqual(3, ctl.reset_count);
 }
 
 test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
@@ -412,7 +425,7 @@ test "watchdog_reset: boot record kept across watchdog resets, reset by POR" {
     // BootRecord: magic, boot_count, wd_reset_count, reset_cause, resc (32-bit), reset_mode.
     const record: memory.Address = @intCast(elf.findSymbol("boot_record").?.value);
     const ctl = &periph.reset_controller;
-    const resc = reset.base + reset.Controller.Regs.offsetOf("RESC");
+    const resc = test_device.peripherals.variants.reset.base() + ctl.regs.find("RESC").?;
     // Boot n records itself, flashes the LED n times (200 ms each), then the
     // watchdog resets the device: odd boots on expiry (839 ms), even boots on a
     // service 200 ms after enabling, before the window opens. Boot 1 follows

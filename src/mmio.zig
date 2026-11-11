@@ -171,33 +171,7 @@ pub const Register = struct {
 /// lying (even partly) in the other half is then missing and the write is ignored.
 /// A 32-bit access over two 16-bit registers is split into two 16-bit accesses.
 pub fn RegisterFile(comptime table: []const Register) type {
-    const Slot = struct { reg: u8, high: bool };
-
-    const frame_words: usize = blk: {
-        var len: usize = 0;
-        for (table) |reg| len = @max(len, reg.offset + reg.width.words());
-        break :blk len;
-    };
-
-    const slots: [frame_words]?Slot = blk: {
-        std.debug.assert(table.len <= std.math.maxInt(u8));
-        var s: [frame_words]?Slot = @splat(null);
-        for (table, 0..) |reg, i| {
-            const width_mask = reg.width.mask();
-            const key_mask = if (reg.key) |key| key.mask else 0;
-            if (reg.width == .w32 and reg.offset % 2 != 0)
-                @compileError("misaligned 32-bit register " ++ reg.name);
-            if ((reg.reset | reg.read_only | reg.w1c | reg.write_only | key_mask) & ~width_mask != 0)
-                @compileError("mask wider than register " ++ reg.name);
-            if (reg.reset & key_mask != 0)
-                @compileError("reset value overlaps key field of " ++ reg.name);
-            for (0..reg.width.words()) |w| {
-                if (s[reg.offset + w] != null) @compileError("overlapping register " ++ reg.name);
-                s[reg.offset + w] = .{ .reg = i, .high = w == 1 };
-            }
-        }
-        break :blk s;
-    };
+    const frame = Frame(table, &identity(table.len));
 
     return struct {
         values: [table.len]u32,
@@ -206,7 +180,7 @@ pub fn RegisterFile(comptime table: []const Register) type {
 
         pub const registers: [table.len]Register = table[0..table.len].*;
         /// Number of words spanned by the register table.
-        pub const len = frame_words;
+        pub const len = frame.words;
 
         pub const init: Self = blk: {
             var values: [table.len]u32 = undefined;
@@ -215,10 +189,7 @@ pub fn RegisterFile(comptime table: []const Register) type {
         };
 
         pub fn index(comptime name: []const u8) usize {
-            inline for (table, 0..) |reg, i| {
-                if (comptime std.mem.eql(u8, reg.name, name)) return i;
-            }
-            @compileError("no register named " ++ name);
+            return comptime tableIndex(table, name) orelse @compileError("no register named " ++ name);
         }
 
         pub fn offsetOf(comptime name: []const u8) Offset {
@@ -236,40 +207,242 @@ pub fn RegisterFile(comptime table: []const Register) type {
         }
 
         pub fn read(self: *const Self, offset: Offset, width: Width) u32 {
+            return frame.read(&self.values, offset, width);
+        }
+
+        pub fn write(self: *Self, offset: Offset, value: u32, width: Width) void {
+            frame.write(&self.values, offset, value, width);
+        }
+    };
+}
+
+/// Register file of a peripheral whose register table differs from one device
+/// to another: one table per `Layout` value, the layout chosen when the file
+/// is created. CPU accesses follow `RegisterFile` semantics on the table of
+/// the layout.
+///
+/// Device logic names registers across all tables: a register missing from the
+/// layout reads 0 through `get` and ignores `set`, and `find` returns null.
+pub fn LayoutRegisterFile(comptime Layout: type, comptime tables: std.enums.EnumFieldStruct(Layout, []const Register, null)) type {
+    const layouts = std.enums.values(Layout);
+
+    // Register names of every table, each stored once.
+    const names: []const []const u8 = blk: {
+        var list: []const []const u8 = &.{};
+        for (layouts) |layout| {
+            for (@field(tables, @tagName(layout))) |reg| {
+                for (list) |name| {
+                    if (std.mem.eql(u8, name, reg.name)) break;
+                } else list = list ++ .{reg.name};
+            }
+        }
+        break :blk list;
+    };
+
+    const Layouts = struct {
+        fn table(comptime layout: Layout) []const Register {
+            return @field(tables, @tagName(layout));
+        }
+
+        /// Storage slot of each register of the layout's table.
+        fn store(comptime layout: Layout) [table(layout).len]usize {
+            var s: [table(layout).len]usize = undefined;
+            for (table(layout), 0..) |reg, i| s[i] = nameIndex(names, reg.name).?;
+            return s;
+        }
+
+        fn frame(comptime layout: Layout) type {
+            return Frame(table(layout), &store(layout));
+        }
+    };
+
+    return struct {
+        layout: Layout,
+        values: [names.len]u32,
+
+        const Self = @This();
+
+        /// Registers at their reset values in `layout`.
+        pub fn init(layout: Layout) Self {
+            return switch (layout) {
+                inline else => |l| comptime blk: {
+                    var values: [names.len]u32 = @splat(0);
+                    for (Layouts.table(l)) |reg| values[nameIndex(names, reg.name).?] = reg.reset;
+                    break :blk .{ .layout = l, .values = values };
+                },
+            };
+        }
+
+        /// Words spanned by the register table of `layout`.
+        pub fn frameWords(layout: Layout) Offset {
+            return switch (layout) {
+                inline else => |l| Layouts.frame(l).words,
+            };
+        }
+
+        /// Offset of register `name` in `layout`, compile error if missing.
+        pub fn offsetIn(comptime layout: Layout, comptime name: []const u8) Offset {
+            return comptime blk: {
+                const table = Layouts.table(layout);
+                const i = tableIndex(table, name) orelse @compileError("no register named " ++ name ++ " in " ++ @tagName(layout));
+                break :blk table[i].offset;
+            };
+        }
+
+        /// Offset of register `name`, compile error unless every layout has it
+        /// at that offset.
+        pub fn offsetOf(comptime name: []const u8) Offset {
+            return comptime blk: {
+                const offset = offsetIn(layouts[0], name);
+                for (layouts[1..]) |layout| {
+                    if (offsetIn(layout, name) != offset) @compileError("register " ++ name ++ " moves between layouts");
+                }
+                break :blk offset;
+            };
+        }
+
+        /// Offset of register `name` in the current layout, null if missing.
+        pub fn find(self: *const Self, comptime name: []const u8) ?Offset {
+            comptime std.debug.assert(nameIndex(names, name) != null);
+            return switch (self.layout) {
+                inline else => |l| comptime blk: {
+                    const table = Layouts.table(l);
+                    break :blk if (tableIndex(table, name)) |i| table[i].offset else null;
+                },
+            };
+        }
+
+        /// Whether the CPU access at `offset` hits register `name`.
+        pub fn isAt(self: *const Self, comptime name: []const u8, offset: Offset) bool {
+            return if (self.find(name)) |at| at == offset else false;
+        }
+
+        pub fn has(self: *const Self, comptime name: []const u8) bool {
+            return self.find(name) != null;
+        }
+
+        /// Raw stored value, as seen by device logic.
+        pub fn get(self: *const Self, comptime name: []const u8) u32 {
+            return self.values[comptime index(name)];
+        }
+
+        /// Sets the raw stored value, bypassing CPU access semantics. Ignored
+        /// for a register missing from the layout.
+        pub fn set(self: *Self, comptime name: []const u8, value: u32) void {
+            if (self.has(name)) self.values[comptime index(name)] = value;
+        }
+
+        pub fn read(self: *const Self, offset: Offset, width: Width) u32 {
+            return switch (self.layout) {
+                inline else => |l| Layouts.frame(l).read(&self.values, offset, width),
+            };
+        }
+
+        pub fn write(self: *Self, offset: Offset, value: u32, width: Width) void {
+            switch (self.layout) {
+                inline else => |l| Layouts.frame(l).write(&self.values, offset, value, width),
+            }
+        }
+
+        fn index(comptime name: []const u8) usize {
+            return nameIndex(names, name) orelse @compileError("no register named " ++ name);
+        }
+    };
+}
+
+fn identity(comptime n: usize) [n]usize {
+    var s: [n]usize = undefined;
+    for (&s, 0..) |*slot, i| slot.* = i;
+    return s;
+}
+
+fn nameIndex(comptime names: []const []const u8, comptime name: []const u8) ?usize {
+    for (names, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry, name)) return i;
+    }
+    return null;
+}
+
+fn tableIndex(comptime table: []const Register, comptime name: []const u8) ?usize {
+    for (table, 0..) |reg, i| {
+        if (std.mem.eql(u8, reg.name, name)) return i;
+    }
+    return null;
+}
+
+/// CPU access semantics over the registers of `table`, register i stored in
+/// `values[store[i]]`.
+fn Frame(comptime table: []const Register, comptime store: []const usize) type {
+    const Slot = struct { reg: u8, high: bool };
+
+    const frame_words: usize = blk: {
+        var len: usize = 0;
+        for (table) |reg| len = @max(len, reg.offset + reg.width.words());
+        break :blk len;
+    };
+
+    const slots: [frame_words]?Slot = blk: {
+        @setEvalBranchQuota(10 * frame_words + 10 * table.len * table.len);
+        std.debug.assert(table.len <= std.math.maxInt(u8));
+        var s: [frame_words]?Slot = @splat(null);
+        for (table, 0..) |reg, i| {
+            const width_mask = reg.width.mask();
+            const key_mask = if (reg.key) |key| key.mask else 0;
+            if (reg.width == .w32 and reg.offset % 2 != 0)
+                @compileError("misaligned 32-bit register " ++ reg.name);
+            if ((reg.reset | reg.read_only | reg.w1c | reg.write_only | key_mask) & ~width_mask != 0)
+                @compileError("mask wider than register " ++ reg.name);
+            if (reg.reset & key_mask != 0)
+                @compileError("reset value overlaps key field of " ++ reg.name);
+            for (table[0..i]) |other| {
+                if (std.mem.eql(u8, other.name, reg.name)) @compileError("duplicate register " ++ reg.name);
+            }
+            for (0..reg.width.words()) |w| {
+                if (s[reg.offset + w] != null) @compileError("overlapping register " ++ reg.name);
+                s[reg.offset + w] = .{ .reg = i, .high = w == 1 };
+            }
+        }
+        break :blk s;
+    };
+
+    return struct {
+        const words = frame_words;
+
+        fn read(values: []const u32, offset: Offset, width: Width) u32 {
             switch (width) {
                 .w16 => {
                     const slot = slotAt(offset) orelse return 0;
-                    const v = self.visible(slot.reg);
+                    const v = visible(values, slot.reg);
                     return if (slot.high) v >> 16 else v & 0xFFFF;
                 },
                 .w32 => {
                     if (slotAt(offset)) |slot| {
-                        if (registers[slot.reg].width == .w32) return self.visible(slot.reg);
+                        if (table[slot.reg].width == .w32) return visible(values, slot.reg);
                     }
-                    return self.read(offset, .w16) | self.read(offset + 1, .w16) << 16;
+                    return read(values, offset, .w16) | read(values, offset + 1, .w16) << 16;
                 },
             }
         }
 
-        pub fn write(self: *Self, offset: Offset, value: u32, width: Width) void {
+        fn write(values: []u32, offset: Offset, value: u32, width: Width) void {
             switch (width) {
                 .w16 => {
                     const slot = slotAt(offset) orelse return;
                     const v: u32 = value & 0xFFFF;
                     if (slot.high) {
-                        self.writeLanes(slot.reg, v << 16, 0xFFFF_0000);
+                        writeLanes(values, slot.reg, v << 16, 0xFFFF_0000);
                     } else {
-                        self.writeLanes(slot.reg, v, 0x0000_FFFF);
+                        writeLanes(values, slot.reg, v, 0x0000_FFFF);
                     }
                 },
                 .w32 => {
                     if (slotAt(offset)) |slot| {
-                        if (registers[slot.reg].width == .w32) {
-                            return self.writeLanes(slot.reg, value, 0xFFFF_FFFF);
+                        if (table[slot.reg].width == .w32) {
+                            return writeLanes(values, slot.reg, value, 0xFFFF_FFFF);
                         }
                     }
-                    self.write(offset, value & 0xFFFF, .w16);
-                    self.write(offset + 1, value >> 16, .w16);
+                    write(values, offset, value & 0xFFFF, .w16);
+                    write(values, offset + 1, value >> 16, .w16);
                 },
             }
         }
@@ -278,13 +451,13 @@ pub fn RegisterFile(comptime table: []const Register) type {
             return if (offset < frame_words) slots[offset] else null;
         }
 
-        fn visible(self: *const Self, i: usize) u32 {
-            return self.values[i] & ~registers[i].write_only;
+        fn visible(values: []const u32, i: usize) u32 {
+            return values[store[i]] & ~table[i].write_only;
         }
 
         /// Applies a CPU write of `value` to the bits selected by `lanes`.
-        fn writeLanes(self: *Self, i: usize, value: u32, lanes_in: u32) void {
-            const reg = registers[i];
+        fn writeLanes(values: []u32, i: usize, value: u32, lanes_in: u32) void {
+            const reg = table[i];
             const lanes = lanes_in & reg.width.mask();
             var key_mask: u32 = 0;
             if (reg.key) |key| {
@@ -292,9 +465,9 @@ pub fn RegisterFile(comptime table: []const Register) type {
                 key_mask = key.mask;
             }
             const stored = lanes & ~(reg.read_only | reg.w1c | key_mask);
-            var v = (self.values[i] & ~stored) | (value & stored);
+            var v = (values[store[i]] & ~stored) | (value & stored);
             v &= ~(value & lanes & reg.w1c);
-            self.values[i] = v;
+            values[store[i]] = v;
         }
     };
 }
@@ -582,4 +755,45 @@ test "attach rejects overlapping and unmapped ranges" {
     try b.mem.write16(test_base + 8, 0x1234);
     try testing.expectEqual(0x1234, other.regs.get("CTRL"));
     try testing.expectEqual(0x00F0, b.dev.regs.get("CTRL"));
+}
+
+test "layout register file: per-layout table, registers missing from a layout" {
+    const Layout = enum { a, b };
+    const Regs = LayoutRegisterFile(Layout, .{
+        .a = &.{
+            .{ .name = "CTRL", .offset = 0x0, .reset = 0x1 },
+            .{ .name = "EXTRA", .offset = 0x1 },
+            .{ .name = "STATUS", .offset = 0x2, .width = .w32, .read_only = 0xFF },
+        },
+        .b = &.{
+            .{ .name = "CTRL", .offset = 0x0, .reset = 0x2 },
+            .{ .name = "STATUS", .offset = 0x4, .width = .w32, .read_only = 0xFF },
+        },
+    });
+    try testing.expectEqual(0, Regs.offsetOf("CTRL"));
+    try testing.expectEqual(4, Regs.offsetIn(.b, "STATUS"));
+    try testing.expectEqual(4, Regs.frameWords(.a));
+    try testing.expectEqual(6, Regs.frameWords(.b));
+
+    var a: Regs = .init(.a);
+    var b: Regs = .init(.b);
+    try testing.expectEqual(0x1, a.read(0, .w16));
+    try testing.expectEqual(0x2, b.read(0, .w16));
+    try testing.expectEqual(2, a.find("STATUS").?);
+    try testing.expectEqual(null, b.find("EXTRA"));
+    try testing.expect(b.isAt("STATUS", 4) and !b.isAt("STATUS", 2));
+
+    // Same register, its layout's offset and masks.
+    a.write(2, 0x1234, .w32);
+    b.write(4, 0x1234, .w32);
+    b.write(2, 0xFFFF, .w32);
+    try testing.expectEqual(0x1200, a.get("STATUS"));
+    try testing.expectEqual(0x1200, b.read(4, .w32));
+    // Missing register: set ignored, reads 0, its offset is a hole.
+    b.set("EXTRA", 5);
+    try testing.expectEqual(0, b.get("EXTRA"));
+    b.write(1, 5, .w16);
+    try testing.expectEqual(0, b.read(1, .w16));
+    a.set("EXTRA", 5);
+    try testing.expectEqual(5, a.read(1, .w16));
 }

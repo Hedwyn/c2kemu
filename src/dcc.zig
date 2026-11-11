@@ -11,6 +11,8 @@
 //!
 //! The outcome and its completion time are computed when the measurement starts,
 //! from the clock frequencies at that point: later clock changes are not seen.
+//! Clock source encodings (CLKSRC0, CLKSRC1) differ between devices
+//! (`Variant`); sources without a model count as stopped clocks.
 //! Counter registers (CNT0, VALID0, CNT1) are not updated. Single-shot mode 2
 //! (stop when counter 1 reaches 0) is not emulated and behaves as continuous mode.
 //!
@@ -33,10 +35,39 @@ pub const gctrl_singleshot = 0x0F00;
 /// and the valid counter both reach 0) once shifted in place.
 pub const enable_value = 0xA;
 
+/// Clock counted by a DCC counter, among the emulated ones.
+pub const Source = enum { xtal, intosc1, intosc2, pllraw, sysclk };
+
+/// Clock source selected by a CLKSRCx code.
+pub const Encoding = struct { code: u32, source: Source };
+
+/// DCC as implemented by a device: clock source encodings of each counter.
+/// Codes not listed select clocks that are not emulated.
+pub const Variant = struct {
+    clock0: []const Encoding,
+    clock1: []const Encoding,
+
+    pub const f28p65x: Variant = .{
+        .clock0 = &.{
+            .{ .code = 0x0, .source = .xtal },
+            .{ .code = 0x1, .source = .intosc1 },
+            .{ .code = 0x2, .source = .intosc2 },
+            .{ .code = 0x5, .source = .sysclk },
+        },
+        .clock1 = &.{
+            .{ .code = 0x0, .source = .pllraw },
+            .{ .code = 0x2, .source = .intosc1 },
+            .{ .code = 0x3, .source = .intosc2 },
+            .{ .code = 0x6, .source = .sysclk },
+        },
+    };
+};
+
 pub const Dcc = struct {
     regs: Regs = .init,
     /// Source of the frequencies of the counted clocks.
     clocks: *const clk.Clocks,
+    variant: Variant = .f28p65x,
     /// Running measurement, null when idle.
     pending: ?Measurement = null,
 
@@ -153,24 +184,26 @@ pub const Dcc = struct {
 
     /// Frequency of the counter 0 clock, 0 for sources that are not emulated.
     fn clock0Hz(self: *const Dcc) u64 {
-        return switch (self.regs.get("CLKSRC0") & 0x1F) {
-            0x0 => self.clocks.xtal_hz,
-            0x1 => clk.intosc1_hz,
-            0x2 => clk.intosc2_hz,
-            0x5 => self.clocks.sysclkHz(),
-            else => 0,
-        };
+        return self.sourceHz(self.variant.clock0, self.regs.get("CLKSRC0") & 0x1F);
     }
 
     /// Frequency of the counter 1 clock, 0 for sources that are not emulated.
     fn clock1Hz(self: *const Dcc) u64 {
-        return switch (self.regs.get("CLKSRC1") & 0x3F) {
-            0x0 => self.clocks.pllRawHz(),
-            0x2 => clk.intosc1_hz,
-            0x3 => clk.intosc2_hz,
-            0x6 => self.clocks.sysclkHz(),
-            else => 0,
-        };
+        return self.sourceHz(self.variant.clock1, self.regs.get("CLKSRC1") & 0x3F);
+    }
+
+    fn sourceHz(self: *const Dcc, encodings: []const Encoding, code: u32) u64 {
+        for (encodings) |entry| {
+            if (entry.code != code) continue;
+            return switch (entry.source) {
+                .xtal => self.clocks.xtal_hz,
+                .intosc1 => clk.intosc1_hz,
+                .intosc2 => clk.intosc2_hz,
+                .pllraw => self.clocks.pllRawHz(),
+                .sysclk => self.clocks.sysclkHz(),
+            };
+        }
+        return 0;
     }
 };
 

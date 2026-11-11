@@ -18,6 +18,10 @@ pub const device: Device = .{
     .regions = &cpu1_map,
     // 5 banks of 128 sectors of 2 KB.
     .flash = .{ .start = 0x080000, .bank_count = 5, .sectors_per_bank = 128, .sector_words = 0x400 },
+    // Datasheet flash parameters: 62.5 µs per 128 data bits programmed, 15 ms
+    // per sector erase (fewer than 25 write/erase cycles).
+    .flash_timing = .{ .program_granule_words = 8, .program_granule_ps = 62_500_000, .erase_sector_ps = 15_000_000_000 },
+    .flash_api = .f28p65x_v3,
     // Start of flash bank 0.
     .flash_entry = 0x080000,
     .peripherals = .{
@@ -32,6 +36,7 @@ pub const device: Device = .{
         .flash_ecc = 0x05FB00,
         // In the IPC_CPUXTOCPUX frame (0x5CE00).
         .flash_semaphore = 0x05CE24,
+        .variants = .{ .clocks = .f28p65x, .reset = .f28p65x, .watchdog = .f28p65x, .dcc = .f28p65x, .flash = .f28p65x },
     },
     .default_preset = "LAUNCHXL-F28P65X",
 };

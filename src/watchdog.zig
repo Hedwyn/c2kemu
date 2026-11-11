@@ -20,6 +20,9 @@
 //! SCSR.WDENINT selects interrupt mode. The reset is immediate, the 512 OSCCLK
 //! cycles reset pulse is not emulated. WDOVERRIDE is storage only.
 //!
+//! The register table differs between devices (`Variant`): SYNCBUSYWD only
+//! exists on some.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
@@ -46,8 +49,23 @@ pub const wdwcr_firstkey = 0x100;
 pub const wdkey_enable = 0x55;
 pub const wdkey_reset = 0xAA;
 
+/// Register tables, see `Watchdog.Regs`.
+pub const Layout = enum {
+    /// With SYNCBUSYWD.
+    f28p65x,
+};
+
+/// Watchdog as implemented by a device.
+pub const Variant = struct {
+    layout: Layout,
+
+    pub const f28p65x: Variant = .{ .layout = .f28p65x };
+};
+
 pub const Watchdog = struct {
-    regs: Regs = .init,
+    /// Defaults to the F28P65x; set both with `.init(variant)`.
+    variant: Variant = .f28p65x,
+    regs: Regs = .init(.f28p65x),
     /// Source of SYSCLK, which converts CPU cycles into WDCLK counts.
     clocks: *const clk.Clocks,
     /// Progress towards the next count: each CPU cycle adds INTOSC1 Hz, a count
@@ -65,7 +83,7 @@ pub const Watchdog = struct {
     trace: ?*trace.Bus = null,
     counter_signal: trace.SignalId = 0,
 
-    pub const Regs = mmio.RegisterFile(&.{
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
         // WDOVERRIDE (bit 0) set at reset, cleared by writing 1. WDINTS read-only.
         .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
         .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
@@ -75,10 +93,10 @@ pub const Watchdog = struct {
         .{ .name = "WDCR", .offset = 0x29, .write_only = wdcr_wdchk },
         // FIRSTKEY (bit 8) is read-only.
         .{ .name = "WDWCR", .offset = 0x2A, .read_only = 0x100 },
-    });
+    } });
 
     comptime {
-        std.debug.assert(Regs.len <= frame_words);
+        for (std.enums.values(Layout)) |layout| std.debug.assert(Regs.frameWords(layout) <= frame_words);
     }
 
     /// Registers the counter as a signal of `bus` and publishes its changes there.
@@ -165,7 +183,7 @@ pub const Watchdog = struct {
     pub fn reset(self: *Watchdog, kind: mmio.ResetKind) void {
         _ = kind;
         self.setCounter(0);
-        self.regs = .init;
+        self.regs = .init(self.variant.layout);
         self.phase = 0;
         self.key_armed = false;
         self.interrupt_pending = false;

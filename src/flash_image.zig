@@ -164,7 +164,7 @@ test "flash programmed by flash_program is there in a second run, along with an 
         cpu.reset_controller = &periph.reset_controller;
         var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
         periph.clocks.time_base = &time;
-        var model: flash_api.Model = .{ .geometry = test_device.flash, .clocks = &periph.clocks, .semaphore = periph.flashSemaphore() };
+        var model: flash_api.Model = .{ .fsm = .init(test_device, &periph.clocks, periph.flashSemaphore()) };
         var table: hooks.Table = .{};
         const specs = model.specs();
         try table.addSymbols(arena, &image.elf.?, &specs);

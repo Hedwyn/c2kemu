@@ -381,8 +381,10 @@ pub fn main(init: std.process.Init) !void {
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
-    // Flash API functions linked by the image run as the flash API model.
-    var flash_api: emu.flash_api.Model = .{ .geometry = device.flash, .clocks = &periph.clocks, .semaphore = &periph.flash_semaphore };
+    // Flash API functions linked by the image run as the device's flash API model.
+    var flash_api: emu.flash_api.Model = switch (device.flash_api) {
+        .f28p65x_v3 => .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) },
+    };
     var hook_table: emu.hooks.Table = .{};
     const flash_api_specs = flash_api.specs();
     try hook_table.addSymbols(arena, &elf, &flash_api_specs);
@@ -536,7 +538,7 @@ pub fn main(init: std.process.Init) !void {
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
     try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
-    if (flash_api.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{flash_api.ignored_commands});
+    if (flash_api.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{flash_api.fsm.ignored_commands});
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }

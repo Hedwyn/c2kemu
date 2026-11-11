@@ -1,6 +1,7 @@
 //! Flash bank 0 wrapper registers: read wait states, prefetch and data cache
 //! enables (FLASH0CTRL frame), and the ECC enable (FLASH0ECC frame). Also the
 //! flash pump semaphore (IPC FLASHCTLSEM), claimed by a CPU before programming.
+//! The wrapper register tables differ between devices (`Variant`).
 //!
 //! Firmware running from flash sets these early, from RAM, with driverlib's
 //! `Flash_initModule`: cache and prefetch off, wait states for the target
@@ -23,17 +24,37 @@ pub const frd_intf_ctrl_prefetch_en = 0x1;
 pub const frd_intf_ctrl_data_cache_en = 0x2;
 pub const ecc_enable_key = 0xA;
 
-/// FLASH0CTRL frame. Offsets between FLPROT and FRD_INTF_CTRL are reserved.
-pub const Ctrl = struct {
-    regs: Regs = .init,
+/// Register tables of the FLASH0CTRL and FLASH0ECC frames.
+pub const Layout = enum {
+    /// FLASH0CTRL: FRDCNTL, FLPROT, FRD_INTF_CTRL. FLASH0ECC: ECC_ENABLE.
+    f28p65x,
+};
 
-    pub const Regs = mmio.RegisterFile(&.{
+/// Flash wrapper as implemented by a device.
+pub const Variant = struct {
+    layout: Layout,
+
+    pub const f28p65x: Variant = .{ .layout = .f28p65x };
+};
+
+/// FLASH0CTRL frame. Offsets between the registers are reserved.
+pub const Ctrl = struct {
+    /// Defaults to the F28P65x; `init` sets it from a variant.
+    regs: Regs = .init(.f28p65x),
+
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
         .{ .name = "FRDCNTL", .offset = 0x0, .width = .w32, .reset = frdcntl_rwait },
         .{ .name = "FLPROT", .offset = 0x4, .width = .w32 },
         .{ .name = "FRD_INTF_CTRL", .offset = 0x180, .width = .w32 },
-    });
+    } });
 
-    pub const frame_words = Regs.len;
+    pub fn init(variant: Variant) Ctrl {
+        return .{ .regs = .init(variant.layout) };
+    }
+
+    pub fn frameWords(self: *const Ctrl) mmio.Offset {
+        return Regs.frameWords(self.regs.layout);
+    }
 
     pub fn read(self: *Ctrl, offset: mmio.Offset, width: mmio.Width) u32 {
         return self.regs.read(offset, width);
@@ -45,7 +66,7 @@ pub const Ctrl = struct {
 
     pub fn reset(self: *Ctrl, kind: mmio.ResetKind) void {
         _ = kind;
-        self.regs = .init;
+        self.regs = .init(self.regs.layout);
     }
 
     pub fn waitStates(self: *const Ctrl) u4 {
@@ -61,15 +82,23 @@ pub const Ctrl = struct {
     }
 };
 
-/// FLASH0ECC frame, ECC_ENABLE only; the other ECC registers stay plain storage.
+/// FLASH0ECC frame. Error reporting registers are not modelled: the frame
+/// ends after the last modelled register, the rest stays plain storage.
 pub const Ecc = struct {
-    regs: Regs = .init,
+    /// Defaults to the F28P65x; `init` sets it from a variant.
+    regs: Regs = .init(.f28p65x),
 
-    pub const Regs = mmio.RegisterFile(&.{
+    pub const Regs = mmio.LayoutRegisterFile(Layout, .{ .f28p65x = &.{
         .{ .name = "ECC_ENABLE", .offset = 0x0, .width = .w32, .reset = ecc_enable_key },
-    });
+    } });
 
-    pub const frame_words = Regs.len;
+    pub fn init(variant: Variant) Ecc {
+        return .{ .regs = .init(variant.layout) };
+    }
+
+    pub fn frameWords(self: *const Ecc) mmio.Offset {
+        return Regs.frameWords(self.regs.layout);
+    }
 
     pub fn read(self: *Ecc, offset: mmio.Offset, width: mmio.Width) u32 {
         return self.regs.read(offset, width);
@@ -81,7 +110,7 @@ pub const Ecc = struct {
 
     pub fn reset(self: *Ecc, kind: mmio.ResetKind) void {
         _ = kind;
-        self.regs = .init;
+        self.regs = .init(self.regs.layout);
     }
 
     /// ECC is enabled while ENABLE holds the key; any other value disables it.
@@ -122,30 +151,43 @@ pub const FlashSemaphore = struct {
 
 const testing = std.testing;
 
+/// Flash wrapper variants of the emulated devices.
+const test_variants = blk: {
+    const devices = @import("device/root.zig").all;
+    var list: [devices.len]Variant = undefined;
+    for (devices, &list) |device, *variant| variant.* = device.peripherals.variants.flash;
+    break :blk list;
+};
+
 test "reset values" {
-    const ctrl: Ctrl = .{};
-    const ecc: Ecc = .{};
-    try testing.expectEqual(0xF, ctrl.waitStates());
-    try testing.expect(!ctrl.prefetchEnabled() and !ctrl.cacheEnabled());
-    try testing.expect(ecc.enabled());
+    for (test_variants) |variant| {
+        const ctrl: Ctrl = .init(variant);
+        const ecc: Ecc = .init(variant);
+        try testing.expectEqual(0xF, ctrl.waitStates());
+        try testing.expect(!ctrl.prefetchEnabled() and !ctrl.cacheEnabled());
+        try testing.expect(ecc.enabled());
+    }
 }
 
 test "Flash_initModule register sequence" {
-    var ctrl: Ctrl = .{};
-    var ecc: Ecc = .{};
-    const intf = Ctrl.Regs.offsetOf("FRD_INTF_CTRL");
-    const frdcntl = Ctrl.Regs.offsetOf("FRDCNTL");
-    // Flash_disableCache, Flash_disablePrefetch, Flash_setWaitstates(4).
-    ctrl.write(intf, ctrl.read(intf, .w32) & ~@as(u32, frd_intf_ctrl_data_cache_en), .w32);
-    ctrl.write(intf, ctrl.read(intf, .w32) & ~@as(u32, frd_intf_ctrl_prefetch_en), .w32);
-    ctrl.write(frdcntl, (ctrl.read(frdcntl, .w32) & ~@as(u32, frdcntl_rwait)) | 4 << 8, .w32);
-    // Flash_enableCache, Flash_enablePrefetch, Flash_enableECC.
-    ctrl.write(intf, ctrl.read(intf, .w32) | frd_intf_ctrl_data_cache_en, .w32);
-    ctrl.write(intf, ctrl.read(intf, .w32) | frd_intf_ctrl_prefetch_en, .w32);
-    ecc.write(0, (ecc.read(0, .w32) & ~@as(u32, 0xF)) | ecc_enable_key, .w32);
-    try testing.expectEqual(4, ctrl.waitStates());
-    try testing.expect(ctrl.prefetchEnabled() and ctrl.cacheEnabled());
-    try testing.expect(ecc.enabled());
+    for (test_variants) |variant| {
+        var ctrl: Ctrl = .init(variant);
+        var ecc: Ecc = .init(variant);
+        const intf = Ctrl.Regs.offsetOf("FRD_INTF_CTRL");
+        const frdcntl = Ctrl.Regs.offsetOf("FRDCNTL");
+        // Flash_disableCache, Flash_disablePrefetch, Flash_setWaitstates(4).
+        ctrl.write(intf, ctrl.read(intf, .w32) & ~@as(u32, frd_intf_ctrl_data_cache_en), .w32);
+        ctrl.write(intf, ctrl.read(intf, .w32) & ~@as(u32, frd_intf_ctrl_prefetch_en), .w32);
+        ctrl.write(frdcntl, (ctrl.read(frdcntl, .w32) & ~@as(u32, frdcntl_rwait)) | 4 << 8, .w32);
+        // Flash_enableCache, Flash_enablePrefetch, Flash_enableECC.
+        ctrl.write(intf, ctrl.read(intf, .w32) | frd_intf_ctrl_data_cache_en, .w32);
+        ctrl.write(intf, ctrl.read(intf, .w32) | frd_intf_ctrl_prefetch_en, .w32);
+        const ecc_enable = Ecc.Regs.offsetOf("ECC_ENABLE");
+        ecc.write(ecc_enable, (ecc.read(ecc_enable, .w32) & ~@as(u32, 0xF)) | ecc_enable_key, .w32);
+        try testing.expectEqual(4, ctrl.waitStates());
+        try testing.expect(ctrl.prefetchEnabled() and ctrl.cacheEnabled());
+        try testing.expect(ecc.enabled());
+    }
 }
 
 test "flash semaphore: keyed claim while free, release" {
