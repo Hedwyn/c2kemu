@@ -10,6 +10,7 @@ a starting point for your own firmware.
 | [`led_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/led_blink) | Toggles LED4 (GPIO12) every 500 ms, from RAM | basic run, pin log, waveforms |
 | [`flash_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_blink) | Same, linked to flash as production firmware | boot from flash, RAM functions |
 | [`timer_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
+| [`timer_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_isr) | Blink from a CPU Timer0 ISR, main loop in `IDLE` (F28P65x, F28004x) | interrupts, PIE, `IDLE` |
 | [`watchdog_reset`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |

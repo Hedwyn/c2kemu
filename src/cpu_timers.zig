@@ -14,10 +14,14 @@
 //!
 //! Counters are not stepped: they are computed from elapsed cycles when the
 //! device is advanced, which happens before every access and when TIF is due.
-//! TIF and the interrupt request (TINT = TIF and TIE) are published on the trace
-//! bus as `cpu_timerN.TIF` and `cpu_timerN.TINT`; interrupt entry is left to the
-//! PIE, not modelled yet. Emulation modes (TCR.FREE/SOFT) and peripheral clock
-//! gating (PCLKCR0) are storage only.
+//! TIF and the interrupt request (TIF and TIE) are published on the trace bus as
+//! `cpu_timerN.TIF` and `cpu_timerN.TINT`.
+//!
+//! The interrupt (TINT0 to PIE channel 1.7, TINT1 to INT13, TINT2 to INT14) is
+//! a pulse each time TIM reaches 0 with TIE set, whether TIF is still set or
+//! not: ISRs commonly leave TIF set and still get one interrupt per period.
+//! Emulation modes (TCR.FREE/SOFT) and peripheral clock gating (PCLKCR0) are
+//! storage only.
 //!
 //! @date: 04.11.2026
 //! @author: Baptiste Pestourie
@@ -27,6 +31,7 @@ const std = @import("std");
 const mmio = @import("mmio.zig");
 const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
+const pie = @import("pie.zig");
 
 pub const frame_words = CpuTimer.Regs.len;
 
@@ -49,6 +54,8 @@ pub const CpuTimer = struct {
     clock_ctl: ?*const Timer2ClockCtl = null,
     /// Progress towards the next timer clock, in units of `Rate.den`.
     phase: u128 = 0,
+    /// Interrupt output (TINTn), null when not wired.
+    interrupt: ?pie.Line = null,
     /// Bus TIF/TINT changes are published on, and their signals.
     trace: ?*trace.Bus = null,
     tif_signal: trace.SignalId = 0,
@@ -121,10 +128,11 @@ pub const CpuTimer = struct {
         if (timer_clocks != 0) self.countDown(timer_clocks);
     }
 
-    /// Cycles until TIF sets. Once set, nothing changes on its own: TIM is only
+    /// Cycles until TIF sets, or with the interrupt wired and enabled, until
+    /// TIM next reaches 0. Otherwise nothing changes on its own: TIM is only
     /// observed through reads, which advance the device first.
     pub fn cyclesUntilChange(self: *const CpuTimer) u64 {
-        if (self.flag()) return std.math.maxInt(u64);
+        if (self.flag() and !self.interruptEnabled()) return std.math.maxInt(u64);
         const rate = self.clockRate() orelse return std.math.maxInt(u64);
         const steps: u128 = self.stepsToZero();
         const timer_clocks = @as(u128, self.prescaleCounter()) + 1 + (steps - 1) * (@as(u128, self.divideDown()) + 1);
@@ -152,6 +160,11 @@ pub const CpuTimer = struct {
 
     pub fn flag(self: *const CpuTimer) bool {
         return self.regs.get("TCR") & tcr_tif != 0;
+    }
+
+    /// TIE set with the interrupt output wired.
+    fn interruptEnabled(self: *const CpuTimer) bool {
+        return self.interrupt != null and self.regs.get("TCR") & tcr_tie != 0;
     }
 
     pub fn interruptRequest(self: *const CpuTimer) bool {
@@ -207,6 +220,9 @@ pub const CpuTimer = struct {
         const tcr = self.regs.get("TCR");
         self.regs.set("TCR", tcr | tcr_tif);
         self.publishChanges(tcr);
+        // Zero crossings within one advance are seen as one interrupt, the
+        // PIE flag latching them anyway.
+        if (tcr & tcr_tie != 0) if (self.interrupt) |line| line.raise();
     }
 
     /// Decrements until TIM next reaches 0: from 0, one reload to PRD first.
@@ -443,4 +459,31 @@ test "TIF and TINT published on the trace bus, cleared by reset" {
         try testing.expectEqual(e[0], event.signal);
         try testing.expectEqual(e[1], event.value);
     }
+}
+
+test "interrupt: one pulse per zero crossing with TIE set, TIF left set" {
+    const clocks: clk.Clocks = .{};
+    var p: pie.Pie = .{};
+    var timer: CpuTimer = .{ .clocks = &clocks, .interrupt = .ofCpu(&p, .int13) };
+    configure(&timer, 9, 0);
+    // TIE clear: TIF sets, no interrupt, nothing due afterwards.
+    timer.tick(9);
+    try testing.expect(timer.flag());
+    try testing.expectEqual(0, p.takeRequests());
+    try testing.expectEqual(std.math.maxInt(u64), timer.cyclesUntilChange());
+    // TIE set while TIF is set: no interrupt until the next zero.
+    timer.write(tcr_offset, tcr_tie, .w16);
+    try testing.expectEqual(0, p.takeRequests());
+    try testing.expectEqual(10, timer.cyclesUntilChange());
+    for (0..3) |_| {
+        timer.tick(timer.cyclesUntilChange());
+        try testing.expectEqual(1 << 12, p.takeRequests());
+        try testing.expect(timer.flag());
+    }
+    // TINT0 through its PIE channel.
+    p.channel_enables[0] = 1 << 6;
+    timer.interrupt = .ofRoute(&p, .{ .source = .timer0, .group = 1, .channel = 7 });
+    timer.tick(timer.cyclesUntilChange());
+    try testing.expectEqual(1, p.takeRequests());
+    try testing.expectEqual(1 << 6, p.flags[0]);
 }

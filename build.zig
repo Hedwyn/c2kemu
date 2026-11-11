@@ -83,6 +83,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("timer_poll_elf", .{
         .root_source_file = b.path("examples/timer_poll/timer_poll.out"),
     });
+    test_mod.addAnonymousImport("timer_isr_elf", .{
+        .root_source_file = b.path("examples/timer_isr/timer_isr.out"),
+    });
     test_mod.addAnonymousImport("rts_math_elf", .{
         .root_source_file = b.path("examples/rts_math/rts_math.out"),
     });

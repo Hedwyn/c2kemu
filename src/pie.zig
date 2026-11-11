@@ -132,6 +132,49 @@ pub const Route = struct {
     channel: u5,
 };
 
+/// Interrupt output of a peripheral, wired to a PIE channel or to a CPU line
+/// bypassing the groups. Peripherals hold an optional `Line`: null while the
+/// source is not wired (device without a route, unit tests without a PIE).
+pub const Line = struct {
+    pie: *Pie,
+    target: union(enum) {
+        channel: struct { group: u4, channel: u5 },
+        cpu: CpuLine,
+    },
+
+    /// Line of PIE channel `route`.
+    pub fn ofRoute(p: *Pie, route: Route) Line {
+        return .{ .pie = p, .target = .{ .channel = .{ .group = route.group, .channel = route.channel } } };
+    }
+
+    /// Line of CPU interrupt `line`.
+    pub fn ofCpu(p: *Pie, line: CpuLine) Line {
+        return .{ .pie = p, .target = .{ .cpu = line } };
+    }
+
+    /// Interrupt pulse: latches the channel flag (or requests the CPU line),
+    /// whatever the current line level.
+    pub fn raise(self: Line) void {
+        switch (self.target) {
+            .channel => |c| self.pie.raise(c.group, c.channel),
+            .cpu => |line| self.pie.raiseCpu(line),
+        }
+    }
+
+    /// Level of the line: a rising edge raises the interrupt.
+    pub fn set(self: Line, level: bool) void {
+        switch (self.target) {
+            .channel => |c| self.pie.setLine(c.group, c.channel, level),
+            .cpu => |line| self.pie.setCpuLine(line, level),
+        }
+    }
+};
+
+/// Line of `source` on `p`, null when `routes` does not wire it.
+pub fn lineOf(p: *Pie, routes: []const Route, source: Source) ?Line {
+    return Line.ofRoute(p, findRoute(routes, source) orelse return null);
+}
+
 /// Route of `source` in `routes`, null when the source is not wired.
 pub fn findRoute(routes: []const Route, source: Source) ?Route {
     for (routes) |route| {

@@ -79,6 +79,10 @@ pub const Peripherals = struct {
             .{ .clocks = &self.clocks },
             .{ .clocks = &self.clocks, .clock_ctl = &self.timer2_clock_ctl },
         };
+        // TINT1 and TINT2 bypass the PIE groups (INT13, INT14) on every device.
+        self.cpu_timers[0].interrupt = pie.lineOf(&self.pie, set.pie_routes, .timer0);
+        self.cpu_timers[1].interrupt = .ofCpu(&self.pie, .int13);
+        self.cpu_timers[2].interrupt = .ofCpu(&self.pie, .int14);
         self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timers[2] };
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
         for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
@@ -560,6 +564,94 @@ test "timer_poll: GPIO12 toggles every 500 ms of Timer2 overflows" {
     }
     // Period starts at the timer start, before the first toggle.
     try t.expect(events[1].time_ps > half_period_ps and events[1].time_ps < half_period_ps + 50 * 1_000_000_000);
+}
+
+/// timer_isr run until the third LED toggle: cycles of the toggles and the
+/// interrupt vectors taken, in order of first occurrence.
+const TimerIsrRun = struct { toggles: [3]u64, vectors: [2]u64 };
+
+fn runTimerIsr(use_idle: bool) !TimerIsrRun {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("timer_isr_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = test_device.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [64]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "GPIO12", "cpu.int_vector" } });
+    try bus.begin(arena);
+
+    // `use_idle` is initialized by the RTS boot: patched once in main.
+    const main_fn: memory.Address = @intCast(elf.findSymbol("main").?.value);
+    try t.expectEqual(.none, try cpu.runUntil(main_fn, 10_000_000));
+    try mem.write16(@intCast(elf.findSymbol("use_idle").?.value), @intFromBool(use_idle));
+
+    var run: TimerIsrRun = .{ .toggles = undefined, .vectors = @splat(0) };
+    var toggles: usize = 0;
+    var vectors: usize = 0;
+    // The first GPIO12 event is Board_initLed driving the LED off.
+    var gpio_events: usize = 0;
+    while (toggles < run.toggles.len) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
+        try t.expect(cpu.cycles < 100_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == cpu.int_vector_signal) {
+                if (vectors < run.vectors.len and std.mem.indexOfScalar(u64, run.vectors[0..vectors], event.value) == null) {
+                    run.vectors[vectors] = event.value;
+                    vectors += 1;
+                }
+            } else {
+                gpio_events += 1;
+                if (gpio_events > 1 and toggles < run.toggles.len) {
+                    run.toggles[toggles] = event.cycle;
+                    toggles += 1;
+                }
+            }
+        }
+    }
+    // Timer 1 counts milliseconds: 300 at the third toggle, plus at most 5 ms
+    // of the last run slice.
+    const millis = try mem.read32(@intCast(elf.findSymbol("millis").?.value));
+    try t.expect(millis >= 300 and millis <= 305);
+    return run;
+}
+
+test "timer_isr: Timer 0 ISR toggles GPIO12 every period, same timing with and without IDLE" {
+    const t = std.testing;
+    const idle = try runTimerIsr(true);
+    const spin = try runTimerIsr(false);
+    // INT1 (TINT0 through PIE group 1) and INT13 (TINT1).
+    for ([_]TimerIsrRun{ idle, spin }) |run| {
+        try t.expect(std.mem.indexOfScalar(u64, &run.vectors, 1) != null);
+        try t.expect(std.mem.indexOfScalar(u64, &run.vectors, 13) != null);
+        // 100 ms at 200 MHz between toggles. The interrupt is taken once the
+        // current instruction completes: a spinning loop adds up to its
+        // longest instruction of jitter, IDLE none.
+        for (run.toggles[1..], run.toggles[0 .. run.toggles.len - 1]) |toggle, previous| {
+            const period = toggle - previous;
+            try t.expect(period >= 20_000_000 - 8 and period <= 20_000_000 + 8);
+        }
+    }
+    try t.expectEqual(20_000_000, idle.toggles[1] - idle.toggles[0]);
+    // A spinning loop delays the entry by at most its longest instruction.
+    for (idle.toggles, spin.toggles) |a, b| try t.expect(@max(a, b) - @min(a, b) <= 8);
 }
 
 test "reduced set: absent modules are not attached, have no instance and no signal" {
