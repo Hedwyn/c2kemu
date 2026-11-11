@@ -16,7 +16,7 @@ device of its `preset`; default F28P65x):
 | C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
 | FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
 | Cycle counts | per instruction, as documented by TI |
-| Interrupts (PIE, `IER`/`IFR` dispatch) | not emulated |
+| Interrupts | PIE registers and vector table modelled, requests set `IFR`; interrupts not taken yet |
 | Pipeline effects, flash wait states | not modelled |
 | CPU2 (F28P65x), CLA | not emulated |
 

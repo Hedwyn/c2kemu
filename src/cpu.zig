@@ -9,7 +9,8 @@
 //! Scope is the instruction subset of `decode.zig`. TMU results are the
 //! correctly rounded value of the function, not the hardware algorithm, and
 //! FPU64 support is limited to the moves and conversions compilers emit for
-//! doubles. Not modelled yet: interrupts, C2xLP addressing (AMODE = 1,
+//! doubles. Interrupt requests from the PIE are collected into IFR, but not
+//! taken yet. Not modelled yet: interrupt entry, C2xLP addressing (AMODE = 1,
 //! PAGE0 = 1), C27x object mode (OBJMODE = 0, always decoded as C28x), EALLOW
 //! protection, FPU64 arithmetic.
 //!
@@ -34,6 +35,7 @@ const memory = @import("memory.zig");
 const decode_mod = @import("decode.zig");
 const reset_mod = @import("reset.zig");
 const hooks_mod = @import("hooks.zig");
+const pie_mod = @import("pie.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -247,6 +249,9 @@ pub const Cpu = struct {
     reset_controller: ?*reset_mod.Controller = null,
     /// Functions run by handlers instead of their code, see `attachHooks`.
     hooks: ?*hooks_mod.Table = null,
+    /// Source of interrupt requests, collected into IFR after an instruction
+    /// during which a device ran or was accessed.
+    pie: ?*pie_mod.Pie = null,
 
     acc: u32 = 0,
     p: u32 = 0,
@@ -326,6 +331,7 @@ pub const Cpu = struct {
             .entry = self.entry,
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
+            .pie = self.pie,
             .pc = self.entry,
             .cycles = self.cycles,
             .instructions = self.instructions,
@@ -992,8 +998,8 @@ pub const Cpu = struct {
         return outcome.event;
     }
 
-    /// Applies the repeat block (PC moved through its loop) and a pending device
-    /// reset.
+    /// Applies the repeat block (PC moved through its loop), interrupt requests
+    /// from the PIE and a pending device reset.
     fn finishSlow(self: *Cpu) void {
         @branchHint(.unlikely);
         if (self.rptb) |*block| {
@@ -1007,6 +1013,7 @@ pub const Cpu = struct {
             }
         }
         _ = self.mem.takeDeviceActivity();
+        if (self.pie) |pie| self.ifr |= pie.takeRequests();
         self.attention = self.rptb != null;
         if (self.reset_controller) |ctl| if (ctl.request) |cause| self.reset(cause);
     }

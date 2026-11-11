@@ -13,6 +13,7 @@ const dcc = @import("dcc.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const timers = @import("cpu_timers.zig");
+const pie = @import("pie.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
 const reset = @import("reset.zig");
@@ -42,6 +43,7 @@ pub const Peripherals = struct {
     /// Attached only when the set has one, see `flashSemaphore`.
     flash_semaphore: flash.FlashSemaphore = .{},
     reset_controller: reset.Controller = .{},
+    pie: pie.Pie = .{},
     /// Set by `attach`.
     set: *const PeripheralSet = undefined,
     // The watchdog, CPU timers, DCCs and controllers reference `clocks`, they
@@ -88,6 +90,7 @@ pub const Peripherals = struct {
         for (self.dcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
 
         try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
+        try mem.attach(gpa, pie.base, pie.frame_words, mmio.Device.of(pie.Pie, &self.pie));
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
         for (&self.cpu_timers, set.cpu_timers) |*timer, base| {
             try mem.attach(gpa, base, timers.frame_words, mmio.Device.of(timers.CpuTimer, timer));
@@ -114,14 +117,15 @@ pub const Peripherals = struct {
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
-    /// SYSCLK, the watchdog counter, CPU timer flags, `cpu.reset` and the MCAN
-    /// and DCAN interrupt lines.
+    /// SYSCLK, the watchdog counter, CPU timer flags, `cpu.reset`, the PIE group
+    /// requests and the MCAN and DCAN interrupt lines.
     pub fn connect(self: *Peripherals, gpa: std.mem.Allocator, bus: *trace.Bus) !void {
         try self.gpio.connect(gpa, bus);
         try self.clocks.connect(gpa, bus);
         try self.watchdog.connect(gpa, bus);
         for (&self.cpu_timers, cpu_timer_scopes) |*timer, scope| try timer.connect(gpa, bus, scope);
         try self.reset_controller.connect(gpa, bus);
+        try self.pie.connect(gpa, bus);
         for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.dcans(), self.set.dcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
     }

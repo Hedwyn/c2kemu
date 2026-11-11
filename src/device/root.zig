@@ -19,6 +19,7 @@ const watchdog = @import("../watchdog.zig");
 const dcc = @import("../dcc.zig");
 const flash = @import("../flash.zig");
 const gpio = @import("../gpio.zig");
+const pie = @import("../pie.zig");
 
 const Address = memory.Address;
 
@@ -111,6 +112,9 @@ pub const PeripheralSet = struct {
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
     flash_semaphore: ?Address,
+    /// PIE channels of the interrupt sources with a model. Instance sources
+    /// index the instance lists above.
+    pie_routes: []const pie.Route,
     variants: Variants,
 
     /// Instance capacities of `Peripherals`.
@@ -144,6 +148,13 @@ pub const PeripheralSet = struct {
         std.debug.assert(self.i2c.len <= max_i2c);
         std.debug.assert(self.mcan.len <= max_mcan);
         std.debug.assert(self.dcan.len <= max_dcan);
+        pie.assertValidRoutes(self.pie_routes);
+        for (self.pie_routes) |route| switch (route.source) {
+            .timer0, .wake => {},
+            .i2c, .i2c_fifo => |i| std.debug.assert(i < self.i2c.len),
+            .mcan0, .mcan1 => |i| std.debug.assert(i < self.mcan.len),
+            .dcan0, .dcan1 => |i| std.debug.assert(i < self.dcan.len),
+        };
         // Board files name buses `can.<name>` for MCAN and DCAN alike.
         inline for (.{ self.i2c, self.mcan ++ self.dcan }) |list| {
             for (list, 0..) |a, i| for (list[0..i]) |b| std.debug.assert(!std.mem.eql(u8, a.name, b.name));

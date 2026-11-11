@@ -38,6 +38,21 @@ pub const device: Device = .{
         .flash_ecc = 0x05FB00,
         // In the IPC_CPUXTOCPUX frame (0x5CE00).
         .flash_semaphore = 0x05CE24,
+        // C2000Ware `hw_ints.h`.
+        .pie_routes = &.{
+            .{ .source = .timer0, .group = 1, .channel = 7 },
+            .{ .source = .wake, .group = 1, .channel = 8 },
+            .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
+            .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
+            .{ .source = .{ .i2c = 1 }, .group = 8, .channel = 3 },
+            .{ .source = .{ .i2c_fifo = 1 }, .group = 8, .channel = 4 },
+            .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
+            .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
+            .{ .source = .{ .mcan0 = 0 }, .group = 9, .channel = 9 },
+            .{ .source = .{ .mcan1 = 0 }, .group = 9, .channel = 10 },
+            .{ .source = .{ .mcan0 = 1 }, .group = 11, .channel = 9 },
+            .{ .source = .{ .mcan1 = 1 }, .group = 11, .channel = 10 },
+        },
         .variants = .{ .clocks = .f28p65x, .reset = .f28p65x, .watchdog = .f28p65x, .dcc = .f28p65x, .flash = .f28p65x },
     },
     .default_preset = "LAUNCHXL-F28P65X",

@@ -55,11 +55,11 @@ kanban-plugin: board
 - [ ] F021 Flash API (F28004x): FMSTAT error bits (INVDAT when programming a 1 over a 0, CSTAT/PGV/EV), behaviour of commands issued while the FSM is busy (modelled: ignored), `Fapi_issueProgrammingCommandForEccAddresses`, `Fapi_doVerifyBy16bits`, `Fapi_calculateEcc`, OTP programming #later
 - [ ] DCAN: loopback / external loopback / silent+loopback test modes, direct message RAM access (TEST.RDA), DMA requests, debug suspend (INITDBG) #later
 - [ ] DCAN: check on hardware the byte-peripheral mapping of 16-bit / byte accesses (word address = byte address), BUSY duration, ES read-clear (LEC = 7), IF3 update side effects on NEWDAT / INTPND, acceptance with UMASK = 1 and MDIR = 0 (modelled: data frames to receive objects, remote frames to transmit objects only) #later
+- [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
 ## Todo
 
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
-- [ ] [[M10.1 PIE register model]] #M10
 - [ ] [[M10.2 Interrupt entry and IRET]] #M10
 - [ ] [[M10.3 ISR and fault ISA]] #M10
 - [ ] [[M10.4 CPU timer interrupts]] #M10
@@ -87,6 +87,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M10.1 PIE register model]] #M10
 - [x] [[M9.7 DCAN controller]] #M9
 - [x] [[M9.6 F021 Flash API model]] #M9
 - [x] [[M9.5 F28004x device]] #M9

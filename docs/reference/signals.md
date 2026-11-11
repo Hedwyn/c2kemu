@@ -13,6 +13,7 @@ Times are emulated time in picoseconds.
 | `cpu.reset` | | pulse during the first instruction after a device reset, holding its cause |
 | `cpu.halted` | 1 | end of run |
 | `cpu.stop_reason` | | reason of the end of run |
+| `pie.INT1` .. `pie.INT12` | 1 | PIE group interrupt request to the CPU, until its vector fetch |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |

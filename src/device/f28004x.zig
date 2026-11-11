@@ -42,6 +42,17 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,
             .flash_semaphore = null,
+            // C2000Ware `hw_ints.h`.
+            .pie_routes = &.{
+                .{ .source = .timer0, .group = 1, .channel = 7 },
+                .{ .source = .wake, .group = 1, .channel = 8 },
+                .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
+                .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
+                .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
+                .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
+                .{ .source = .{ .dcan0 = 1 }, .group = 9, .channel = 7 },
+                .{ .source = .{ .dcan1 = 1 }, .group = 9, .channel = 8 },
+            },
             .variants = .{ .clocks = .f28004x, .reset = .f28004x, .watchdog = .f28004x, .dcc = .f28004x, .flash = .f28004x },
         },
         .default_preset = "LAUNCHXL-F280049C",
