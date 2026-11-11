@@ -25,7 +25,7 @@ device of its `preset`; default F28P65x):
 | | Status |
 |---|---|
 | Memory map (RAM, flash banks, OTP, ROM, peripheral frames) | region addresses and sizes, per device |
-| Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model (F28P65x) |
+| Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model (F28P65x v3, F28004x F021) |
 | Access protection (EALLOW, DCSM) | not modelled |
 | Boot ROM | not emulated: execution starts at 0x80000 or at the ELF entry point |
 | `Device_cal` (analog trims, TI OTP or boot ROM) | returns at once, nothing trimmed |
@@ -42,7 +42,7 @@ device of its `preset`; default F28P65x):
 | I2C | A/B: controller mode, 7-bit addressing, polled | A: same |
 | MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers, polled | none on the device |
 | DCAN | CANA: initialization only | CANA/CANB: initialization only |
-| Flash wrapper | registers; programming through TI's Flash API functions | registers; Flash API not modelled yet |
+| Flash wrapper | registers; programming through TI's Flash API functions | registers; programming through TI's F021 Flash API functions |
 | Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |
 
 ## Resets

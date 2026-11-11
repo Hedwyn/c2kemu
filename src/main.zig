@@ -382,15 +382,18 @@ pub fn main(init: std.process.Init) !void {
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
     // Flash API functions linked by the image run as the device's flash API model.
-    var flash_api: ?emu.flash_api.Model = if (device.flash_api) |api| switch (api) {
-        .f28p65x_v3 => .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) },
+    var flash_api: ?FlashApiModel = if (device.flash_api) |api| switch (api) {
+        .f28p65x_v3 => .{ .f28p65x_v3 = .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) } },
+        .f28004x_f021 => .{ .f28004x_f021 = .{ .fsm = .init(device, &periph.clocks, periph.flashSemaphore()) } },
     } else null;
     var hook_table: emu.hooks.Table = .{};
-    if (flash_api) |*model| {
-        const flash_api_specs = model.specs();
-        try hook_table.addSymbols(arena, &elf, &flash_api_specs);
-        if (hook_table.hooks.items.len != 0) try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
-    }
+    if (flash_api) |*api| switch (api.*) {
+        inline else => |*model| {
+            const flash_api_specs = model.specs();
+            try hook_table.addSymbols(arena, &elf, &flash_api_specs);
+            if (hook_table.hooks.items.len != 0) try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
+        },
+    };
     try hook_table.add(arena, .{ .name = "Device_cal", .address = device.device_cal, .handler = emu.hooks.return_at_once });
     try hook_table.connect(arena, &bus);
     cpu.attachHooks(&hook_table);
@@ -539,10 +542,19 @@ pub fn main(init: std.process.Init) !void {
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
     try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
-    if (flash_api) |model| if (model.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{model.fsm.ignored_commands});
+    if (flash_api) |api| switch (api) {
+        .f28p65x_v3 => |model| if (model.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{model.fsm.ignored_commands}),
+        .f28004x_f021 => |model| if (model.busy_commands != 0) try out.print("{d} flash commands issued while the flash state machine was busy, ignored\n", .{model.busy_commands}),
+    };
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
 }
+
+/// Flash API front-end of the device (`device.FlashApi`).
+const FlashApiModel = union(emu.device.FlashApi) {
+    f28p65x_v3: emu.flash_api.Model,
+    f28004x_f021: emu.flash_api_f021.Model,
+};
 
 /// Run loop: the CPU runs in slices, trace output is written between them.
 const Run = struct {

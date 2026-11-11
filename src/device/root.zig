@@ -72,6 +72,8 @@ pub const FlashTiming = struct {
 pub const FlashApi = enum {
     /// `FAPI_F28P65x_EABI_v3` (`flash_api.zig`).
     f28p65x_v3,
+    /// `F021_API_F28004x_FPU32[_EABI]` (`flash_api_f021.zig`).
+    f28004x_f021,
 };
 
 /// On-chip module instance: name in board files and on the command line

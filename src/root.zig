@@ -31,6 +31,7 @@ pub const decode = @import("decode.zig");
 pub const cpu = @import("cpu.zig");
 pub const hooks = @import("hooks.zig");
 pub const flash_api = @import("flash_api.zig");
+pub const flash_api_f021 = @import("flash_api_f021.zig");
 pub const flash_fsm = @import("flash_fsm.zig");
 pub const probes = @import("probes.zig");
 pub const util = @import("util/root.zig");

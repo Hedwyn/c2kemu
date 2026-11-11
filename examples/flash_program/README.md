@@ -1,8 +1,11 @@
 # flash_program
 
-Programs the on-chip flash from the application with the C2000Ware flash API
-(`FAPI_F28P65x_EABI_v3.00.02.lib`), as a firmware updater or a parameter
-store would:
+Programs the on-chip flash from the application with the C2000Ware flash API,
+as a firmware updater or a parameter store would. Built for the F28P65x
+(`FAPI_F28P65x_EABI_v3.00.02.lib`) by default; the F28004x build is
+described [below](#f28004x-build).
+
+On the F28P65x:
 
 1. Claims the flash pump semaphore and allocates bank 2 to CPU1.
 2. `Fapi_initializeAPI`, `Fapi_setActiveFlashBank(Fapi_FlashBank0)`.
@@ -79,3 +82,33 @@ The `Fapi_*` functions run as the emulator's Flash API model. GPIO12 goes low
 
 With `--flash_image <file>`, the programmed sector is saved at the end of the
 run and found again by the next run using the same file.
+
+## F28004x build
+
+```
+make DEVICE=f28004x
+```
+
+Builds `f28004x/flash_program.out` with the F021 flash API
+(`F021_API_F28004x_FPU32_EABI.lib`). Same sequence, with these differences:
+
+* no flash pump semaphore nor bank allocation (single-core device);
+* target: sector 0 of bank 1 (0x90000-0x90FFF, 8 KB), so the two-bank
+  F280049 only; the image uses bank 0 only;
+* `Fapi_setActiveFlashBank(Fapi_FlashBank1)`; the library enables every
+  sector before each command (no `Fapi_setupBankSectorEnable` call);
+* the block is programmed with four `Fapi_issueProgrammingCommand` calls of
+  one 128-bit row each (`Fapi_AutoEccGeneration`);
+* a successful command leaves the FSM status (FMSTAT) at 0;
+* LED: GPIO23 (`DEVICE_GPIO_PIN_LED1` on the LAUNCHXL-F280049C).
+
+In the emulator, with the LaunchPad preset (a board file holding
+`preset = "LAUNCHXL-F280049C"`):
+
+```
+zig-out/bin/c2kemu examples/flash_program/f28004x/flash_program.out \
+    --board f280049.toml --max_time 100ms --log_pins
+```
+
+GPIO23 goes low (LED on) at 26.7 ms, after the 15 ms sector erase and four
+150 µs row programs at 100 MHz. Not run on F28004x hardware.

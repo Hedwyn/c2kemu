@@ -37,6 +37,8 @@ Hex images must be produced with 16-bit words:
 Firmware linking TI's Flash API library (`Fapi_*`) erases and programs flash
 in the emulator. Nothing has to be configured: the library functions are
 detected by their symbols and replaced by a model of the flash state machine.
+The device picks the library modelled: `FAPI_F28P65x_EABI_v3` on the F28P65x,
+the F021 library (`F021_API_F28004x_FPU32[_EABI]`) on the F28004x.
 
 ```
 make -C examples/flash_program
@@ -56,10 +58,19 @@ The LED turns on once the sector is erased, programmed and verified. What the
 model reproduces:
 
 * erase sets a sector to 0xFFFF; programming can only clear bits;
-* sectors are protected until enabled with `Fapi_setupBankSectorEnable`;
-* operations take the datasheet's typical time (15 ms per sector erase,
-  62.5 µs per 128 bits programmed);
-* commands are ignored while CPU1 does not hold the flash pump semaphore.
+* F28P65x: sectors are protected until enabled with
+  `Fapi_setupBankSectorEnable`; F28004x: the library enables every sector
+  before each command;
+* operations take the datasheet's typical time (15 ms per sector erase on
+  both devices; 62.5 µs per 128 bits programmed on the F28P65x, 150 µs on the
+  F28004x);
+* F28P65x: commands are ignored while CPU1 does not hold the flash pump
+  semaphore;
+* F28004x: a command issued while the state machine is busy is ignored (the
+  library does not check); their count is printed after the run.
+
+The F28004x build of the example (`make -C examples/flash_program
+DEVICE=f28004x`) programs sector 0 of bank 1 and needs the two-bank F280049.
 
 ECC is not modelled. The symbols must be present: the first ELF image of the
 run provides them.

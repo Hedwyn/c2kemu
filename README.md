@@ -172,12 +172,13 @@ printed after the run when non-zero.
 
 Firmware linking TI's Flash API library (`Fapi_*`) erases and programs flash
 in the emulator: the library functions are not executed but replaced by a
-model of the flash state machine. Erase sets a 2 KB sector to 0xFFFF, program
-ANDs data into flash, sectors stay write/erase protected unless enabled with
-`Fapi_setupBankSectorEnable`, and the state machine stays busy for the
-datasheet's typical durations (15 ms per sector erase, 62.5 µs per 128 bits
-programmed). Commands are ignored while CPU1 does not hold the flash pump
-semaphore (`IPC_claimFlashSemaphore`). ECC is not modelled.
+model of the flash state machine (F28P65x Flash API v3, F28004x F021 Flash
+API). Erase sets a sector to 0xFFFF, program ANDs data into flash, and the
+state machine stays busy for the datasheet's typical durations. On the
+F28P65x, sectors stay write/erase protected unless enabled with
+`Fapi_setupBankSectorEnable`, and commands are ignored while CPU1 does not
+hold the flash pump semaphore (`IPC_claimFlashSemaphore`). ECC is not
+modelled.
 
 ```
 zig-out/bin/c2kemu examples/flash_program/flash_program.out --max_time 100ms --log_pins

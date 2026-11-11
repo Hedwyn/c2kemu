@@ -22,10 +22,10 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
         .regions = regions,
         // Banks of 16 sectors of 8 KB.
         .flash = .{ .start = 0x080000, .bank_count = bank_count, .sectors_per_bank = 16, .sector_words = 0x1000 },
-        // Provisional: not checked against the datasheet yet; no F28004x Flash
-        // API front-end uses them.
-        .flash_timing = .{ .program_granule_words = 8, .program_granule_ps = 150_000_000, .erase_sector_ps = 20_000_000_000 },
-        .flash_api = null,
+        // Datasheet typ. values at 100 MHz (SPRS945): 150 us per 128 data
+        // bits, 15 ms per 8 KB sector erase (< 25 write/erase cycles).
+        .flash_timing = .{ .program_granule_words = 8, .program_granule_ps = 150_000_000, .erase_sector_ps = 15_000_000_000 },
+        .flash_api = .f28004x_f021,
         // Start of flash bank 0.
         .flash_entry = 0x080000,
         // In TI OTP.

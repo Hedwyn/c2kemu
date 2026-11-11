@@ -52,10 +52,10 @@ kanban-plugin: board
 - [ ] Real time: emulation thread preempted on its pinned core sends frames late (32 / 12052 of the production bootloader's frames in 60 s, up to 1.5 ms): SCHED_FIFO when permitted (CAP_SYS_NICE / RLIMIT_RTPRIO), `/dev/cpu_dma_latency`, isolated core; test on a host with privileges #M8
 - [ ] Bench: MIPS move by up to 6 % with the placement of code the bench never runs (`mcan_echo` after the trace ring rewrite); `Cpu.run` aligned to 64 bytes, `mcan_echo` still −3 % vs the M8 baseline. Look at hot loop alignment inside `Cpu.run` #later
 - [ ] CLI: debug builds panic at start when the run is not paced (`Spool.init` with an empty ring buffer, `ring.zig` asserts `len >= 2`); release builds unaffected #later
+- [ ] F021 Flash API (F28004x): FMSTAT error bits (INVDAT when programming a 1 over a 0, CSTAT/PGV/EV), behaviour of commands issued while the FSM is busy (modelled: ignored), `Fapi_issueProgrammingCommandForEccAddresses`, `Fapi_doVerifyBy16bits`, `Fapi_calculateEcc`, OTP programming #later
 ## Todo
 
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
-- [ ] [[M9.6 F021 Flash API model]] #M9
 - [ ] [[M9.7 DCAN controller]] #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M10.1 PIE register model]] #M10
@@ -86,6 +86,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M9.6 F021 Flash API model]] #M9
 - [x] [[M9.5 F28004x device]] #M9
 - [x] [[M9.4 Examples per device]] #M9
 - [x] [[M9.3 Model variants]] #M9

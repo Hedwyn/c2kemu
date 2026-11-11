@@ -8,6 +8,10 @@
 //! which acts on the emulated flash. Sector protection is set through
 //! `Fapi_setupBankSectorEnable` (CMDWEPROTA/B).
 //!
+//! The types and helpers shared by the TI Flash API libraries (status codes,
+//! blank check / verify, library info) are public here, for the other
+//! front-ends (`flash_api_f021.zig`).
+//!
 //! Not modelled: ECC (`Fapi_calculateEcc` returns 0, ECC buffers are ignored),
 //! OTP programming, bank erase, FSM suspend, the CPU time of blank check and
 //! verify (charged as the default hook cost), the bank allocation to CPU1
@@ -53,7 +57,9 @@ pub const Status = enum(u16) {
     error_invalid_bank = 506,
     error_invalid_address = 507,
     error_async_incorrect_data_buffer_length = 509,
+    error_async_incorrect_ecc_buffer_length = 510,
     error_async_data_ecc_buffer_length_mismatch = 511,
+    error_feature_not_available = 512,
 };
 
 /// `Fapi_FlashStateCommandsType`.
@@ -66,10 +72,19 @@ pub const Command = enum(u16) {
 };
 
 /// Version reported by `Fapi_getLibraryInfo`: 3.00.02, production.
-pub const library_version = [3]u16{ 3, 0, 2 };
-const production_status = 4;
+pub const library_info: LibraryInfo = .{ .version = .{ 3, 0, 2 } };
+
+/// `Fapi_LibraryInfoType` fields that differ between libraries; the others
+/// are fixed (production status, little-endian).
+pub const LibraryInfo = struct {
+    /// Major, minor, revision.
+    version: [3]u16,
+    technology_type: u16 = 0,
+    compiler_version: u32 = 0,
+};
+pub const production_status = 4;
 /// `LOW_BYTE_FIRST`: the C28x is little-endian.
-const low_byte_first = 1;
+pub const low_byte_first = 1;
 
 pub const Model = struct {
     fsm: flash_fsm.Fsm,
@@ -211,31 +226,37 @@ pub const Model = struct {
         call.setReturn(.u16, 0);
     }
 
-    // Fapi_LibraryInfoType Fapi_getLibraryInfo(void): returned in the structure at XAR6.
+    // Fapi_LibraryInfoType Fapi_getLibraryInfo(void)
     fn getLibraryInfo(_: *Model, call: *Call) anyerror!void {
-        const out: Address = @truncate(call.cpu.xar[6]);
-        if (out == 0) return;
-        const mem = call.cpu.mem;
-        for (library_version, 0..) |value, k| try mem.write16(out + @as(Address, @intCast(k)), value);
-        try mem.write16(out + 3, production_status);
-        // u32ApiBuildNumber, u8ApiTechnologyType, u8ApiTechnologyRevision.
-        try mem.write32(out + 4, 0);
-        try mem.write16(out + 6, 0);
-        try mem.write16(out + 7, 0);
-        try mem.write16(out + 8, low_byte_first);
-        // u32ApiCompilerVersion, 32-bit aligned.
-        try mem.write32(out + 10, 0);
+        try writeLibraryInfo(call, library_info);
     }
 };
 
-fn setStatus(call: *Call, status: Status) void {
+/// `Fapi_getLibraryInfo` result, written to the structure at XAR6 (struct
+/// return).
+pub fn writeLibraryInfo(call: *Call, info: LibraryInfo) memory.Error!void {
+    const out: Address = @truncate(call.cpu.xar[6]);
+    if (out == 0) return;
+    const mem = call.cpu.mem;
+    for (info.version, 0..) |value, k| try mem.write16(out + @as(Address, @intCast(k)), value);
+    try mem.write16(out + 3, production_status);
+    // u32ApiBuildNumber, u8ApiTechnologyType, u8ApiTechnologyRevision.
+    try mem.write32(out + 4, 0);
+    try mem.write16(out + 6, info.technology_type);
+    try mem.write16(out + 7, 0);
+    try mem.write16(out + 8, low_byte_first);
+    // u32ApiCompilerVersion, 32-bit aligned.
+    try mem.write32(out + 10, info.compiler_version);
+}
+
+pub fn setStatus(call: *Call, status: Status) void {
     call.setReturn(.u16, @intFromEnum(status));
 }
 
 /// Compares `length` 32-bit words at `address` with the buffer at `expected`,
 /// or with 0xFFFFFFFF when null. On the first mismatch, the status word gets
 /// its address, the flash value and the expected value.
-fn compare(geometry: device.FlashGeometry, mem: *memory.Memory, address: Address, length: u32, expected: ?Address, status_word: Address) memory.Error!Status {
+pub fn compare(geometry: device.FlashGeometry, mem: *memory.Memory, address: Address, length: u32, expected: ?Address, status_word: Address) memory.Error!Status {
     if (length == 0) return .success;
     const last = @as(u64, address) + 2 * @as(u64, length) - 1;
     if (!geometry.contains(address) or last >= geometry.end()) return .error_invalid_address;

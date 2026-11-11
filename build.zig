@@ -93,6 +93,10 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("flash_program_elf", .{
         .root_source_file = b.path("examples/flash_program/flash_program.out"),
     });
+    // F28004x build (`make -C examples/flash_program DEVICE=f28004x`): F021 Flash API.
+    test_mod.addAnonymousImport("flash_program_f28004x_elf", .{
+        .root_source_file = b.path("examples/flash_program/f28004x/flash_program.out"),
+    });
     test_mod.addAnonymousImport("i2c_eeprom_elf", .{
         .root_source_file = b.path("examples/i2c_eeprom/i2c_eeprom.out"),
     });
