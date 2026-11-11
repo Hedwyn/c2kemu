@@ -8,8 +8,9 @@ the licenses listed in the manifest shipped with C2000Ware.
 Third-party content
 -------------------
 
-common/28p65x_flash_lnk_cpu1.cmd is derived from C2000Ware's
-28p65x_generic_flash_lnk_cpu1.cmd (device_support/f28p65x), licensed by
+common/f28p65x/flash_lnk.cmd and common/f28004x/flash_lnk.cmd are derived
+from C2000Ware's 28p65x_generic_flash_lnk_cpu1.cmd (device_support/f28p65x)
+and 28004x_generic_flash_lnk.cmd (device_support/f28004x), licensed by
 Texas Instruments under BSD-3-Clause:
 
   Copyright (C) Texas Instruments Incorporated - http://www.ti.com

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// LAUNCHXL-F28P65X bring-up shared by the flash-linked examples.
+// LaunchPad bring-up shared by the flash-linked examples.
 //
 // @date: 04.11.2026
 // @author: Baptiste Pestourie

@@ -54,7 +54,6 @@ kanban-plugin: board
 - [ ] CLI: debug builds panic at start when the run is not paced (`Spool.init` with an empty ring buffer, `ring.zig` asserts `len >= 2`); release builds unaffected #later
 ## Todo
 
-- [ ] [[M9.4 Examples per device]] #M9
 - [ ] [[M9.5 F28004x device]] #M9
 - [ ] [[M9.6 F021 Flash API model]] #M9
 - [ ] [[M9.7 DCAN controller]] #M9
@@ -87,6 +86,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M9.4 Examples per device]] #M9
 - [x] [[M9.3 Model variants]] #M9
 - [x] [[M9.2 Device peripheral set]] #M9
 - [x] [[M9.1 Device descriptor]] #M9

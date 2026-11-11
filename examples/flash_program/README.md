@@ -13,7 +13,7 @@ store would:
 
 Before each erase/program command only the target sector is unprotected
 (`Fapi_setupBankSectorEnable`). Bank 2 holds no code or data of the image
-(see `examples/common/28p65x_flash_lnk_cpu1.cmd`). The flash API library and
+(see `examples/common/f28p65x/flash_lnk.cmd`). The flash API library and
 all application code run from RAM.
 
 Result: LED4 (GPIO12, active low) on steady = pass, blinking at 5 Hz = fail.

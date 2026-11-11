@@ -37,9 +37,20 @@ to it. The constraints come from what is emulated:
 
 The examples use two flag sets, both usable as a template.
 
+### Target device
+
+`make DEVICE=<device>` selects the device the examples are built for
+(`f28p65x` by default). `examples/device.mk` maps it to the C2000Ware paths,
+CPU flags and libraries of that device; `examples/common/<device>/` holds the
+board clock configuration and the flash linker command file. Each example
+Makefile lists the devices it is ported to (`DEVICES`); building it for another
+device stops with an error. F28P65x outputs are written next to the example
+sources, other devices' into `examples/<example>/<device>/`.
+
 ### Flash-linked (production)
 
-`examples/common.mk`, shared by all examples except `led_blink`:
+`examples/common.mk`, shared by all examples except `led_blink` (F28P65x
+values shown):
 
 ```make
 CFLAGS := --abi=eabi -v28 -ml -mt --float_support=fpu64 --tmu_support=tmu0 \
