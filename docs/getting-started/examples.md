@@ -16,6 +16,7 @@ a starting point for your own firmware.
 | [`nmi_watchdog`](https://github.com/Hedwyn/c2kemu/tree/master/examples/nmi_watchdog) | Forced NMI handled, then left set until the NMI watchdog resets the device (F28P65x, F28004x) | NMI, NMI watchdog reset |
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
 | [`int_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/int_math) | 16/32-bit integer arithmetic, multiplies, conditional moves (C at -O4 plus an assembly kernel) | instruction coverage, flags |
+| [`float_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/float_math) | 16-bit float conversions, multiply-accumulate, clamps, TMU per-unit conversions, FPU special values (C at -O4 plus an assembly kernel) | instruction coverage, FPU flags |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
 | [`i2c_eeprom_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom_isr) | Same test, data moved by I2C FIFO interrupts (F28P65x, F28004x) | I2C interrupts |
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |

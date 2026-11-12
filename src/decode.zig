@@ -297,6 +297,16 @@ pub const Op = enum {
     i32tof32_rah_mem32, // I32TOF32 RaH,mem32
     ui32tof32, // UI32TOF32 RaH,RbH
     eisqrtf32, // EISQRTF32 RaH,RbH
+    i16tof32, // I16TOF32 RaH,RbH
+    i16tof32_rah_mem16, // I16TOF32 RaH,mem16
+    ui16tof32, // UI16TOF32 RaH,RbH
+    ui16tof32_rah_mem16, // UI16TOF32 RaH,mem16
+    f32toi16r, // F32TOI16R RaH,RbH
+    f32toui16, // F32TOUI16 RaH,RbH
+    f32toui16r, // F32TOUI16R RaH,RbH
+    mov16_mem16_rah, // MOV16 mem16,RaH
+    maxf32_imm, // MAXF32 RaH,#16FHi
+    minf32_imm, // MINF32 RaH,#16FHi
 
     // Parallel FPU arithmetic with a MOV32 load (RdH = mem32) or store (mem32 = RdH).
     mpyf32_mov32_load, // MPYF32 RaH,RbH,RcH || MOV32 RdH,mem32
@@ -305,6 +315,18 @@ pub const Op = enum {
     mpyf32_mov32_store, // MPYF32 RaH,RbH,RcH || MOV32 mem32,RdH
     addf32_mov32_store, // ADDF32 RaH,RbH,RcH || MOV32 mem32,RdH
     subf32_mov32_store, // SUBF32 RaH,RbH,RcH || MOV32 mem32,RdH
+    // MACF32 R3H,R2H,RaH,RbH,RcH || MOV32 RdH,mem32: R3H += R2H, RaH = RbH * RcH.
+    macf32_r3_mov32_load,
+    // MACF32 R7H,R6H,RaH,RbH,RcH || MOV32 RdH,mem32: R7H += R6H, RaH = RbH * RcH.
+    macf32_r7_mov32_load,
+
+    // Parallel FPU pairs on registers only.
+    // MPYF32 RaH,RbH,RcH || ADDF32 RdH,ReH,RfH (imm = ReH | RfH << 3); also
+    // written MACF32 R3H/R7H,...
+    mpyf32_addf32,
+    mpyf32_subf32, // MPYF32 RaH,RbH,RcH || SUBF32 RdH,ReH,RfH (imm = ReH | RfH << 3)
+    maxf32_mov32, // MAXF32 RaH,RbH || MOV32 RcH,RdH
+    minf32_mov32, // MINF32 RaH,RbH || MOV32 RcH,RdH
 
     // TMU.
     divf32, // DIVF32 RaH,RbH,RcH
@@ -313,6 +335,8 @@ pub const Op = enum {
     cospuf32, // COSPUF32 RaH,RbH
     atanpuf32, // ATANPUF32 RaH,RbH
     quadf32, // QUADF32 RaH,RbH,RcH,RdH
+    mpy2pif32, // MPY2PIF32 RaH,RbH
+    div2pif32, // DIV2PIF32 RaH,RbH
 
     // FPU64: low halves (RaL) and double-precision conversions.
     mov32_ral_mem32, // MOV32 RaL,mem32{,CNDF}
@@ -492,6 +516,18 @@ pub const Op = enum {
             .i32tof32, .i32tof32_rah_mem32 => "I32TOF32",
             .ui32tof32 => "UI32TOF32",
             .eisqrtf32 => "EISQRTF32",
+            .i16tof32, .i16tof32_rah_mem16 => "I16TOF32",
+            .ui16tof32, .ui16tof32_rah_mem16 => "UI16TOF32",
+            .f32toi16r => "F32TOI16R",
+            .f32toui16 => "F32TOUI16",
+            .f32toui16r => "F32TOUI16R",
+            .mov16_mem16_rah => "MOV16",
+            .maxf32_imm, .maxf32_mov32 => "MAXF32",
+            .minf32_imm, .minf32_mov32 => "MINF32",
+            .mpyf32_addf32, .mpyf32_subf32 => "MPYF32",
+            .macf32_r3_mov32_load, .macf32_r7_mov32_load => "MACF32",
+            .mpy2pif32 => "MPY2PIF32",
+            .div2pif32 => "DIV2PIF32",
             .divf32 => "DIVF32",
             .sqrtf32 => "SQRTF32",
             .sinpuf32 => "SINPUF32",
@@ -795,7 +831,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xF0, 0xF1 => .{ .op = .xorb_ax_imm8, .reg = a, .imm = lo },
         0xF2, 0xF3 => .{ .op = .xor_loc16_ax, .reg = a, .loc = lo },
         0xE0, 0xE3 => switch (lo) {
-            0x00...0x2F => parallelF32(hi, lo, w1),
+            0x00...0x3F, 0xC0...0xCF => parallelF32(hi, lo, w1),
             0xF2 => if (hi == 0xE3) .{ .op = .vmov32_vcrc_mem32, .size = 2, .loc = @truncate(w1) } else null,
             else => null,
         },
@@ -807,6 +843,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0xC2 => .{ .op = .vcrc32h_1, .size = 2, .loc = @truncate(w1) },
             0x02 => .{ .op = .mov32_mem32_ral, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x03 => .{ .op = .mov32_mem32_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x13 => .{ .op = .mov16_mem16_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x70 => fpuRegs(.mpy2pif32, w1),
+            0x71 => fpuRegs(.div2pif32, w1),
             0x74 => fpuRegs(.divf32, w1),
             0x77 => fpuRegs(.sqrtf32, w1),
             0x78 => fpuRegs(.sinpuf32, w1),
@@ -820,6 +859,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             },
             0x84 => .{ .op = .ui32tof32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x88 => .{ .op = .i32tof32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0xC4 => .{ .op = .ui16tof32_rah_mem16, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0xC8 => .{ .op = .i16tof32_rah_mem16, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x90...0x9F => .{ .op = .mov32_ral_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1), .cond = @truncate(lo) },
             0xA0...0xAF => .{ .op = .mov32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1), .cond = @truncate(lo) },
             else => null,
@@ -840,8 +881,11 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x89 => fpuRegs(.i32tof32, w1),
             0x8A => fpuRegs(.f32toui32, w1),
             0x8B => fpuRegs(.ui32tof32, w1),
-            // Bit 15 of the second word selects F32TOI16R (rounding), not supported.
-            0x8C => if (w1 & 0x8000 == 0) fpuRegs(.f32toi16, w1) else null,
+            // Bit 15 of the second word selects the rounding variant.
+            0x8C => fpuRegs(if (w1 & 0x8000 == 0) .f32toi16 else .f32toi16r, w1),
+            0x8D => fpuRegs(.i16tof32, w1),
+            0x8E => fpuRegs(if (w1 & 0x8000 == 0) .f32toui16 else .f32toui16r, w1),
+            0x8F => fpuRegs(.ui16tof32, w1),
             0x90 => fpuRegs(.f64tof32, w1),
             0x91 => fpuRegs(.f32tof64, w1),
             0x92 => fpuRegs(.eisqrtf32, w1),
@@ -849,6 +893,12 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x95 => fpuRegs(.absf32, w1),
             0x96 => fpuRegs(.maxf32, w1),
             0x97 => fpuRegs(.minf32, w1),
+            // RcH in w1(8:6), RdH in w1(11:9).
+            0x9C, 0x9D => blk: {
+                var instr = fpuRegs(if (lo == 0x9C) .maxf32_mov32 else .minf32_mov32, w1);
+                instr.reg4 = @truncate(w1 >> 9);
+                break :blk instr;
+            },
             0xA0...0xAF => condFpuRegs(.negf32, lo, w1),
             0xC0...0xCF => condFpuRegs(.mov32_rah_rbh, lo, w1),
             else => null,
@@ -857,6 +907,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x00 => fpuRegs(.mpyf32, w1),
             0x10 => fpuRegs(.addf32, w1),
             0x20 => fpuRegs(.subf32, w1),
+            0x40...0x43 => parallelMpyF32(.mpyf32_addf32, lo, w1),
+            0x50...0x53 => parallelMpyF32(.mpyf32_subf32, lo, w1),
             else => null,
         },
         0xE8 => switch (lo) {
@@ -864,6 +916,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x00...0x07 => .{ .op = .moviz, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
             0x08...0x0F => .{ .op = .movxi, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
             0x10...0x17 => .{ .op = .cmpf32_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x20...0x27 => .{ .op = .maxf32_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x30...0x37 => .{ .op = .minf32_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
             // 16-bit float immediate split as w0(5:0):w1(15:6), RbH in w1(5:3), RaH in w1(2:0).
             0x40...0x7F => .{ .op = .mpyf32_imm, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .imm = (@as(u32, lo & 0x3F) << 10) | (w1 >> 6) },
             0x80...0xBF => .{ .op = .addf32_imm, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .imm = (@as(u32, lo & 0x3F) << 10) | (w1 >> 6) },
@@ -983,8 +1037,18 @@ fn condFpuRegs(op: Op, lo: u8, w1: u16) Instruction {
     return instr;
 }
 
-/// MPYF32/ADDF32/SUBF32 RaH,RbH,RcH || MOV32 (load for 0xE3, store for 0xE0).
-/// Operation in w0(5:4), RcH in w0(3:1), RbH in w0(0):w1(15:14), RaH in
+/// MPYF32 RaH,RbH,RcH || ADDF32/SUBF32 RdH,ReH,RfH: RfH in w0(1:0):w1(15),
+/// ReH in w1(14:12), RdH in w1(11:9), RcH in w1(8:6), RbH in w1(5:3), RaH in
+/// w1(2:0).
+fn parallelMpyF32(op: Op, lo: u8, w1: u16) Instruction {
+    var instr = fpuRegs(op, w1);
+    instr.reg4 = @truncate(w1 >> 9);
+    instr.imm = (w1 >> 12) & 7 | (@as(u32, lo & 3) << 1 | w1 >> 15) << 3;
+    return instr;
+}
+
+/// MPYF32/ADDF32/SUBF32/MACF32 RaH,RbH,RcH || MOV32 (load for 0xE3, store for
+/// 0xE0). Operation in w0(7:4), RcH in w0(3:1), RbH in w0(0):w1(15:14), RaH in
 /// w1(13:11), RdH in w1(10:8), mem32 addressing mode in w1(7:0).
 fn parallelF32(hi: u8, lo: u8, w1: u16) ?Instruction {
     const load = hi == 0xE3;
@@ -992,6 +1056,8 @@ fn parallelF32(hi: u8, lo: u8, w1: u16) ?Instruction {
         0 => if (load) .mpyf32_mov32_load else .mpyf32_mov32_store,
         1 => if (load) .addf32_mov32_load else .addf32_mov32_store,
         2 => if (load) .subf32_mov32_load else .subf32_mov32_store,
+        3 => if (load) .macf32_r3_mov32_load else return null,
+        0xC => if (load) .macf32_r7_mov32_load else return null,
         else => return null,
     };
     return .{
@@ -1064,6 +1130,31 @@ test "decode fields" {
     // ADDF32 R6H,R5H,R3H || MOV32 R2H,*+XAR4[6]
     const par_add = decode(0xE317, 0x72F4).?;
     try t.expectEqual(.{ 6, 5, 3, 2 }, .{ par_add.reg, par_add.reg2, par_add.reg3, par_add.reg4 });
+    // MPYF32 R1H,R2H,R3H || ADDF32 R4H,R5H,R6H ; MPYF32 R7H,R6H,R5H || SUBF32 R0H,R1H,R2H
+    const mac = decode(0xE743, 0x58D1).?;
+    try t.expectEqual(Op.mpyf32_addf32, mac.op);
+    try t.expectEqual(.{ 1, 2, 3, 4, 5 | 6 << 3 }, .{ mac.reg, mac.reg2, mac.reg3, mac.reg4, mac.imm });
+    const msub = decode(0xE751, 0x1177).?;
+    try t.expectEqual(Op.mpyf32_subf32, msub.op);
+    try t.expectEqual(.{ 7, 6, 5, 0, 1 | 2 << 3 }, .{ msub.reg, msub.reg2, msub.reg3, msub.reg4, msub.imm });
+    // MAXF32 R1H,R2H || MOV32 R3H,R4H
+    const max_mov = decode(0xE69C, 0x08D1).?;
+    try t.expectEqual(Op.maxf32_mov32, max_mov.op);
+    try t.expectEqual(.{ 1, 2, 3, 4 }, .{ max_mov.reg, max_mov.reg2, max_mov.reg3, max_mov.reg4 });
+    // MACF32 R7H,R6H,R4H,R5H,R1H || MOV32 R0H,*XAR4++
+    const mac_mov = decode(0xE3C3, 0x6084).?;
+    try t.expectEqual(Op.macf32_r7_mov32_load, mac_mov.op);
+    try t.expectEqual(.{ 4, 5, 1, 0 }, .{ mac_mov.reg, mac_mov.reg2, mac_mov.reg3, mac_mov.reg4 });
+    // MAXF32 R2H,#1.5 ; MINF32 R2H,#-2.0
+    try t.expectEqual(Instruction{ .op = .maxf32_imm, .size = 2, .reg = 2, .imm = 0x3FC0 }, decode(0xE821, 0xFE02).?);
+    try t.expectEqual(Instruction{ .op = .minf32_imm, .size = 2, .reg = 2, .imm = 0xC000 }, decode(0xE836, 0x0002).?);
+    // F32TOUI16 / F32TOUI16R / F32TOI16R R1H,R2H
+    try t.expectEqual(Op.f32toui16, decode(0xE68E, 0x0011).?.op);
+    try t.expectEqual(Op.f32toui16r, decode(0xE68E, 0x8011).?.op);
+    try t.expectEqual(Op.f32toi16r, decode(0xE68C, 0x8011).?.op);
+    // I16TOF32 R3H,*+XAR4[2] ; MOV16 *+XAR4[1],R3H
+    try t.expectEqual(Instruction{ .op = .i16tof32_rah_mem16, .size = 2, .reg = 3, .loc = 0xD4 }, decode(0xE2C8, 0x03D4).?);
+    try t.expectEqual(Instruction{ .op = .mov16_mem16_rah, .size = 2, .reg = 3, .loc = 0xCC }, decode(0xE213, 0x03CC).?);
     // QUADF32 R1H,R6H,R5H,R4H
     const quad = decode(0xE27C, 0x0971).?;
     try t.expectEqual(.{ 1, 6, 5, 4 }, .{ quad.reg, quad.reg2, quad.reg3, quad.reg4 });

@@ -446,6 +446,119 @@ fn expectIntMathResults(image: []const u8, device: *const @import("device/root.z
     try t.expectEqual(0, failures);
 }
 
+/// Host computation of the `float_math` results block (layout in its `main.c`):
+/// `value[14]`, `forms[57]` (written by `forms.asm`), checksum, done; 32-bit
+/// words. RNDF32 = 1 (set by the C runtime): products and sums round to
+/// nearest. TMU per-unit sine as `Cpu` models it (double precision, rounded).
+/// `rndf64`: RNDF64 set by the C runtime (FPU64 builds), seen in STF snapshots.
+fn floatMathExpected(rndf64: bool) [73]u32 {
+    const in_f = [8]f32{ 1.5, -2.25, 3.125, 0.1, -7.75, 1000.5, 70000.0, -0.4 };
+    const in_c = [8]f32{ 0.5, 0.25, -1.75, 3.0, 0.001, -0.03125, 2.5, 1.0e-3 };
+    const two_pi: f32 = @bitCast(@as(u32, 0x40C9_0FDB));
+    const inv_two_pi: f32 = @bitCast(@as(u32, 0x3E22_F983));
+
+    var dot: f32 = 0;
+    var prod: f32 = 1;
+    var diff: f32 = 0;
+    for (in_f, in_c) |x, c| {
+        dot += x * c;
+        prod *= c + 1.0;
+        diff = x - diff;
+    }
+    const per_unit: f32 = 2.0 * inv_two_pi;
+    const sine: f32 = @floatCast(@sin(2.0 * std.math.pi * @as(f64, per_unit)));
+    const values = [14]u32{
+        f32Bits(517.0 * in_f[1]),
+        f32Bits(4095.0 * (3.3 / 4096.0)),
+        f32Bits(31533.0), // -1234 + 32767
+        1000,
+        65535,
+        0xFFF9, // (uint16_t)(int16_t)-7.75
+        f32Bits(dot),
+        f32Bits(prod + diff),
+        f32Bits(2.5),
+        f32Bits(-1.5),
+        f32Bits(0.3 * two_pi),
+        f32Bits(per_unit),
+        f32Bits(sine),
+        6, // index of 70000.0
+    };
+
+    // STF snapshots: RNDF32 (0x200), ZI (0x20), NI (0x10), ZF (0x08), NF (0x04),
+    // LUF (0x02), LVF (0x01).
+    const inf: u32 = 0x7F80_0000;
+    var forms = [57]u32{
+        f32Bits(-4.0),   f32Bits(65532.0), f32Bits(-32768.0), f32Bits(32768.0),
+        9,               0,                65535,             65535,
+        2,               4,                0xFFFF_FFFE,       0xFFFF_8000,
+        0xFFFC,
+        f32Bits(5.5),    0x204,            f32Bits(-1.5),     0x208,
+        inf,             0x200,            0,                 0x208,
+        0x208,
+        f32Bits(2.0),    0x2222_2222,      0x3333_3333,       0x208,
+        f32Bits(4.0),    f32Bits(11.0),    f32Bits(44.0),     f32Bits(-3.0),
+        inf,             0,                0x209,             0,
+        0x20B,
+        f32Bits(-5.0),   f32Bits(3.0),     f32Bits(-15.0),    f32Bits(-5.0),
+        0x214,           f32Bits(2.5),     f32Bits(1.0),      0x228,
+        f32Bits(1.0),    inf,              0x029,
+        inf,             0x229,            0,                 0x22A,
+        0,               0x229,            0xFF80_0000,       0,
+        0x22B,
+        0,               0x229,
+    };
+    const stf_words = [_]usize{ 14, 16, 18, 20, 21, 25, 32, 34, 39, 42, 45, 47, 49, 51, 54, 56 };
+    if (rndf64) for (stf_words) |k| {
+        forms[k] |= 0x400;
+    };
+
+    var block: [73]u32 = undefined;
+    var sum: u32 = 0;
+    for (values ++ forms, 0..) |value, k| {
+        block[k] = value;
+        sum = std.math.rotl(u32, sum, 5) ^ value;
+    }
+    block[71] = sum;
+    block[72] = 1;
+    return block;
+}
+
+test "float_math results match the host computations" {
+    const devices = @import("device/root.zig");
+    try expectFloatMathResults(@embedFile("float_math_elf"), &devices.f28p65x, true);
+    try expectFloatMathResults(@embedFile("float_math_f28004x_elf"), &devices.f280049, false);
+}
+
+fn expectFloatMathResults(image: []const u8, device: *const @import("device/root.zig").Device, rndf64: bool) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, image);
+    var mem = try Memory.init(arena, device.regions);
+    var periph: peripherals.Peripherals = .{};
+    try periph.attach(&mem, arena, &device.peripherals);
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var time: @import("timebase.zig").TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
+    const results: Address = @intCast(elf.findSymbol("float_results").?.value);
+    while (try mem.read32(results + 2 * 72) != 1) {
+        try t.expect(cpu.cycles < 20_000_000);
+        try t.expectEqual(.none, try cpu.step());
+    }
+
+    var failures: usize = 0;
+    for (floatMathExpected(rndf64), 0..) |want, k| {
+        const actual = try mem.read32(@intCast(results + 2 * k));
+        if (actual != want) {
+            std.debug.print("float_math word {d}: 0x{x:0>8}, expected 0x{x:0>8}\n", .{ k, actual, want });
+            failures += 1;
+        }
+    }
+    try t.expectEqual(0, failures);
+}
+
 // ACC arithmetic.
 
 test "code rewritten at the same address runs the new instruction" {
@@ -2475,6 +2588,237 @@ test "TMU: QUADF32 RaH,RbH,RcH,RdH" {
     try b.exec(1, 2);
     try t.expectEqual(f32Bits(-0.25), b.cpu.rh[1]);
     try t.expectEqual(f32Bits(0.25), b.cpu.rh[6]);
+}
+
+test "I16TOF32 / UI16TOF32 RaH,RbH and RaH,mem16: low 16 bits, exact" {
+    // I16TOF32 R4H,R0H ; UI16TOF32 R5H,R6H ; I16TOF32 R3H,*+XAR4[2] ; UI16TOF32 R5H,*-SP[3]
+    var b = try Bench.init(&.{ 0xE68D, 0x0004, 0xE68F, 0x0035, 0xE2C8, 0x03D4, 0xE2C4, 0x0543 });
+    defer b.deinit();
+    b.cpu.rh[0] = 0x1234_FFFC;
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-4.0), b.cpu.rh[4]);
+    b.cpu.rh[6] = 0x1234_800F;
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(32783.0), b.cpu.rh[5]);
+    b.cpu.xar[4] = data;
+    try b.wr(data + 2, 0x8000);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-32768.0), b.cpu.rh[3]);
+    try b.wr(0x400 - 3, 0xFFFF);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(65535.0), b.cpu.rh[5]);
+    try t.expectEqual(cpu_mod.Stf{}, b.cpu.stf);
+}
+
+test "F32TOUI16 / F32TOUI16R / F32TOI16R: truncation, ties to even, saturation" {
+    // F32TOUI16 R1H,R2H ; F32TOUI16R R1H,R2H ; F32TOI16R R1H,R2H
+    var b = try Bench.init(&.{ 0xE68E, 0x0011, 0xE68E, 0x8011, 0xE68C, 0x8011, 0xE68E, 0x0011 });
+    defer b.deinit();
+    b.cpu.rh[1] = 0xFFFF_FFFF;
+    b.cpu.rh[2] = f32Bits(9.9);
+    try b.exec(1, 2);
+    try t.expectEqual(9, b.cpu.rh[1]);
+    b.cpu.rh[2] = f32Bits(2.5);
+    try b.exec(1, 2);
+    try t.expectEqual(2, b.cpu.rh[1]);
+    b.cpu.rh[2] = f32Bits(-3.5);
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFF_FFFC, b.cpu.rh[1]);
+    b.cpu.rh[2] = f32Bits(300000.0);
+    b.cpu.pc = code_base;
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFF, b.cpu.rh[1]);
+    b.cpu.rh[2] = f32Bits(-9.0);
+    b.cpu.pc = code_base;
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.rh[1]);
+}
+
+test "MOV16 mem16,RaH" {
+    // MOV16 *+XAR4[1],R3H
+    var b = try Bench.init(&.{ 0xE213, 0x03CC });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    try b.wr(data + 2, 0x5555);
+    b.cpu.rh[3] = 0x1234_ABCD;
+    try b.exec(1, 2);
+    try t.expectEqual(0xABCD, try b.rd(data + 1));
+    try t.expectEqual(0x5555, try b.rd(data + 2));
+}
+
+test "MAXF32 / MINF32 RaH,#16FHi: flags of RaH vs the immediate" {
+    // MAXF32 R2H,#1.5 ; MINF32 R2H,#-2.0
+    var b = try Bench.init(&.{ 0xE821, 0xFE02, 0xE836, 0x0002 });
+    defer b.deinit();
+    b.cpu.rh[2] = f32Bits(-1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.5), b.cpu.rh[2]);
+    try t.expect(b.cpu.stf.nf and !b.cpu.stf.zf);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(-2.0), b.cpu.rh[2]);
+    try t.expect(!b.cpu.stf.nf and !b.cpu.stf.zf);
+}
+
+test "MAXF32 / MINF32: NaN read and left as infinity, denormal as +0" {
+    // MAXF32 R0H,R5H ; MINF32 R0H,R5H
+    var b = try Bench.init(&.{ 0xE696, 0x0028, 0xE697, 0x0028 });
+    defer b.deinit();
+    b.cpu.rh[0] = 0xFFC0_0001; // -NaN: -inf
+    b.cpu.rh[5] = 0x0000_0001; // denormal: 0
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.nf);
+    b.cpu.rh[0] = 0x8000_0000; // -0 equals the denormal
+    try b.exec(1, 2);
+    try t.expectEqual(0x8000_0000, b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.zf and !b.cpu.stf.nf);
+}
+
+test "MAXF32 / MINF32 RaH,RbH || MOV32 RcH,RdH: move only when taken" {
+    // MAXF32 R1H,R2H || MOV32 R3H,R4H ; MINF32 R1H,R2H || MOV32 R3H,R4H
+    var b = try Bench.init(&.{ 0xE69C, 0x08D1, 0xE69D, 0x08D1 });
+    defer b.deinit();
+    b.cpu.rh[1] = f32Bits(1.0);
+    b.cpu.rh[2] = f32Bits(2.0);
+    b.cpu.rh[4] = 0xAAAA_AAAA;
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(2.0), b.cpu.rh[1]);
+    try t.expectEqual(0xAAAA_AAAA, b.cpu.rh[3]);
+    b.cpu.rh[2] = f32Bits(3.0);
+    b.cpu.rh[4] = 0xBBBB_BBBB;
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(2.0), b.cpu.rh[1]);
+    try t.expectEqual(0xAAAA_AAAA, b.cpu.rh[3]);
+    try t.expect(b.cpu.stf.nf);
+}
+
+test "MPYF32 || ADDF32 / SUBF32: sources read before writes, LVF from either half" {
+    // MPYF32 R1H,R2H,R3H || ADDF32 R4H,R5H,R6H ; MPYF32 R7H,R6H,R5H || SUBF32 R0H,R1H,R2H
+    var b = try Bench.init(&.{ 0xE743, 0x58D1, 0xE751, 0x1177 });
+    defer b.deinit();
+    b.cpu.stf.rndf32 = true;
+    b.cpu.rh[2] = f32Bits(3.0);
+    b.cpu.rh[3] = f32Bits(0.5);
+    b.cpu.rh[5] = f32Bits(0x1p127);
+    b.cpu.rh[6] = f32Bits(0x1p127);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.5), b.cpu.rh[1]);
+    try t.expectEqual(0x7F80_0000, b.cpu.rh[4]);
+    try t.expect(b.cpu.stf.lvf and !b.cpu.stf.luf);
+    b.cpu.rh[0] = f32Bits(100.0);
+    b.cpu.rh[5] = f32Bits(2.0);
+    b.cpu.rh[6] = f32Bits(4.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(8.0), b.cpu.rh[7]);
+    try t.expectEqual(f32Bits(-1.5), b.cpu.rh[0]);
+}
+
+test "MACF32 R3H/R7H || MOV32 RaH,mem32: accumulate, multiply, load with flags" {
+    // MACF32 R3H,R2H,R4H,R5H,R6H || MOV32 R0H,*XAR4++
+    // MACF32 R7H,R6H,R4H,R5H,R1H || MOV32 R0H,*XAR4++
+    var b = try Bench.init(&.{ 0xE33D, 0x6084, 0xE3C3, 0x6084 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    try b.wr32(data, f32Bits(-5.0));
+    b.cpu.rh[2] = f32Bits(2.0);
+    b.cpu.rh[3] = f32Bits(1.0);
+    b.cpu.rh[5] = f32Bits(3.0);
+    b.cpu.rh[6] = f32Bits(4.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(3.0), b.cpu.rh[3]);
+    try t.expectEqual(f32Bits(12.0), b.cpu.rh[4]);
+    try t.expectEqual(f32Bits(-5.0), b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.nf and b.cpu.stf.ni and !b.cpu.stf.zf and !b.cpu.stf.zi);
+    b.cpu.rh[1] = f32Bits(0.5);
+    b.cpu.rh[7] = f32Bits(1.0);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(5.0), b.cpu.rh[7]);
+    try t.expectEqual(f32Bits(1.5), b.cpu.rh[4]);
+    try t.expectEqual(0, b.cpu.rh[0]);
+    try t.expect(b.cpu.stf.zf and b.cpu.stf.zi and !b.cpu.stf.nf);
+}
+
+test "parallel MOV32 loads set the move flags" {
+    // MPYF32 R5H,R0H,R4H || MOV32 R3H,*+XAR4[4]
+    var b = try Bench.init(&.{ 0xE308, 0x2BE4 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    b.cpu.stf.zf = true;
+    try b.wr32(data + 4, f32Bits(-10.0));
+    try b.exec(1, 2);
+    try t.expect(b.cpu.stf.nf and b.cpu.stf.ni and !b.cpu.stf.zf);
+}
+
+test "NEGF32 RaH,RbH,CNDF: RbH copied when the condition fails" {
+    // NEGF32 R0H,R1H,EQ
+    var b = try Bench.init(&.{ 0xE6A1, 0x0008 });
+    defer b.deinit();
+    b.cpu.rh[1] = f32Bits(1.5);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(1.5), b.cpu.rh[0]);
+}
+
+test "FPU overflow: infinity whatever RNDF32, LVF; underflow: +0, LUF" {
+    // ADDF32 R1H,R0H,R0H ; MPYF32 R2H,R3H,R3H
+    var b = try Bench.init(&.{ 0xE710, 0x0001, 0xE700, 0x00DA });
+    defer b.deinit();
+    b.cpu.rh[0] = 0x7F7F_FFFF;
+    try b.exec(1, 2);
+    try t.expectEqual(0x7F80_0000, b.cpu.rh[1]);
+    try t.expect(b.cpu.stf.lvf);
+    b.cpu.rh[3] = f32Bits(-1e-30);
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.rh[2]);
+    try t.expect(b.cpu.stf.luf);
+}
+
+test "TMU: MPY2PIF32 / DIV2PIF32, rounded to nearest whatever RNDF32" {
+    // MPY2PIF32 R1H,R2H ; DIV2PIF32 R1H,R2H ; MPY2PIF32 R1H,R2H
+    var b = try Bench.init(&.{ 0xE270, 0x0011, 0xE271, 0x0011, 0xE270, 0x0011 });
+    defer b.deinit();
+    const two_pi: f32 = @bitCast(@as(u32, 0x40C9_0FDB));
+    b.cpu.rh[2] = f32Bits(0.3);
+    try b.exec(1, 2);
+    try t.expectEqual(f32Bits(@as(f32, 0.3) * two_pi), b.cpu.rh[1]);
+    b.cpu.rh[2] = 0x00A0_0000;
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.rh[1]);
+    try t.expect(b.cpu.stf.luf);
+    b.cpu.rh[2] = f32Bits(0x1p127);
+    try b.exec(1, 2);
+    try t.expectEqual(0x7F80_0000, b.cpu.rh[1]);
+    try t.expect(b.cpu.stf.lvf);
+}
+
+test "TMU: DIVF32 / SQRTF32 boundary cases" {
+    // DIVF32 R0H,R4H,R5H ; SQRTF32 R7H,R4H
+    var b = try Bench.init(&.{ 0xE274, 0x0160, 0xE277, 0x0027 });
+    defer b.deinit();
+    const cases = [_]struct { u32, u32, u32, bool, bool }{
+        // b, c, result, LVF, LUF
+        .{ 0, 0, 0, true, false },
+        .{ 0, 0x7F80_0000, 0, false, true },
+        .{ 0xFF80_0000, f32Bits(2.0), 0xFF80_0000, true, false },
+        .{ f32Bits(-1.0), 0, 0xFF80_0000, true, false },
+        .{ 0x7F80_0000, 0x7F80_0000, 0x7F80_0000, false, true },
+        .{ f32Bits(1.0), 0xFF80_0000, 0, false, true },
+        .{ f32Bits(9.0), f32Bits(-4.0), f32Bits(-2.25), false, false },
+    };
+    for (cases) |case| {
+        b.cpu.stf = .{};
+        b.cpu.rh[4] = case[0];
+        b.cpu.rh[5] = case[1];
+        b.cpu.pc = code_base;
+        try b.exec(1, 2);
+        try t.expectEqual(case[2], b.cpu.rh[0]);
+        try t.expectEqual(case[3], b.cpu.stf.lvf);
+        try t.expectEqual(case[4], b.cpu.stf.luf);
+    }
+    b.cpu.stf = .{};
+    b.cpu.rh[4] = f32Bits(-4.0);
+    try b.exec(1, 2);
+    try t.expectEqual(0, b.cpu.rh[7]);
+    try t.expect(b.cpu.stf.lvf);
 }
 
 test "FPU64: MOV32 RaL moves" {

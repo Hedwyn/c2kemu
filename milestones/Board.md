@@ -57,7 +57,8 @@ kanban-plugin: board
 - [ ] DCAN: check on hardware the byte-peripheral mapping of 16-bit / byte accesses (word address = byte address), BUSY duration, ES read-clear (LEC = 7), IF3 update side effects on NEWDAT / INTPND, acceptance with UMASK = 1 and MDIR = 0 (modelled: data frames to receive objects, remote frames to transmit objects only) #later
 - [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
 - [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
-- [ ] FPU: parallel `MPYF32 RaH,RbH,RcH || ADDF32 RdH,ReH,RfH` (0xE74x), emitted by cl2000 for float multiply-accumulate loops (e.g. in `__interrupt` functions), not decoded, in [[M11.3 FPU32 and TMU gaps]] #M11
+- [ ] FPU: check on hardware the modelled special cases: invalid operations (inf - inf, 0 * inf: +inf), sign of underflowed results (+0), integer-to-float conversions following RNDF32, MAXF32/MINF32 result sanitised (NaN to inf, denormal to +0) when RaH is kept; dump `float_math` on both LaunchPads #later
+- [ ] FPU32 forms not emitted by the examples: `FRACF32`, `EINVF32`, `SWAPF`, `TESTTF`, `MOVD32`, `ZEROA`, `SAVE`/`RESTORE`, `MOV32 RaH,P`/`P,RaH`, `MACF32 R7H,R3H,mem32,*XAR7++` (RPT kernel), in [[M11.4 Full ISA sweep]] #M11
 - [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); other undecodable words stop the run as unknown opcodes, as they may be valid instructions not emulated yet #later
 - [ ] Low-power modes: STANDBY and HALT (LPMCR), wakeup by watchdog / GPIO (WAKEINT) #later
 - [ ] Interrupts: check on hardware the RB fields pushed by `PUSH RB` (RE taken as the low 7 bits of the address after the block) and the return address saved by ITRAP (modelled: the word after the illegal opcode) #later
@@ -65,7 +66,6 @@ kanban-plugin: board
 - [ ] MCAN: external timestamp counter and its interrupt (MCANSS IE / IRS, PIE channel 9.12 / 11.12) #later
 ## Todo
 
-- [ ] [[M11.3 FPU32 and TMU gaps]] #M11
 - [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
 - [ ] [[M11.7 CMPSS and XBAR trips]] #M11
@@ -95,6 +95,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.3 FPU32 and TMU gaps]] #M11
 - [x] [[M11.2 Integer ISA gaps]] #M11
 - [x] [[M11.1 COFF loader and start address]] #M11
 - [x] [[M10.9 NMI]] #M10

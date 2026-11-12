@@ -390,24 +390,29 @@ test "commands, banks, library info" {
 }
 
 test "flash_program (F28004x build): erases, programs and verifies sector 0 of bank 1" {
-    const test_device = &device.f280049;
-    const sector_words = test_device.flash.sector_words;
-    const block_words = 32;
-    const elf_mod = @import("elf.zig");
-    const loader = @import("loader.zig");
-    const TimeBase = @import("timebase.zig").TimeBase;
-
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_program_f28004x_elf"));
+    var elf = try @import("elf.zig").Elf.parse(arena, @embedFile("flash_program_f28004x_elf"));
+    try expectFlashProgramRun(arena, &elf);
+}
+
+/// Runs the F28004x `flash_program` image to its last step, Flash API hooked,
+/// and checks the erased and programmed sector.
+fn expectFlashProgramRun(arena: std.mem.Allocator, elf: *@import("elf.zig").Elf) !void {
+    const test_device = &device.f280049;
+    const sector_words = test_device.flash.sector_words;
+    const block_words = 32;
+    const loader = @import("loader.zig");
+    const TimeBase = @import("timebase.zig").TimeBase;
+
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena, &test_device.peripherals);
     // LAUNCHXL-F280049C crystal.
     periph.clocks.xtal_hz = 20_000_000;
-    _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    _ = try loader.load(&mem, elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
     var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
@@ -419,7 +424,7 @@ test "flash_program (F28004x build): erases, programs and verifies sector 0 of b
     var model: Model = .{ .fsm = .init(test_device, &periph.clocks, periph.flashSemaphore()) };
     var table: hooks.Table = .{};
     const fapi_specs = model.specs();
-    try table.addSymbols(arena, &elf, &fapi_specs);
+    try table.addSymbols(arena, elf, &fapi_specs);
     // All but Fapi_getLibraryInfo.
     try testing.expectEqual(Model.function_count - 1, table.hooks.items.len);
     try table.add(arena, .{ .name = "Device_cal", .address = test_device.device_cal, .handler = hooks.return_at_once });
@@ -448,6 +453,14 @@ test "flash_program (F28004x build): erases, programs and verifies sector 0 of b
     try testing.expect(time.nowPs() > test_device.flash_timing.erase_sector_ps + 4 * test_device.flash_timing.program_granule_ps);
     try testing.expectEqual(0, model.busy_commands);
     try testing.expectEqual(0, mem.ignored_writes);
+}
+
+test "flash_program (F28004x COFF build): runs to its end as the EABI build" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try @import("coff.zig").parse(arena, @embedFile("flash_program_f28004x_coff"));
+    try expectFlashProgramRun(arena, &elf);
 }
 
 test "flash_program (F28004x COFF build): hooks install by C name" {

@@ -108,8 +108,10 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Elf {
     const headers_offset = file_header_size + @as(u64, opthdr_size);
     for (sections[1..], 0..) |*section, i| {
         const sh = try sub(bytes, headers_offset + i * section_header_size, section_header_size);
-        const paddr = rd32(sh, 8);
-        const vaddr = rd32(sh, 12);
+        // TI COFF: s_paddr holds the run address, s_vaddr the load address
+        // (they differ for sections copied at boot, such as `.TI.ramfunc`).
+        const run_addr = rd32(sh, 8);
+        const load_addr = rd32(sh, 12);
         const size = rd32(sh, 16);
         const raw_offset = rd32(sh, 20);
         const flags = rd32(sh, 40);
@@ -123,7 +125,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Elf {
             .flags = (if (allocated) elf_mod.shf_alloc else 0) |
                 (if (flags & styp_text != 0) elf_mod.shf_execinstr else 0) |
                 (if (flags & (styp_data | styp_bss) != 0) elf_mod.shf_write else 0),
-            .addr = vaddr,
+            .addr = run_addr,
             .offset = raw_offset,
             .size_bytes = size_bytes,
             .link = 0,
@@ -132,8 +134,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Elf {
         if (allocated and section.kind == elf_mod.sht_progbits and size != 0) {
             try segments.append(gpa, .{
                 .kind = elf_mod.pt_load,
-                .paddr = paddr,
-                .vaddr = vaddr,
+                .paddr = load_addr,
+                .vaddr = run_addr,
                 .file_size = size_bytes,
                 .mem_size = size_bytes,
                 .flags = 0,

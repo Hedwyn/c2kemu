@@ -2264,23 +2264,14 @@ pub const Cpu = struct {
                 const v = try self.readLoc32As(class, i.loc);
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
-            .f32toui32 => {
-                // Truncates toward zero, saturating at 0 and 0xFFFFFFFF.
-                const f = flushDenormal(self.rh[i.reg2]);
-                self.rh[i.reg] = if (std.math.isNan(f) or f <= 0)
-                    0
-                else if (f >= 4294967296.0)
-                    0xFFFF_FFFF
-                else
-                    @intFromFloat(@trunc(f));
-            },
-            .addf32_imm => self.rh[i.reg] = self.arithF32(.add, flushDenormal(self.rh[i.reg2]), floatHi(i.imm)),
-            .subf32_imm => self.rh[i.reg] = self.arithF32(.sub, floatHi(i.imm), flushDenormal(self.rh[i.reg2])),
-            .mpyf32_imm => self.rh[i.reg] = self.arithF32(.mul, flushDenormal(self.rh[i.reg2]), floatHi(i.imm)),
-            .mpyf32 => self.rh[i.reg] = self.arithF32(.mul, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
-            .subf32 => self.rh[i.reg] = self.arithF32(.sub, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
-            .cmpf32_imm => self.compareF32(flushDenormal(self.rh[i.reg]), floatHi(i.imm)),
-            .cmpf32 => self.compareF32(flushDenormal(self.rh[i.reg]), flushDenormal(self.rh[i.reg2])),
+            .f32toui32 => self.rh[i.reg] = floatToInt(u32, @trunc(fpuOperand(self.rh[i.reg2]))),
+            .addf32_imm => self.rh[i.reg] = self.arithF32(.add, fpuOperand(self.rh[i.reg2]), floatHi(i.imm)),
+            .subf32_imm => self.rh[i.reg] = self.arithF32(.sub, floatHi(i.imm), fpuOperand(self.rh[i.reg2])),
+            .mpyf32_imm => self.rh[i.reg] = self.arithF32(.mul, fpuOperand(self.rh[i.reg2]), floatHi(i.imm)),
+            .mpyf32 => self.rh[i.reg] = self.arithF32(.mul, fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3])),
+            .subf32 => self.rh[i.reg] = self.arithF32(.sub, fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3])),
+            .cmpf32_imm => self.compareF32(fpuOperand(self.rh[i.reg]), floatHi(i.imm)),
+            .cmpf32 => self.compareF32(fpuOperand(self.rh[i.reg]), fpuOperand(self.rh[i.reg2])),
             .moviz => self.rh[i.reg] = i.imm << 16,
             .movst0 => {
                 // Mask bits: LVF, LUF, NF, NI, ZF, ZI, -, TF.
@@ -2311,6 +2302,7 @@ pub const Cpu = struct {
                 self.stf.nf = false;
                 self.stf.zf = v & 0x7F80_0000 == 0;
             },
+            // RaH = -RbH when the condition holds, RbH otherwise.
             .negf32 => if (self.fpuCondition(i.cond)) {
                 const v = self.rh[i.reg2] ^ 0x8000_0000;
                 self.rh[i.reg] = v;
@@ -2318,22 +2310,49 @@ pub const Cpu = struct {
                     self.stf.zf = v & 0x7F80_0000 == 0;
                     self.stf.nf = !self.stf.zf and v & 0x8000_0000 != 0;
                 }
+            } else {
+                self.rh[i.reg] = self.rh[i.reg2];
             },
-            .addf32 => self.rh[i.reg] = self.arithF32(.add, flushDenormal(self.rh[i.reg2]), flushDenormal(self.rh[i.reg3])),
+            .addf32 => self.rh[i.reg] = self.arithF32(.add, fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3])),
+            // Flags as CMPF32 RaH,RbH, then RaH takes RbH when it is beyond it.
+            // The value left in RaH has NaN as infinity, a denormal as +0.
             .maxf32, .minf32 => {
-                // Flags as CMPF32 RaH,RbH, then RaH takes RbH when it is beyond it.
-                const a = flushDenormal(self.rh[i.reg]);
-                const b = flushDenormal(self.rh[i.reg2]);
-                self.compareF32(a, b);
-                if ((opcode == .maxf32 and a < b) or (opcode == .minf32 and a > b)) self.rh[i.reg] = self.rh[i.reg2];
+                if (self.minMaxTaken(opcode == .maxf32, self.rh[i.reg], self.rh[i.reg2])) self.rh[i.reg] = self.rh[i.reg2];
+                self.rh[i.reg] = fpuResult(self.rh[i.reg]);
             },
-            .cmpf32_zero => self.compareF32(flushDenormal(self.rh[i.reg]), 0),
+            .maxf32_imm, .minf32_imm => {
+                if (self.minMaxTaken(opcode == .maxf32_imm, self.rh[i.reg], i.imm << 16)) self.rh[i.reg] = i.imm << 16;
+                self.rh[i.reg] = fpuResult(self.rh[i.reg]);
+            },
+            // MOV32 RcH,RdH happens only when RaH takes RbH, and reads RdH before
+            // the MAXF32/MINF32 write.
+            .maxf32_mov32, .minf32_mov32 => {
+                const moved = self.rh[i.reg4];
+                if (self.minMaxTaken(opcode == .maxf32_mov32, self.rh[i.reg], self.rh[i.reg2])) {
+                    self.rh[i.reg] = self.rh[i.reg2];
+                    self.rh[i.reg3] = moved;
+                }
+                self.rh[i.reg] = fpuResult(self.rh[i.reg]);
+            },
+            .cmpf32_zero => self.compareF32(fpuOperand(self.rh[i.reg]), 0),
             .zero_rah => self.rh[i.reg] = 0,
-            .f32toi16 => {
-                const r: i16 = floatToInt(i16, flushDenormal(self.rh[i.reg2]));
+            // 16-bit results: RaH(31:16) is the sign extension (signed) or 0.
+            .f32toi16, .f32toi16r => {
+                const f = fpuOperand(self.rh[i.reg2]);
+                const r: i16 = floatToInt(i16, if (opcode == .f32toi16) @trunc(f) else roundHalfEven(f));
                 self.rh[i.reg] = @bitCast(@as(i32, r));
             },
-            .f32toi32 => self.rh[i.reg] = @bitCast(floatToInt(i32, flushDenormal(self.rh[i.reg2]))),
+            .f32toui16, .f32toui16r => {
+                const f = fpuOperand(self.rh[i.reg2]);
+                self.rh[i.reg] = floatToInt(u16, if (opcode == .f32toui16) @trunc(f) else roundHalfEven(f));
+            },
+            // Exact: every 16-bit integer is a float.
+            .i16tof32 => self.rh[i.reg] = i16ToF32(@truncate(self.rh[i.reg2])),
+            .i16tof32_rah_mem16 => self.rh[i.reg] = i16ToF32(try self.readLoc16As(class, i.loc)),
+            .ui16tof32 => self.rh[i.reg] = @bitCast(@as(f32, @floatFromInt(@as(u16, @truncate(self.rh[i.reg2]))))),
+            .ui16tof32_rah_mem16 => self.rh[i.reg] = @bitCast(@as(f32, @floatFromInt(try self.readLoc16As(class, i.loc)))),
+            .mov16_mem16_rah => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.rh[i.reg])),
+            .f32toi32 => self.rh[i.reg] = @bitCast(floatToInt(i32, @trunc(fpuOperand(self.rh[i.reg2])))),
             .i32tof32 => {
                 const v: i32 = @bitCast(self.rh[i.reg2]);
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
@@ -2346,7 +2365,7 @@ pub const Cpu = struct {
                 const v = self.rh[i.reg2];
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
-            .eisqrtf32 => self.rh[i.reg] = self.estimateInvSqrt(flushDenormal(self.rh[i.reg2])),
+            .eisqrtf32 => self.rh[i.reg] = self.estimateInvSqrt(fpuOperand(self.rh[i.reg2])),
 
             // Parallel arithmetic: both halves read their sources before either
             // writes, so the MOV32 sees RdH (store) or memory (load) unaffected
@@ -2358,47 +2377,82 @@ pub const Cpu = struct {
             .addf32_mov32_store,
             .subf32_mov32_store,
             => {
-                const b = flushDenormal(self.rh[i.reg2]);
-                const c = flushDenormal(self.rh[i.reg3]);
+                const b = fpuOperand(self.rh[i.reg2]);
+                const c = fpuOperand(self.rh[i.reg3]);
                 const result = switch (opcode) {
                     .mpyf32_mov32_load, .mpyf32_mov32_store => self.arithF32(.mul, b, c),
                     .addf32_mov32_load, .addf32_mov32_store => self.arithF32(.add, b, c),
                     else => self.arithF32(.sub, b, c),
                 };
                 switch (opcode) {
-                    .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => self.rh[i.reg4] = try self.readLoc32As(class, i.loc),
+                    .mpyf32_mov32_load, .addf32_mov32_load, .subf32_mov32_load => {
+                        const v = try self.readLoc32As(class, i.loc);
+                        self.rh[i.reg4] = v;
+                        self.setFpuMoveFlags(v);
+                    },
                     else => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rh[i.reg4]),
                 }
                 self.rh[i.reg] = result;
             },
-
-            // TMU. Results are the correctly rounded single-precision value of the
-            // function; the hardware algorithms may differ in the last bit.
-            .divf32 => {
-                const b = flushDenormal(self.rh[i.reg2]);
-                const c = flushDenormal(self.rh[i.reg3]);
-                self.rh[i.reg] = self.finishF32(b / c, @as(f64, b) / @as(f64, c));
+            .macf32_r3_mov32_load, .macf32_r7_mov32_load => {
+                const acc: u3 = if (opcode == .macf32_r3_mov32_load) 3 else 7;
+                const sum = self.arithF32(.add, fpuOperand(self.rh[acc]), fpuOperand(self.rh[acc - 1]));
+                const product = self.arithF32(.mul, fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3]));
+                const v = try self.readLoc32As(class, i.loc);
+                self.rh[acc] = sum;
+                self.rh[i.reg] = product;
+                self.rh[i.reg4] = v;
+                self.setFpuMoveFlags(v);
             },
+            .mpyf32_addf32, .mpyf32_subf32 => {
+                const e: u3 = @truncate(i.imm);
+                const f: u3 = @truncate(i.imm >> 3);
+                const product = self.arithF32(.mul, fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3]));
+                const other = if (opcode == .mpyf32_addf32)
+                    self.arithF32(.add, fpuOperand(self.rh[e]), fpuOperand(self.rh[f]))
+                else
+                    self.arithF32(.sub, fpuOperand(self.rh[e]), fpuOperand(self.rh[f]));
+                self.rh[i.reg] = product;
+                self.rh[i.reg4] = other;
+            },
+
+            // TMU. Results are the single-precision value of the function rounded
+            // to nearest whatever RNDF32 (SPRUHS1); the hardware algorithms of the
+            // transcendental functions may differ in the last bit.
+            .divf32 => self.rh[i.reg] = self.divideTmu(fpuOperand(self.rh[i.reg2]), fpuOperand(self.rh[i.reg3])),
             .sqrtf32 => {
-                const b: f64 = flushDenormal(self.rh[i.reg2]);
-                self.rh[i.reg] = self.finishF32(@floatCast(@sqrt(b)), @sqrt(b));
+                const b = fpuOperand(self.rh[i.reg2]);
+                // Negative inputs and +inf set LVF: 0 and +inf.
+                self.rh[i.reg] = if (b < 0) blk: {
+                    self.stf.lvf = true;
+                    break :blk 0;
+                } else if (std.math.isInf(b)) blk: {
+                    self.stf.lvf = true;
+                    break :blk 0x7F80_0000;
+                } else self.finishTmu(@sqrt(b), @sqrt(@as(f64, b)));
+            },
+            // Products with the single-precision 2pi and 1/2pi constants.
+            .mpy2pif32, .div2pif32 => {
+                const k: f32 = @bitCast(@as(u32, if (opcode == .mpy2pif32) 0x40C9_0FDB else 0x3E22_F983));
+                const b = fpuOperand(self.rh[i.reg2]);
+                self.rh[i.reg] = self.finishTmu(b * k, @as(f64, b) * k);
             },
             .sinpuf32, .cospuf32 => {
                 // Per-unit angle: 1.0 is a full turn.
-                const turns: f64 = flushDenormal(self.rh[i.reg2]);
+                const turns: f64 = fpuOperand(self.rh[i.reg2]);
                 const angle = 2.0 * std.math.pi * (turns - @trunc(turns));
                 const v = if (opcode == .sinpuf32) @sin(angle) else @cos(angle);
-                self.rh[i.reg] = self.finishF32(@floatCast(v), v);
+                self.rh[i.reg] = self.finishTmu(@floatCast(v), v);
             },
             .atanpuf32 => {
-                const v = std.math.atan(@as(f64, flushDenormal(self.rh[i.reg2]))) / (2.0 * std.math.pi);
-                self.rh[i.reg] = self.finishF32(@floatCast(v), v);
+                const v = std.math.atan(@as(f64, fpuOperand(self.rh[i.reg2]))) / (2.0 * std.math.pi);
+                self.rh[i.reg] = self.finishTmu(@floatCast(v), v);
             },
             .quadf32 => {
                 // RcH = Y, RdH = X. RaH gets the quadrant offset (per unit) and RbH
                 // a ratio in [-1, 1] such that atan2PU(Y, X) = RaH + atanPU(RbH).
-                const y = flushDenormal(self.rh[i.reg3]);
-                const x = flushDenormal(self.rh[i.reg4]);
+                const y = fpuOperand(self.rh[i.reg3]);
+                const x = fpuOperand(self.rh[i.reg4]);
                 var quadrant: f32 = 0;
                 var ratio: f32 = 0;
                 if (x == 0 and y == 0) {} else if (@abs(x) >= @abs(y)) {
@@ -2423,14 +2477,14 @@ pub const Cpu = struct {
             .mov32_mem32_ral => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
             .mov32_ral_reg => self.rl[i.reg] = try self.readLoc32As(class, i.loc),
             .mov32_reg_ral => try self.store32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
-            .f32tof64 => self.setR64(i.reg, @bitCast(@as(f64, flushDenormal(self.rh[i.reg2])))),
+            .f32tof64 => self.setR64(i.reg, @bitCast(@as(f64, fpuOperand(self.rh[i.reg2])))),
             .f64tof32 => {
                 const d: f64 = @bitCast(self.r64(i.reg2));
                 self.rh[i.reg] = self.finishF32(@floatCast(d), d);
             },
             .f64toi64 => {
                 const d: f64 = @bitCast(self.r64(i.reg2));
-                self.setR64(i.reg, @bitCast(floatToInt(i64, d)));
+                self.setR64(i.reg, @bitCast(floatToInt(i64, @trunc(d))));
             },
             .i64tof64 => {
                 const v: i64 = @bitCast(self.r64(i.reg2));
@@ -2773,9 +2827,58 @@ pub const Cpu = struct {
         return @as(u32, @bitCast(exact)) & 0xFFFF_8000;
     }
 
+    /// CMPF32 flags. Operands as `fpuOperand` gives them: -0 and denormals
+    /// compare as 0, NaN as infinity.
     fn compareF32(self: *Cpu, a: f32, b: f32) void {
         self.stf.zf = a == b;
         self.stf.nf = a < b;
+    }
+
+    /// MAXF32 / MINF32 comparison of RaH (`a`) with RbH (`b`): sets the flags
+    /// as CMPF32 and returns whether RaH takes RbH.
+    fn minMaxTaken(self: *Cpu, is_max: bool, a_bits: u32, b_bits: u32) bool {
+        const a = fpuOperand(a_bits);
+        const b = fpuOperand(b_bits);
+        self.compareF32(a, b);
+        return if (is_max) a < b else a > b;
+    }
+
+    /// DIVF32 with the SPRUHS1 boundary cases: 0/0 is 0 (LVF), x/0 and inf/x
+    /// infinity (LVF), x/inf 0 (LUF), inf/inf infinity (LUF).
+    fn divideTmu(self: *Cpu, b: f32, c: f32) u32 {
+        const sign: u32 = (@as(u32, @bitCast(b)) ^ @as(u32, @bitCast(c))) & 0x8000_0000;
+        const b_inf = std.math.isInf(b);
+        const c_inf = std.math.isInf(c);
+        if (b == 0 and c == 0) {
+            self.stf.lvf = true;
+            return 0;
+        }
+        if (b_inf and c_inf) {
+            self.stf.luf = true;
+            return sign | 0x7F80_0000;
+        }
+        if (b_inf or c == 0) {
+            self.stf.lvf = true;
+            return sign | 0x7F80_0000;
+        }
+        if (c_inf) {
+            self.stf.luf = true;
+            return 0;
+        }
+        return self.finishTmu(b / c, @as(f64, b) / c);
+    }
+
+    /// Final rounding of a TMU result: to nearest, overflow to infinity (LVF),
+    /// underflow to +0 (LUF), never -0 or NaN.
+    fn finishTmu(self: *Cpu, nearest: f32, wide: f64) u32 {
+        if (std.math.isNan(wide)) return 0x7F80_0000;
+        var bits: u32 = @bitCast(nearest);
+        if (std.math.isInf(nearest) and !std.math.isInf(wide)) self.stf.lvf = true;
+        if (bits & 0x7F80_0000 == 0) {
+            if (wide != 0) self.stf.luf = true;
+            bits = 0;
+        }
+        return bits;
     }
 
     fn arithF32(self: *Cpu, comptime op: enum { add, sub, mul }, a: f32, b: f32) u32 {
@@ -2791,39 +2894,78 @@ pub const Cpu = struct {
     /// Final rounding of an FPU result. `nearest` is the result rounded to
     /// nearest even, `wide` the same operation in double precision (exact for
     /// products and conversions, very close for sums). With RNDF32 = 0 the
-    /// result is rounded toward zero instead. Denormal results are flushed to
-    /// zero (LUF set), overflows set LVF.
+    /// result is rounded toward zero instead. Results too large for a float
+    /// overflow to infinity (LVF), whatever the rounding mode; results too small
+    /// for a normal float are flushed to +0 (LUF).
+    ///
+    /// SPRUHS1 does not say what invalid operations (inf - inf, 0 * inf)
+    /// return: modelled as +inf, as the FPU never generates a NaN.
     fn finishF32(self: *Cpu, nearest: f32, wide: f64) u32 {
+        if (std.math.isNan(wide)) return 0x7F80_0000;
+        const sign: u32 = @as(u32, @bitCast(nearest)) & 0x8000_0000;
+        const overflow = !std.math.isInf(wide) and
+            (if (self.stf.rndf32) std.math.isInf(nearest) else @abs(wide) >= 0x1p128);
+        if (overflow) {
+            self.stf.lvf = true;
+            return sign | 0x7F80_0000;
+        }
         var f = nearest;
         if (!self.stf.rndf32 and @abs(@as(f64, f)) > @abs(wide)) {
             f = std.math.nextAfter(f32, f, 0);
         }
-        if (@abs(wide) > std.math.floatMax(f32)) self.stf.lvf = true;
         var bits: u32 = @bitCast(f);
         if (bits & 0x7F80_0000 == 0 and wide != 0) {
             self.stf.luf = true;
-            bits &= 0x8000_0000;
+            bits = 0;
         }
         return bits;
     }
 };
 
-/// Float to integer conversion truncating toward zero and saturating at the
-/// type bounds; NaN converts to 0.
+/// Conversion of an integral float to an integer, saturating at the type
+/// bounds; NaN converts to 0.
 fn floatToInt(comptime T: type, f: anytype) T {
     if (std.math.isNan(f)) return 0;
     const F = @TypeOf(f);
-    if (f >= -@as(F, std.math.minInt(T))) return std.math.maxInt(T);
+    // maxInt + 1 is a power of two, exact in any float type.
+    const above: F = comptime @floatFromInt(std.math.maxInt(T) + 1);
+    if (f >= above) return std.math.maxInt(T);
     if (f <= @as(F, std.math.minInt(T))) return std.math.minInt(T);
-    return @intFromFloat(@trunc(f));
+    return @intFromFloat(f);
 }
 
-fn flushDenormal(bits: u32) f32 {
-    const v = if (bits & 0x7F80_0000 == 0) bits & 0x8000_0000 else bits;
+/// Rounding to the nearest integer, ties to even (F32TOI16R / F32TOUI16R).
+fn roundHalfEven(f: f32) f32 {
+    const r = @round(f);
+    return if (@abs(r - f) == 0.5) 2.0 * @round(f / 2.0) else r;
+}
+
+fn i16ToF32(v: u16) u32 {
+    return @bitCast(@as(f32, @floatFromInt(@as(i16, @bitCast(v)))));
+}
+
+/// Floating-point operand as the FPU reads it: a denormal is a zero, a NaN an
+/// infinity (sign kept).
+fn fpuOperand(bits: u32) f32 {
+    const exponent = bits & 0x7F80_0000;
+    const v = if (exponent == 0)
+        bits & 0x8000_0000
+    else if (exponent == 0x7F80_0000)
+        bits & 0xFF80_0000
+    else
+        bits;
     return @bitCast(v);
+}
+
+/// MAXF32 / MINF32 result: NaN becomes an infinity, a denormal +0.
+fn fpuResult(bits: u32) u32 {
+    const exponent = bits & 0x7F80_0000;
+    if (exponent == 0 and bits & 0x007F_FFFF != 0) return 0;
+    if (exponent == 0x7F80_0000) return bits & 0xFF80_0000;
+    return bits;
 }
 
 /// Float whose upper 16 bits are `imm` (the #16FHi immediate form).
 fn floatHi(imm: u32) f32 {
-    return flushDenormal(imm << 16);
+    return fpuOperand(imm << 16);
 }
