@@ -57,7 +57,7 @@ kanban-plugin: board
 - [ ] DCAN: check on hardware the byte-peripheral mapping of 16-bit / byte accesses (word address = byte address), BUSY duration, ES read-clear (LEC = 7), IF3 update side effects on NEWDAT / INTPND, acceptance with UMASK = 1 and MDIR = 0 (modelled: data frames to receive objects, remote frames to transmit objects only) #later
 - [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
 - [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
-- [ ] FPU: parallel `MPYF32 RaH,RbH,RcH || ADDF32 RdH,ReH,RfH` (0xE74x), emitted by cl2000 for float multiply-accumulate loops (e.g. in `__interrupt` functions), not decoded #M10
+- [ ] FPU: parallel `MPYF32 RaH,RbH,RcH || ADDF32 RdH,ReH,RfH` (0xE74x), emitted by cl2000 for float multiply-accumulate loops (e.g. in `__interrupt` functions), not decoded, in [[M11.3 FPU32 and TMU gaps]] #M11
 - [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); other undecodable words stop the run as unknown opcodes, as they may be valid instructions not emulated yet #later
 - [ ] Low-power modes: STANDBY and HALT (LPMCR), wakeup by watchdog / GPIO (WAKEINT) #later
 - [ ] Interrupts: check on hardware the RB fields pushed by `PUSH RB` (RE taken as the low 7 bits of the address after the block) and the return address saved by ITRAP (modelled: the word after the illegal opcode) #later
@@ -65,6 +65,17 @@ kanban-plugin: board
 - [ ] MCAN: external timestamp counter and its interrupt (MCANSS IE / IRS, PIE channel 9.12 / 11.12) #later
 ## Todo
 
+- [ ] [[M11.1 COFF loader and start address]] #M11
+- [ ] [[M11.2 Integer ISA gaps]] #M11
+- [ ] [[M11.3 FPU32 and TMU gaps]] #M11
+- [ ] [[M11.5 ePWM model]] #M11
+- [ ] [[M11.6 ADC model]] #M11
+- [ ] [[M11.7 CMPSS and XBAR trips]] #M11
+- [ ] [[M11.9 GPIO inputs]] #M11
+- [ ] [[M11.11 Device identification registers]] #M11
+- [ ] [[M11.10 Control loop example]] #M11
+- [ ] [[M11.8 FSI and SPI controller stubs]] #M11
+- [ ] [[M11.4 Full ISA sweep]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M1.6 Hardware validation]] #M1
