@@ -35,9 +35,16 @@
 //!
 //! Frames are timed by the bus at its own bit rate; the bit time configured in
 //! BTR (CAN clock from CLKSRCCTL2) only paces the bus-off recovery, the
-//! auto-bus-on delay and the interface busy time. Interrupt flags (INT, IPEN,
-//! GLB_INT_FLG) are kept, the two interrupt lines (INT0, INT1) are published as
-//! trace signals, no interrupt is delivered to the CPU.
+//! auto-bus-on delay and the interface busy time.
+//!
+//! Interrupts: line INT0 carries the status interrupt (CTL.SIE / EIE) and the
+//! message objects with INTPND set routed to it (IP_MUX21), INT1 the objects
+//! routed to it; INT reports the highest-priority source of each (INTID).
+//! CTL.IE0 / IE1 enable the lines. An active line sets its GLB_INT_FLG bit
+//! when enabled in GLB_INT_EN, which interrupts the CPU through the line's
+//! PIE channel; firmware clears it through GLB_INT_CLR, and a line still
+//! active sets it, and interrupts, again. The lines are also published as
+//! trace signals.
 //!
 //! Not modelled: loopback and external loopback test modes (frames still go to
 //! the bus), direct message RAM access (TEST.RDA), parity, DMA requests, debug
@@ -53,6 +60,7 @@ const clk = @import("../../clocks.zig");
 const timebase = @import("../../timebase.zig");
 const trace = @import("../../trace.zig");
 const can = @import("bus.zig");
+const pie = @import("../../pie.zig");
 
 const Frame = can.Frame;
 
@@ -321,6 +329,8 @@ pub const Controller = struct {
     trace: ?*trace.Bus = null,
     line_signals: [2]trace.SignalId = .{ 0, 0 },
     lines: [2]bool = .{ false, false },
+    /// PIE channels of CANx_0 and CANx_1, null when not wired.
+    interrupts: [2]?pie.Line = .{ null, null },
 
     /// The module as a node of the CAN bus.
     pub const Port = struct {
@@ -427,6 +437,7 @@ pub const Controller = struct {
             .trace = self.trace,
             .line_signals = self.line_signals,
             .lines = self.lines,
+            .interrupts = self.interrupts,
         };
         self.updateLines(self.timeNow());
     }
@@ -765,8 +776,11 @@ pub const Controller = struct {
     fn updateLines(self: *Controller, at: can.Time) void {
         const ids = self.interruptIds();
         const lines_now = [2]bool{ self.ctl & ctl_ie0 != 0 and ids & 0xFFFF != 0, self.ctl & ctl_ie1 != 0 and ids >> 16 != 0 };
-        for (lines_now, 0..) |level, i| {
-            if (level) self.glb_int_flg |= self.glb_int_en & @as(u32, 1) << @intCast(i);
+        for (lines_now, self.interrupts, 0..) |level, interrupt, i| {
+            const bit = self.glb_int_en & (@as(u32, 1) << @intCast(i));
+            if (!level or bit == 0 or self.glb_int_flg & bit != 0) continue;
+            self.glb_int_flg |= bit;
+            if (interrupt) |out| out.raise();
         }
         for (lines_now, &self.lines, self.line_signals) |level, *line, signal| {
             if (level == line.*) continue;
@@ -1222,9 +1236,10 @@ test "transmission: object priority, remote requests, retransmission, bus-off, r
 
 const devices = @import("../../device/root.zig");
 
-/// Runs `dcan_echo` on `device` against a scripted node; checks every
-/// accepted frame is echoed with ID + 1 and the remote frame answered.
-fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_hz: u64) !void {
+/// Runs `dcan_echo` (or its interrupt-driven variant, `isr`) on `device`
+/// against a scripted node; checks every accepted frame is echoed with ID + 1
+/// and the remote frame answered.
+fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_hz: u64, isr: bool) !void {
     const elf_mod = @import("../../elf.zig");
     const loader = @import("../../loader.zig");
     const memory = @import("../../memory.zig");
@@ -1244,6 +1259,8 @@ fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_h
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = device.peripherals.lpmcr;
     var time: timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
 
@@ -1306,12 +1323,60 @@ fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_h
     try testing.expectEqual(0x1FF, try mem.read32(symbol.address(&elf, "lastRxId")));
     try testing.expectEqual(0, try mem.read16(symbol.address(&elf, "lastRxExtended")));
     try testing.expectEqual(0, module.txRequests() & ~@as(u32, 1 << 5));
+    if (isr) {
+        // One interrupt per received frame, the CPU asleep in between.
+        try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "isrCount")));
+        try testing.expect(cpu.instructions < cpu.cycles / 10);
+        try testing.expectEqual(0, module.glb_int_flg);
+    }
 }
 
 test "dcan_echo on F28P65x CANA: masks, FIFO, extended and standard IDs, remote frame answer" {
-    try expectDcanEcho(@embedFile("dcan_echo_elf"), &devices.f28p65x, 200_000_000);
+    try expectDcanEcho(@embedFile("dcan_echo_elf"), &devices.f28p65x, 200_000_000, false);
 }
 
 test "dcan_echo on F28004x CANA" {
-    try expectDcanEcho(@embedFile("dcan_echo_f28004x_elf"), &devices.f280049, 100_000_000);
+    try expectDcanEcho(@embedFile("dcan_echo_f28004x_elf"), &devices.f280049, 100_000_000, false);
+}
+
+test "dcan_echo_isr on F28P65x CANA: same echoes from the receive object interrupts" {
+    try expectDcanEcho(@embedFile("dcan_echo_isr_elf"), &devices.f28p65x, 200_000_000, true);
+}
+
+test "dcan_echo_isr on F28004x CANA" {
+    try expectDcanEcho(@embedFile("dcan_echo_isr_f28004x_elf"), &devices.f280049, 100_000_000, true);
+}
+
+test "interrupts: GLB_INT_FLG set by an enabled active line raises the PIE, again after GLB_INT_CLR while active" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    var p: pie.Pie = .{};
+    p.channel_enables[8] = 0x30;
+    f.ctl.interrupts = .{
+        .ofRoute(&p, .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 }),
+        .ofRoute(&p, .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 }),
+    };
+    f.set(ctl_offset, ctl_init | ctl_cce | ctl_ie0);
+    // Object 3 interrupt pending, line 0: no global enable yet.
+    try f.program(3, 0, 0, mctl_intpnd, .{ 0, 0 }, cmd_control);
+    try testing.expectEqual(3, f.get(int_offset));
+    try testing.expectEqual(.{ true, false }, f.ctl.lines);
+    try testing.expectEqual(0, f.get(glb_int_flg_offset));
+    try testing.expectEqual(0, p.flags[8]);
+    f.set(glb_int_en_offset, 0x3);
+    try testing.expectEqual(1, f.get(glb_int_flg_offset));
+    try testing.expectEqual(0x10, p.flags[8]);
+    // Cleared while the object is still pending: set and raised again.
+    p.flags[8] = 0;
+    f.set(glb_int_clr_offset, 1);
+    try testing.expectEqual(1, f.get(glb_int_flg_offset));
+    try testing.expectEqual(0x10, p.flags[8]);
+    // INTPND cleared through IF2 first: the flag stays clear.
+    p.flags[8] = 0;
+    _ = try f.fetch(3, cmd_clrintpnd);
+    f.set(glb_int_clr_offset, 1);
+    try testing.expectEqual(0, f.get(glb_int_flg_offset));
+    try testing.expectEqual(0, p.flags[8]);
+    try testing.expectEqual(.{ false, false }, f.ctl.lines);
 }

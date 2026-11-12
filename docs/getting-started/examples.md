@@ -19,6 +19,7 @@ a starting point for your own firmware.
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
 | [`mcan_echo_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo_isr) | Same echo from the MCAN RX FIFO interrupt, main loop in `IDLE` | MCAN interrupts |
 | [`dcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/dcan_echo) | Echoes CAN frames with ID + 1 through DCAN message objects (F28P65x, F28004x) | DCAN controller, host CAN bridge |
+| [`dcan_echo_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/dcan_echo_isr) | Same echo from the DCAN receive object interrupts, main loop in `IDLE` (F28P65x, F28004x) | DCAN interrupts |
 | [`flash_program`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_program) | Erases and programs a flash sector with TI's Flash API | Flash API model, persistent flash |
 | [`tick_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/tick_poll) | Main loop of a polled CAN gateway | throughput benchmark |
 

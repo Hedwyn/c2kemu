@@ -115,6 +115,12 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("dcan_echo_elf", .{
         .root_source_file = b.path("examples/dcan_echo/dcan_echo.out"),
     });
+    test_mod.addAnonymousImport("dcan_echo_isr_elf", .{
+        .root_source_file = b.path("examples/dcan_echo_isr/dcan_echo_isr.out"),
+    });
+    test_mod.addAnonymousImport("dcan_echo_isr_f28004x_elf", .{
+        .root_source_file = b.path("examples/dcan_echo_isr/f28004x/dcan_echo_isr.out"),
+    });
     // F28004x build (`make -C examples/dcan_echo DEVICE=f28004x`): CANA of the F28004x.
     test_mod.addAnonymousImport("dcan_echo_f28004x_elf", .{
         .root_source_file = b.path("examples/dcan_echo/f28004x/dcan_echo.out"),

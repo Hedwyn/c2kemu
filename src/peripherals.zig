@@ -99,7 +99,10 @@ pub const Peripherals = struct {
             pie.lineOf(&self.pie, set.pie_routes, .{ .mcan1 = @intCast(i) }),
         };
         // CLKSRCCTL2 clock select fields: CANA, then CANB.
-        for (self.dcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
+        for (self.dcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i), .interrupts = .{
+            pie.lineOf(&self.pie, set.pie_routes, .{ .dcan0 = @intCast(i) }),
+            pie.lineOf(&self.pie, set.pie_routes, .{ .dcan1 = @intCast(i) }),
+        } };
 
         try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, pie.base, pie.frame_words, mmio.Device.of(pie.Pie, &self.pie));
