@@ -1,7 +1,7 @@
-//! EEPROM plugin tests: the `i2c_eeprom` firmware against the plugin
-//! instantiated from a board file (page write, ack polling, read-back,
-//! persistence across runs, absent device), and the 24xx protocol details at
-//! bus level.
+//! EEPROM plugin tests: the `i2c_eeprom` firmware and its interrupt-driven
+//! variant `i2c_eeprom_isr` against the plugin instantiated from a board file
+//! (page write, ack polling, read-back, persistence across runs, absent
+//! device), and the 24xx protocol details at bus level.
 //!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
@@ -22,6 +22,8 @@ const Outcome = struct {
     status: Status,
     run_count: u16,
     ack_polls: u16,
+    /// Interrupts taken by `i2c_eeprom_isr` (basic, FIFO), 0 for the polled firmware.
+    interrupts: [2]u32 = .{ 0, 0 },
 };
 
 fn loadBoard(participant: []const u8) !*board.Board {
@@ -44,10 +46,23 @@ fn loadBoard(participant: []const u8) !*board.Board {
     };
 }
 
-/// Runs `i2c_eeprom` on I2CA of `loaded` until it reports a result (100 ms of
+/// Firmware images under test.
+const Firmware = enum {
+    polled,
+    isr,
+
+    fn image(self: Firmware) []const u8 {
+        return switch (self) {
+            .polled => @embedFile("i2c_eeprom_elf"),
+            .isr => @embedFile("i2c_eeprom_isr_elf"),
+        };
+    }
+};
+
+/// Runs `firmware` on I2CA of `loaded` until it reports a result (100 ms of
 /// emulated time at most), then persists the board.
-fn runFirmware(loaded: *board.Board) !Outcome {
-    var elf = try emu.elf.Elf.parse(testing.allocator, @embedFile("i2c_eeprom_elf"));
+fn runFirmware(loaded: *board.Board, firmware: Firmware) !Outcome {
+    var elf = try emu.elf.Elf.parse(testing.allocator, firmware.image());
     defer elf.deinit(testing.allocator);
     var mem = try emu.memory.Memory.init(testing.allocator, emu.device.f28p65x.regions);
     defer mem.deinit(testing.allocator);
@@ -59,6 +74,8 @@ fn runFirmware(loaded: *board.Board) !Outcome {
     var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.f28p65x.flash_entry));
     _ = try emu.loader.load(&mem, &elf);
     cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = emu.device.f28p65x.peripherals.lpmcr;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
 
@@ -67,11 +84,17 @@ fn runFirmware(loaded: *board.Board) !Outcome {
         try testing.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));
     }
     try loaded.persist();
-    return .{
+    var outcome: Outcome = .{
         .status = @enumFromInt(try mem.read16(status_address)),
         .run_count = try mem.read16(@intCast(elf.findSymbol("eeprom_run_count").?.value)),
         .ack_polls = try mem.read16(@intCast(elf.findSymbol("eeprom_ack_polls").?.value)),
     };
+    if (firmware == .isr) {
+        for (&outcome.interrupts, [_][]const u8{ "i2c_basic_isr_count", "i2c_fifo_isr_count" }) |*count, name| {
+            count.* = try mem.read32(@intCast(elf.findSymbol(name).?.value));
+        }
+    }
+    return outcome;
 }
 
 fn timeAt(us: u64) i2c.Time {
@@ -96,6 +119,14 @@ fn readBytes(bus: *i2c.Bus, now: i2c.Time, address: u16, buffer: []u8) !void {
 }
 
 test "i2c_eeprom writes and reads back a page, data persists across runs" {
+    try checkPersistence(.polled);
+}
+
+test "i2c_eeprom_isr: same page write and read-back through FIFO interrupts" {
+    try checkPersistence(.isr);
+}
+
+fn checkPersistence(firmware: Firmware) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const params = "params = { file = \".zig-cache/tmp/" ++ tmp.sub_path ++ "/eeprom.bin\" }";
@@ -104,12 +135,15 @@ test "i2c_eeprom writes and reads back a page, data persists across runs" {
     for (0..2) |_| {
         const loaded = try loadBoard(params);
         defer loaded.destroy();
-        const outcome = try runFirmware(loaded);
+        const outcome = try runFirmware(loaded, firmware);
         try testing.expectEqual(Status.pass, outcome.status);
         // Seeded by the previous run's page, virgin (0xFF) the first time.
         try testing.expectEqual((previous_run_count + 1) & 0xFF, outcome.run_count);
         // Address-only polls during the 5 ms write cycle: ~110 us each.
         try testing.expect(outcome.ack_polls > 10 and outcome.ack_polls < 60);
+        // Data moved by the FIFO interrupts: 64 bytes read twice in FIFO
+        // loads of 16, the page written in loads of up to 16.
+        if (firmware == .isr) try testing.expect(outcome.interrupts[0] > outcome.ack_polls and outcome.interrupts[1] >= 8);
         previous_run_count = outcome.run_count;
     }
 
@@ -121,9 +155,11 @@ test "i2c_eeprom writes and reads back a page, data persists across runs" {
 }
 
 test "absent device: the firmware takes its NACK error path" {
-    const loaded = try loadBoard("fault = \"absent\"");
-    defer loaded.destroy();
-    try testing.expectEqual(Status.err_nack, (try runFirmware(loaded)).status);
+    for ([_]Firmware{ .polled, .isr }) |firmware| {
+        const loaded = try loadBoard("fault = \"absent\"");
+        defer loaded.destroy();
+        try testing.expectEqual(Status.err_nack, (try runFirmware(loaded, firmware)).status);
+    }
 }
 
 test "page roll-over, sequential read, write cycle and write protection" {

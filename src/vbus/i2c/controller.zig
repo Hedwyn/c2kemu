@@ -33,10 +33,19 @@
 //! or without room for a received byte (RSFULL), the clock is held: the
 //! transfer resumes as soon as firmware writes or reads data.
 //!
+//! Interrupts: I2CINT1 (basic) is active while a STR flag enabled in IER is
+//! set (ARBL, NACK, ARDY, RRDY, XRDY, SCD, AAS, in decreasing priority). ISRC
+//! reads return the code of the highest-priority one and clear its flag,
+//! except ARDY, RRDY and XRDY which are cleared by servicing them; a source
+//! still pending after the read interrupts again. I2CINT2 (FIFO) is active
+//! while TXFFINT or RXFFINT is set with its enable (TXFFIENA, RXFFIENA);
+//! writing INTCLR while the level condition still holds interrupts again. Both
+//! interrupt through their PIE channels on a rising edge.
+//!
 //! Not modelled: target mode, 10-bit addressing (SAR's low 7 bits are used),
-//! bit counts other than 8, loopback, arbitration loss, interrupts (IER and
-//! ISRC are storage only). A warm or power-on device reset resets the module
-//! and the bus (`Bus.reset`, which resets the targets).
+//! bit counts other than 8, loopback, arbitration loss. A warm or power-on
+//! device reset resets the module and the bus (`Bus.reset`, which resets the
+//! targets).
 //!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
@@ -47,6 +56,7 @@ const mmio = @import("../../mmio.zig");
 const memory = @import("../../memory.zig");
 const clk = @import("../../clocks.zig");
 const i2c = @import("bus.zig");
+const pie = @import("../../pie.zig");
 
 pub const frame_words = 0x40;
 
@@ -74,8 +84,22 @@ pub const str_nacksnt = 0x2000;
 pub const str_sdir = 0x4000;
 pub const str_reset = str_xsmt | str_xrdy;
 
+/// IER bits, in ISRC priority order (interrupt code - 1), and the STR flag of
+/// each.
+pub const ier_arbl = 0x1;
+pub const ier_nack = 0x2;
+pub const ier_ardy = 0x4;
+pub const ier_rrdy = 0x8;
+pub const ier_xrdy = 0x10;
+pub const ier_scd = 0x20;
+pub const ier_aas = 0x40;
+const interrupt_flags = [_]u32{ str_arbl, str_nack, str_ardy, str_rrdy, str_xrdy, str_scd, str_aat };
+/// Flags an ISRC read leaves set: cleared by servicing the data path or ARDY.
+const serviced_flags: u32 = str_ardy | str_rrdy | str_xrdy;
+
 /// FFTX and FFRX share their layout.
 pub const ff_level = 0x1F;
+pub const ff_ienable = 0x20;
 pub const ff_intclr = 0x40;
 pub const ff_int = 0x80;
 pub const ff_status = 0x1F00;
@@ -105,6 +129,10 @@ pub const Controller = struct {
     rx_shift: ?u8 = null,
     tx_fifo: Fifo = .{},
     rx_fifo: Fifo = .{},
+    /// PIE channels of I2CINT1 (basic) and I2CINT2 (FIFO), null when not wired.
+    interrupts: [2]?pie.Line = .{ null, null },
+    /// Levels of I2CINT1 and I2CINT2.
+    lines: [2]bool = .{ false, false },
 
     pub const Regs = mmio.RegisterFile(&.{
         .{ .name = "OAR", .offset = 0x00 },
@@ -170,14 +198,24 @@ pub const Controller = struct {
 
     pub fn read(self: *Controller, offset: mmio.Offset, width: mmio.Width) u32 {
         if (width == .w32) return self.read(offset, .w16) | self.read(offset + 1, .w16) << 16;
-        if (offset == Regs.offsetOf("DRR")) return self.readData();
-        return self.regs.read(offset, .w16);
+        switch (offset) {
+            Regs.offsetOf("DRR") => {
+                const value = self.readData();
+                self.updateInterrupts();
+                return value;
+            },
+            Regs.offsetOf("ISRC") => return self.readSource(),
+            else => return self.regs.read(offset, .w16),
+        }
     }
 
-    /// Only DRR reads change the device state; status registers change when
-    /// a step ends, at the times `cyclesUntilChange` reports.
+    /// Only DRR and ISRC reads change the device state; status registers
+    /// change when a step ends, at the times `cyclesUntilChange` reports.
     pub fn readNeedsSync(offset: mmio.Offset) bool {
-        return offset == Regs.offsetOf("DRR") or offset + 1 == Regs.offsetOf("DRR");
+        inline for (.{ Regs.offsetOf("DRR"), Regs.offsetOf("ISRC") }) |at| {
+            if (offset == at or offset + 1 == at) return true;
+        }
+        return false;
     }
 
     pub fn write(self: *Controller, offset: mmio.Offset, value: u32, width: mmio.Width) void {
@@ -220,6 +258,52 @@ pub const Controller = struct {
             },
             else => self.regs.write(offset, value, .w16),
         }
+        const fifo_line = self.lines[1];
+        self.updateInterrupts();
+        // INTCLR with the level condition still true sets the flag again.
+        const fifo_regs = offset == Regs.offsetOf("FFTX") or offset == Regs.offsetOf("FFRX");
+        if (fifo_regs and value & ff_intclr != 0 and fifo_line and self.lines[1]) {
+            if (self.interrupts[1]) |out| out.raise();
+        }
+    }
+
+    /// Code (1 to 7) of the highest-priority flag set and enabled, 0 for none.
+    fn pendingSource(self: *const Controller) u3 {
+        const status = self.regs.get("STR");
+        const enables = self.regs.get("IER");
+        for (interrupt_flags, 0..) |flag, i| {
+            if (status & flag != 0 and (enables >> @intCast(i)) & 1 != 0) return @intCast(i + 1);
+        }
+        return 0;
+    }
+
+    /// ISRC read: code of the highest-priority pending source, whose flag is
+    /// cleared unless it is cleared by servicing. A source still pending
+    /// afterwards interrupts again.
+    fn readSource(self: *Controller) u32 {
+        const code = self.pendingSource();
+        if (code != 0) {
+            const flag = interrupt_flags[code - 1];
+            if (flag & serviced_flags == 0) self.setStatus(flag, false);
+        }
+        self.updateInterrupts();
+        if (code != 0 and self.lines[0]) if (self.interrupts[0]) |out| out.raise();
+        return code;
+    }
+
+    fn fifoInterrupt(self: *const Controller) bool {
+        if (!self.fifoEnabled()) return false;
+        const enabled_int = ff_int | ff_ienable;
+        return self.regs.get("FFTX") & enabled_int == enabled_int or self.regs.get("FFRX") & enabled_int == enabled_int;
+    }
+
+    /// Interrupt line levels, the PIE raised on a rising edge.
+    fn updateInterrupts(self: *Controller) void {
+        const levels = [2]bool{ self.pendingSource() != 0, self.fifoInterrupt() };
+        for (levels, &self.lines, self.interrupts) |level, *line, out| {
+            if (level and !line.*) if (out) |o| o.raise();
+            line.* = level;
+        }
     }
 
     pub fn tick(self: *Controller, cycles: u64) void {
@@ -231,6 +315,7 @@ pub const Controller = struct {
             self.endStep(left);
         }
         if (self.timed()) self.step_cycles -= left;
+        self.updateInterrupts();
     }
 
     pub fn cyclesUntilChange(self: *const Controller) u64 {
@@ -240,7 +325,7 @@ pub const Controller = struct {
     /// Device reset: module back to its reset state, bus freed.
     pub fn reset(self: *Controller, kind: mmio.ResetKind) void {
         if (self.bus) |bus| bus.reset(kind);
-        self.* = .{ .clocks = self.clocks, .bus = self.bus, .elapsed = self.elapsed };
+        self.* = .{ .clocks = self.clocks, .bus = self.bus, .elapsed = self.elapsed, .interrupts = self.interrupts };
     }
 
     /// SCL period, in SYSCLK (CPU) cycles.
@@ -838,6 +923,85 @@ test "FIFO mode: transmit and receive through the FIFOs" {
     try testing.expectEqual(0, f.get("FFRX") & (ff_int | ff_status));
     f.set("FFRX", 0);
     try testing.expectEqual(0, f.ctl.rx_fifo.len);
+}
+
+test "I2CINT1: ISRC priority, read-to-clear except ARDY/RRDY/XRDY, interrupt again while pending" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    var p: pie.Pie = .{};
+    p.channel_enables[7] = 0x3;
+    f.ctl.interrupts = .{
+        .ofRoute(&p, .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 }),
+        .ofRoute(&p, .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 }),
+    };
+    // XRDY is set from reset: enabling it raises the line.
+    f.set("IER", ier_xrdy | ier_scd | ier_nack);
+    try testing.expectEqual(1, p.flags[7]);
+    try testing.expectEqual(5, f.get("ISRC"));
+    // XRDY not cleared by the read: interrupts again.
+    try testing.expect(f.ctl.lines[0]);
+    p.flags[7] = 0;
+    f.set("IER", ier_scd | ier_nack);
+    try testing.expect(!f.ctl.lines[0]);
+
+    // Address NACK with STP: NACK, then SCD at the stop.
+    f.set("CNT", 1);
+    f.set("SAR", 0x51);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_stt | mdr_stp);
+    f.run(20_000 + 2_000);
+    try f.expectStatus(str_nack | str_scd, 0);
+    try testing.expectEqual(1, p.flags[7]);
+    p.flags[7] = 0;
+    // NACK first, cleared by the read; SCD still pending raises again.
+    try testing.expectEqual(2, f.get("ISRC"));
+    try f.expectStatus(str_scd, str_nack);
+    try testing.expectEqual(1, p.flags[7]);
+    p.flags[7] = 0;
+    try testing.expectEqual(6, f.get("ISRC"));
+    try f.expectStatus(0, str_scd);
+    try testing.expectEqual(0, p.flags[7]);
+    try testing.expectEqual(0, f.get("ISRC"));
+}
+
+test "I2CINT2: FIFO level interrupts with their enables, INTCLR raises again while the level holds" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    var p: pie.Pie = .{};
+    p.channel_enables[7] = 0x3;
+    f.ctl.interrupts = .{
+        .ofRoute(&p, .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 }),
+        .ofRoute(&p, .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 }),
+    };
+    // Empty TX FIFO, level 0: TXFFINT set, not enabled.
+    f.set("FFTX", fftx_i2cffen | ff_reset);
+    try testing.expectEqual(ff_int, f.get("FFTX") & ff_int);
+    try testing.expectEqual(0, p.flags[7]);
+    f.set("FFTX", fftx_i2cffen | ff_reset | ff_ienable);
+    try testing.expectEqual(2, p.flags[7]);
+    p.flags[7] = 0;
+    f.set("FFTX", fftx_i2cffen | ff_reset | ff_ienable | ff_intclr);
+    try testing.expectEqual(2, p.flags[7]);
+    p.flags[7] = 0;
+    // Data in the FIFO: level condition false, line low.
+    f.set("DXR", 0x30);
+    try testing.expect(!f.ctl.lines[1]);
+    f.set("FFTX", fftx_i2cffen | ff_reset);
+
+    // RX FIFO level 2: interrupt once both bytes are in.
+    f.set("FFRX", ff_reset | ff_ienable | 2);
+    f.set("CNT", 1);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_stt);
+    f.run(20_000 + 18_000);
+    f.set("CNT", 2);
+    f.set("MDR", mdr_irs | mdr_mst | mdr_stt | mdr_stp);
+    f.run(20_000 + 18_000);
+    try testing.expectEqual(0, p.flags[7]);
+    f.run(18_000 + 2_000);
+    try testing.expectEqual(2, p.flags[7]);
+    _ = f.get("DRR");
+    try testing.expect(!f.ctl.lines[1]);
 }
 
 test "module reset, device reset and no bus" {

@@ -1945,6 +1945,10 @@ pub const Cpu = struct {
             // loc16 destination (extended set).
             .mov_loc16_p => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.productShifted())),
             .mov_loc16_t => try self.store16(try self.resolveAs(class, i.loc, .w16), self.t()),
+            .add_loc16_ax => {
+                const op = try self.resolveAs(class, i.loc, .w16);
+                try self.write16(op, self.addSub16(try self.read16(op), self.getAx(i.reg), false));
+            },
             .sub_loc16_ax => {
                 const op = try self.resolveAs(class, i.loc, .w16);
                 try self.write16(op, self.addSub16(try self.read16(op), self.getAx(i.reg), true));

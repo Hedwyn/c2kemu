@@ -15,6 +15,7 @@ a starting point for your own firmware.
 | [`watchdog_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_isr) | Watchdog in interrupt mode, serviced from its ISR (F28P65x, F28004x) | watchdog interrupt |
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
+| [`i2c_eeprom_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom_isr) | Same test, data moved by I2C FIFO interrupts (F28P65x, F28004x) | I2C interrupts |
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
 | [`mcan_echo_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo_isr) | Same echo from the MCAN RX FIFO interrupt, main loop in `IDLE` | MCAN interrupts |
 | [`dcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/dcan_echo) | Echoes CAN frames with ID + 1 through DCAN message objects (F28P65x, F28004x) | DCAN controller, host CAN bridge |

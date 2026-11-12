@@ -1953,6 +1953,21 @@ test "SUB loc16,AX / XOR loc16,AX" {
     try t.expectEqual(0x000F, @as(u16, @truncate(b.cpu.xar[6])));
 }
 
+test "ADD loc16,AX" {
+    // ADD @AR0,AH ; ADD @T,AL
+    var b = try Bench.init(&.{ 0x73A0, 0x72AC });
+    defer b.deinit();
+    b.cpu.xar[0] = 0x0001_0002;
+    b.cpu.acc = 0x0005_FFFF;
+    try b.exec(1, 1);
+    // Low 16 bits only, as any @ARn destination.
+    try t.expectEqual(0x0001_0007, b.cpu.xar[0]);
+    b.cpu.xt = 1 << 16;
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.t());
+    try t.expect(b.cpu.st0.c and b.cpu.st0.z);
+}
+
 test "PUSH loc16 / POP loc16 / PUSH P / POP P" {
     // PUSH @AH ; POP @AL ; PUSH P ; POP P
     var b = try Bench.init(&.{ 0x22A8, 0x2AA9, 0x761D, 0x7611 });

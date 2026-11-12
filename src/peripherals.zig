@@ -87,7 +87,10 @@ pub const Peripherals = struct {
         self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timers[2] };
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
         for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
-        for (self.i2cs()) |*module| module.* = .{ .clocks = &self.clocks };
+        for (self.i2cs(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .interrupts = .{
+            pie.lineOf(&self.pie, set.pie_routes, .{ .i2c = @intCast(i) }),
+            pie.lineOf(&self.pie, set.pie_routes, .{ .i2c_fifo = @intCast(i) }),
+        } };
         // The MCAN clock select fields (CLKSRCCTL2, AUXCLKDIVSEL) follow the
         // instance order: MCANA, then MCANB.
         for (self.mcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
@@ -100,6 +103,7 @@ pub const Peripherals = struct {
 
         try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, pie.base, pie.frame_words, mmio.Device.of(pie.Pie, &self.pie));
+        self.pie.mem = mem;
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
         for (&self.cpu_timers, set.cpu_timers) |*timer, base| {
             try mem.attach(gpa, base, timers.frame_words, mmio.Device.of(timers.CpuTimer, timer));

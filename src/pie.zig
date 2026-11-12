@@ -13,7 +13,8 @@
 //! INT13, INT14, DLOGINT and RTOSINT do not go through the PIE groups: their
 //! sources (`CpuLine`) request the CPU directly. Requests are collected by the
 //! CPU after an instruction during which a device ran or was accessed
-//! (`takeRequests`).
+//! (`takeRequests`); a request posted by a device access the memory does not
+//! count as activity (a read with side effects) flags it itself (`mem`).
 //!
 //! The vector table (0x0D00 to 0x0EFF) holds the 32 CPU vectors, then the
 //! vectors of channels 1 to 8 of every group, then those of channels 9 to 16.
@@ -213,6 +214,9 @@ pub const Pie = struct {
     cpu_lines: u16 = 0,
     /// IFR bits requested since the CPU last collected them.
     requests: u16 = 0,
+    /// Memory whose device activity flag a new request sets, ending the
+    /// running CPU block so that the request is collected at once.
+    mem: ?*memory.Memory = null,
     /// Groups whose request is waiting for its vector fetch (`pie.INTx`).
     requesting: u16 = 0,
     vectors: [table_words]u16 = @splat(0),
@@ -253,7 +257,15 @@ pub const Pie = struct {
 
     /// Source of `line` signalling an interrupt: requested from the CPU.
     pub fn raiseCpu(self: *Pie, line: CpuLine) void {
-        self.requests |= line.mask();
+        self.request(line.mask());
+    }
+
+    fn request(self: *Pie, bits: u16) void {
+        self.requests |= bits;
+        if (self.mem) |m| {
+            m.device_activity = true;
+            m.exit_at = 0;
+        }
     }
 
     /// Level of the source of `line`: a rising edge requests the interrupt.
@@ -305,7 +317,7 @@ pub const Pie = struct {
     /// cleared, no request pending.
     pub fn reset(self: *Pie, _: mmio.ResetKind) void {
         for (0..group_count) |i| self.setRequesting(i, false);
-        self.* = .{ .trace = self.trace, .int_signals = self.int_signals };
+        self.* = .{ .trace = self.trace, .int_signals = self.int_signals, .mem = self.mem };
     }
 
     fn read16(self: *const Pie, offset: mmio.Offset) u16 {
@@ -344,7 +356,7 @@ pub const Pie = struct {
             const bit = @as(u16, 1) << @intCast(i);
             if (self.ack & bit != 0 or self.flags[i] & self.channel_enables[i] == 0) continue;
             self.ack |= bit;
-            self.requests |= bit;
+            self.request(bit);
             self.setRequesting(i, true);
         }
     }

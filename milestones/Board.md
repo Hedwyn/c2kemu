@@ -65,7 +65,6 @@ kanban-plugin: board
 
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
-- [ ] [[M10.7 I2C interrupts]] #M10
 - [ ] [[M10.8 DCAN interrupts]] #M10
 - [ ] [[M10.9 NMI]] #M10
 - [ ] [[M1.6 Hardware validation]] #M1
@@ -87,6 +86,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M10.7 I2C interrupts]] #M10
 - [x] [[M10.6 MCAN interrupts]] #M10
 - [x] [[M10.5 Watchdog interrupt]] #M10
 - [x] [[M10.4 CPU timer interrupts]] #M10

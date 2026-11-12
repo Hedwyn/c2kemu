@@ -135,6 +135,7 @@ pub const Op = enum {
     mov_loc16_abs16, // MOV loc16,*(0:16bit)
     mov_loc16_p, // MOV loc16,P
     mov_loc16_t, // MOV loc16,T
+    add_loc16_ax, // ADD loc16,AX
     sub_loc16_ax, // SUB loc16,AX
     xor_loc16_ax, // XOR loc16,AX
     push_loc16, // PUSH loc16
@@ -327,7 +328,7 @@ pub const Op = enum {
     pub fn mnemonic(op: Op) []const u8 {
         return switch (op) {
             .hook => "HOOK",
-            .add_acc_imm16_shift, .add_ax_loc16, .add_loc16_imm16s => "ADD",
+            .add_acc_imm16_shift, .add_ax_loc16, .add_loc16_imm16s, .add_loc16_ax => "ADD",
             .addb_acc_imm8, .addb_ax_imm8s, .addb_xarn_imm7, .addb_sp_imm7 => "ADDB",
             .subb_acc_imm8, .subb_xarn_imm7, .subb_sp_imm7 => "SUBB",
             .addl_acc_loc32 => "ADDL",
@@ -652,6 +653,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x58...0x5D => .{ .op = .movz_arn_loc16, .reg = n, .loc = lo },
         0x60...0x6F => .{ .op = .sb_cond, .cond = @truncate(hi), .imm = lo },
         0x70, 0x71 => .{ .op = .xor_ax_loc16, .reg = a, .loc = lo },
+        0x72, 0x73 => .{ .op = .add_loc16_ax, .reg = a, .loc = lo },
         0x74, 0x75 => .{ .op = .sub_loc16_ax, .reg = a, .loc = lo },
         0x76 => switch (lo) {
             0x00 => .{ .op = .pop_st1 },

@@ -217,6 +217,9 @@ pub fn build(b: *std.Build) void {
     eeprom_test_mod.addAnonymousImport("i2c_eeprom_elf", .{
         .root_source_file = b.path("examples/i2c_eeprom/i2c_eeprom.out"),
     });
+    eeprom_test_mod.addAnonymousImport("i2c_eeprom_isr_elf", .{
+        .root_source_file = b.path("examples/i2c_eeprom_isr/i2c_eeprom_isr.out"),
+    });
     const run_eeprom_tests = b.addRunArtifact(b.addTest(.{ .root_module = eeprom_test_mod }));
     run_eeprom_tests.setCwd(b.path("."));
     run_eeprom_tests.has_side_effects = true;
