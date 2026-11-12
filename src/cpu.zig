@@ -17,7 +17,8 @@
 //! instructions, never between RPT and the instruction it repeats: requests of
 //! the PIE are collected into IFR, the context saved on the stack and the
 //! vector fetched through the PIE (`enterInterrupt`); IRET restores the
-//! context. Interrupt state is only looked at when it may have changed (an
+//! context. The NMI (requested by the NMI module through the PIE) is taken the
+//! same way whatever INTM. Interrupt state is only looked at when it may have changed (an
 //! IFR, IER or INTM write, a device that ran or was accessed), through the
 //! same `attention` path as repeat blocks and resets. Illegal opcodes 0x0000
 //! and 0xFFFF trap through vector 19. IDLE waits for an enabled interrupt by
@@ -1128,6 +1129,15 @@ pub const Cpu = struct {
         if (self.pie) |pie| self.ifr |= pie.takeRequests();
         self.attention = self.rptb != null;
         if (self.reset_controller) |ctl| if (ctl.request) |cause| return self.reset(cause);
+        if (self.pie) |pie| if (pie.nmi_request) {
+            // Not between RPT and the instruction it repeats either.
+            if (self.rptc != null) {
+                self.attention = true;
+                return;
+            }
+            _ = pie.takeNmi();
+            return self.takeNmi();
+        };
         if (self.st1.intm or self.ifr & self.ier == 0) return;
         // Not between RPT and the instruction it repeats: taken after it.
         if (self.rptc != null) {
@@ -1147,6 +1157,16 @@ pub const Cpu = struct {
         const return_pc = if (self.idle_waiting) self.pc +% 1 else self.pc;
         self.idle_waiting = false;
         self.pc = try self.enterInterrupt(@as(u5, bit) + 1, return_pc, true);
+        self.cycles += interrupt_latency;
+        self.mem.advance(interrupt_latency);
+    }
+
+    /// Hardware entry of the NMI: as INTR NMI, whatever INTM, the PC being the
+    /// return address.
+    fn takeNmi(self: *Cpu) Error!void {
+        const return_pc = if (self.idle_waiting) self.pc +% 1 else self.pc;
+        self.idle_waiting = false;
+        self.pc = try self.enterInterrupt(decode_mod.nmi_vector, return_pc, false);
         self.cycles += interrupt_latency;
         self.mem.advance(interrupt_latency);
     }
@@ -1255,6 +1275,14 @@ pub const Cpu = struct {
         const waited = self.idle_waiting;
         if (waited) self.instructions -= 1;
         if (self.pie) |pie| self.ifr |= pie.takeRequests();
+        const nmi = if (self.pie) |pie| pie.nmi_request else false;
+        if (nmi) {
+            // Taken at the end of this step (`finishSlow`), returning after IDLE.
+            self.idle_waiting = true;
+            self.st1.idlestat = false;
+            self.interruptStateChanged();
+            return .{ .pc = self.pc, .cycles = if (waited) 0 else idle_cycles };
+        }
         if (self.ifr & self.ier != 0) {
             self.idle_waiting = false;
             self.st1.idlestat = false;

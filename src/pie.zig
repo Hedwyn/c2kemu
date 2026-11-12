@@ -214,6 +214,9 @@ pub const Pie = struct {
     cpu_lines: u16 = 0,
     /// IFR bits requested since the CPU last collected them.
     requests: u16 = 0,
+    /// NMI requested by the NMI module, until the CPU takes it. The NMI does
+    /// not go through the PIE; the PIE only carries the request to the CPU.
+    nmi_request: bool = false,
     /// Memory whose device activity flag a new request sets, ending the
     /// running CPU block so that the request is collected at once.
     mem: ?*memory.Memory = null,
@@ -258,6 +261,18 @@ pub const Pie = struct {
     /// Source of `line` signalling an interrupt: requested from the CPU.
     pub fn raiseCpu(self: *Pie, line: CpuLine) void {
         self.request(line.mask());
+    }
+
+    /// Non-maskable interrupt request, see `nmi_request`.
+    pub fn raiseNmi(self: *Pie) void {
+        self.nmi_request = true;
+        self.request(0);
+    }
+
+    /// Whether an NMI is requested; the request is consumed.
+    pub fn takeNmi(self: *Pie) bool {
+        defer self.nmi_request = false;
+        return self.nmi_request;
     }
 
     fn request(self: *Pie, bits: u16) void {

@@ -16,6 +16,7 @@ pub const clocks = @import("clocks.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const cpu_timers = @import("cpu_timers.zig");
 pub const pie = @import("pie.zig");
+pub const nmi = @import("nmi.zig");
 pub const dcc = @import("dcc.zig");
 pub const trace = @import("trace.zig");
 pub const data_backends = @import("data_backends/root.zig");

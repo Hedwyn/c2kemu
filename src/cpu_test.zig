@@ -19,6 +19,7 @@ const loader = @import("loader.zig");
 const cpu_mod = @import("cpu.zig");
 const peripherals = @import("peripherals.zig");
 const pie_mod = @import("pie.zig");
+const decode_mod = @import("decode.zig");
 const mmio = @import("mmio.zig");
 const trace = @import("trace.zig");
 
@@ -3062,6 +3063,8 @@ test "ABORTI" {
 const AlarmDevice = struct {
     pie: *pie_mod.Pie,
     left: ?u64,
+    /// Raises the NMI instead of PIE channel 1.7.
+    nmi: bool = false,
 
     pub fn read(_: *AlarmDevice, _: mmio.Offset, _: mmio.Width) u32 {
         return 0;
@@ -3076,7 +3079,7 @@ const AlarmDevice = struct {
             return;
         }
         self.left = null;
-        self.pie.raise(1, 7);
+        if (self.nmi) self.pie.raiseNmi() else self.pie.raise(1, 7);
     }
 
     pub fn cyclesUntilChange(self: *const AlarmDevice) u64 {
@@ -3136,6 +3139,45 @@ test "IDLE with an interrupt already pending does not wait" {
     b.cpu.ier = 4;
     b.cpu.ifr = 4;
     try stepTo(b, 0x8001, 5);
+}
+
+test "IDLE woken by an NMI, taken with INTM set and no IER bit" {
+    var alarm: AlarmDevice = undefined;
+    var b = try idleBench(&alarm);
+    defer b.deinit();
+    alarm.nmi = true;
+    b.cpu.ier = 0;
+    try b.wr32(pie_mod.cpuVectorAddress(decode_mod.nmi_vector), isr_base);
+    try t.expectEqual(cpu_mod.Event.software_breakpoint, try b.cpu.run(100_000));
+    try t.expectEqual(0x8002, b.cpu.pc);
+    try t.expectEqual(1000 + cpu_mod.interrupt_latency + 8 + 4, b.cpu.cycles);
+    try t.expectEqual(decode_mod.nmi_vector, b.cpu.int_vector);
+    try t.expectEqual(3, b.cpu.instructions);
+}
+
+test "NMI from the NMI module: taken after the current instruction whatever INTM, IER untouched" {
+    const nmi_mod = @import("nmi.zig");
+    // NOP ; NOP, ISR: IRET.
+    var b = try Bench.init(&.{ 0x7700, 0x7700 });
+    defer b.deinit();
+    try b.attachPie();
+    b.pie.mem = &b.mem;
+    var nmi: nmi_mod.Nmi = .{ .pie = &b.pie };
+    try b.mem.attach(t.allocator, nmi_mod.base, nmi_mod.frame_words, mmio.Device.of(nmi_mod.Nmi, &nmi));
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(pie_mod.cpuVectorAddress(decode_mod.nmi_vector), isr_base);
+    b.cpu.ier = 0x5;
+    try t.expect(b.cpu.st1.intm);
+    try b.wr(nmi_mod.base, nmi_mod.cfg_nmie);
+    try b.wr(nmi_mod.base + nmi_mod.Nmi.Regs.offsetOf("NMIFLGFRC"), nmi_mod.flg_clockfail);
+    try b.exec(1 + cpu_mod.interrupt_latency, null);
+    try t.expectEqual(isr_base, b.cpu.pc);
+    try t.expectEqual(decode_mod.nmi_vector, b.cpu.int_vector);
+    try t.expectEqual(0x5, b.cpu.ier);
+    // IRET back to the second NOP; NMIINT still set: no second NMI.
+    try b.exec(8, null);
+    try t.expectEqual(0x8001, b.cpu.pc);
+    try b.exec(1, 1);
 }
 
 test "IDLE in STANDBY or HALT mode is not supported" {

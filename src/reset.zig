@@ -20,7 +20,7 @@
 //!
 //! The boot ROM is not run: it does not move POR and XRSn from RESC to its
 //! status word in RAM (address 0x0002), RESC keeps them until firmware clears
-//! them. No NMI watchdog model requests NMIWDRS yet.
+//! them.
 //!
 //! @date: 04.11.2026
 //! @author: Baptiste Pestourie

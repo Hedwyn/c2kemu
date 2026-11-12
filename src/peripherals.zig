@@ -14,6 +14,7 @@ const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const timers = @import("cpu_timers.zig");
 const pie = @import("pie.zig");
+const nmi = @import("nmi.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
 const reset = @import("reset.zig");
@@ -44,6 +45,7 @@ pub const Peripherals = struct {
     flash_semaphore: flash.FlashSemaphore = .{},
     reset_controller: reset.Controller = .{},
     pie: pie.Pie = .{},
+    nmi: nmi.Nmi = .{},
     /// Set by `attach`.
     set: *const PeripheralSet = undefined,
     // The watchdog, CPU timers, DCCs and controllers reference `clocks`, they
@@ -108,6 +110,8 @@ pub const Peripherals = struct {
         try mem.attach(gpa, pie.base, pie.frame_words, mmio.Device.of(pie.Pie, &self.pie));
         self.pie.mem = mem;
         try mem.attach(gpa, watchdog.base, watchdog.frame_words, mmio.Device.of(watchdog.Watchdog, &self.watchdog));
+        self.nmi = .{ .pie = &self.pie, .reset_controller = &self.reset_controller };
+        try mem.attach(gpa, nmi.base, nmi.frame_words, mmio.Device.of(nmi.Nmi, &self.nmi));
         for (&self.cpu_timers, set.cpu_timers) |*timer, base| {
             try mem.attach(gpa, base, timers.frame_words, mmio.Device.of(timers.CpuTimer, timer));
         }
@@ -715,6 +719,72 @@ test "watchdog_isr: watchdog timeouts interrupt through PIE 1.8, no reset" {
     for (toggles[2..], toggles[1..3]) |toggle, previous| try t.expectEqual(256 * 81_920, toggle - previous);
     try t.expectEqual(3, try mem.read32(@intCast(elf.findSymbol("wd_interrupt_count").?.value)));
     try t.expectEqual(null, periph.reset_controller.request);
+}
+
+test "nmi_watchdog: forced NMI handled, then left set until the NMI watchdog resets the device" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("nmi_watchdog_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [16]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "cpu.int_vector", "cpu.int_depth", "cpu.reset" } });
+    try bus.begin(arena);
+
+    // Entries (depth 0 -> 1) of both NMIs, then the reset.
+    var entries: [2]u64 = undefined;
+    var entry_count: usize = 0;
+    var reset_cycle: ?u64 = null;
+    while (reset_cycle == null) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));
+        try t.expect(cpu.cycles < 2_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == cpu.int_vector_signal) {
+                try t.expectEqual(18, event.value);
+            } else if (event.signal == cpu.int_depth_signal) {
+                if (event.value == 1) {
+                    entries[entry_count] = event.cycle;
+                    entry_count += 1;
+                }
+            } else if (event.value != 0 and reset_cycle == null) {
+                try t.expectEqual(@intFromEnum(reset.Cause.nmiwdrs), event.value);
+                reset_cycle = event.cycle;
+            }
+        }
+    }
+    try t.expectEqual(2, entry_count);
+    // NMIWDPRD = 20,000 cycles from the forced flag, the NMI entry following
+    // it by the entry latency.
+    const after_entry = reset_cycle.? - entries[1];
+    try t.expect(after_entry <= 20_000 and after_entry > 20_000 - 50);
+
+    // Second boot: records the reset and stops with the LED on.
+    try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
+    const record: memory.Address = @intCast(elf.findSymbol("boot_record").?.value);
+    // magic, boot_count, nmi_count, nmiwd_reset_count, resc, shadow_flags.
+    try t.expectEqual(2, try mem.read32(record + 2));
+    try t.expectEqual(2, try mem.read32(record + 4));
+    try t.expectEqual(1, try mem.read32(record + 6));
+    try t.expect(try mem.read32(record + 8) & reset.resc_nmiwdrsn != 0);
+    try t.expectEqual(@import("nmi.zig").flg_clockfail, try mem.read16(record + 10));
+    try t.expect(!periph.gpio.pinLevel(12));
 }
 
 test "reduced set: absent modules are not attached, have no instance and no signal" {

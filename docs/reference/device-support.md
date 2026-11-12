@@ -16,8 +16,8 @@ device of its `preset`; default F28P65x):
 | C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
 | FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
 | Cycle counts | per instruction, as documented by TI |
-| Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. Repeat blocks (`RPTB`) interruptible, saved by `PUSH RB` / `POP RB`. Illegal-instruction trap (`ITRAP0` / `ITRAP1`, opcodes 0x0000 and 0xFFFF) through vector 19, stops the run when that vector is not set up. Peripheral sources: CPU timers, watchdog, MCAN, I2C, DCAN |
-| Low-power modes | `IDLE` (LPMCR IDLE mode): waits for an interrupt enabled in `IER`, emulated time jumping to the next device state change. STANDBY and HALT stop the run |
+| Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. Repeat blocks (`RPTB`) interruptible, saved by `PUSH RB` / `POP RB`. Illegal-instruction trap (`ITRAP0` / `ITRAP1`, opcodes 0x0000 and 0xFFFF) through vector 19, stops the run when that vector is not set up. Peripheral sources: CPU timers, watchdog, MCAN, I2C, DCAN. NMI (vector 18) from the NMI module, taken whatever `INTM` |
+| Low-power modes | `IDLE` (LPMCR IDLE mode): waits for an interrupt enabled in `IER` or an NMI, emulated time jumping to the next device state change. STANDBY and HALT stop the run |
 | Pipeline effects, flash wait states | not modelled |
 | CPU2 (F28P65x), CLA | not emulated |
 
@@ -37,6 +37,7 @@ device of its `preset`; default F28P65x):
 |---|---|---|
 | Clocks: oscillators, PLL, SYSCLK dividers, DCC | modelled; emulated time follows SYSCLK | same |
 | Watchdog | counter, prescalers, window, resets; interrupt mode (WDINT through PIE 1.8) | same |
+| NMI module | `NMICFG`, flags (clear, force, shadow), NMI watchdog (`NMIWDRS` reset); only the software force sets flags (no clock fail / memory error sources) | same |
 | Reset causes (`RESC`) | modelled, `SIMRESET` included | modelled (no `SIMRESET` on the device) |
 | GPIO | output levels, ports A-H | output levels, ports A, B, H |
 | CPU timers 0/1/2 | modelled; interrupts TINT0 (PIE 1.7), TINT1 (INT13), TINT2 (INT14) | same |
