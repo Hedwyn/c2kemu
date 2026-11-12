@@ -16,6 +16,7 @@ a starting point for your own firmware.
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
+| [`mcan_echo_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo_isr) | Same echo from the MCAN RX FIFO interrupt, main loop in `IDLE` | MCAN interrupts |
 | [`dcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/dcan_echo) | Echoes CAN frames with ID + 1 through DCAN message objects (F28P65x, F28004x) | DCAN controller, host CAN bridge |
 | [`flash_program`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_program) | Erases and programs a flash sector with TI's Flash API | Flash API model, persistent flash |
 | [`tick_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/tick_poll) | Main loop of a polled CAN gateway | throughput benchmark |

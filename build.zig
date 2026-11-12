@@ -109,6 +109,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("mcan_echo_elf", .{
         .root_source_file = b.path("examples/mcan_echo/mcan_echo.out"),
     });
+    test_mod.addAnonymousImport("mcan_echo_isr_elf", .{
+        .root_source_file = b.path("examples/mcan_echo_isr/mcan_echo_isr.out"),
+    });
     test_mod.addAnonymousImport("dcan_echo_elf", .{
         .root_source_file = b.path("examples/dcan_echo/dcan_echo.out"),
     });

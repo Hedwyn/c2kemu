@@ -16,7 +16,7 @@ device of its `preset`; default F28P65x):
 | C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
 | FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
 | Cycle counts | per instruction, as documented by TI |
-| Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. Repeat blocks (`RPTB`) interruptible, saved by `PUSH RB` / `POP RB`. Illegal-instruction trap (`ITRAP0` / `ITRAP1`, opcodes 0x0000 and 0xFFFF) through vector 19, stops the run when that vector is not set up. Peripheral sources: CPU timers, watchdog |
+| Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. Repeat blocks (`RPTB`) interruptible, saved by `PUSH RB` / `POP RB`. Illegal-instruction trap (`ITRAP0` / `ITRAP1`, opcodes 0x0000 and 0xFFFF) through vector 19, stops the run when that vector is not set up. Peripheral sources: CPU timers, watchdog, MCAN |
 | Low-power modes | `IDLE` (LPMCR IDLE mode): waits for an interrupt enabled in `IER`, emulated time jumping to the next device state change. STANDBY and HALT stop the run |
 | Pipeline effects, flash wait states | not modelled |
 | CPU2 (F28P65x), CLA | not emulated |
@@ -41,7 +41,7 @@ device of its `preset`; default F28P65x):
 | GPIO | output levels, ports A-H | output levels, ports A, B, H |
 | CPU timers 0/1/2 | modelled; interrupts TINT0 (PIE 1.7), TINT1 (INT13), TINT2 (INT14) | same |
 | I2C | A/B: controller mode, 7-bit addressing, polled | A: same |
-| MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers, polled | none on the device |
+| MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers; interrupt lines 0/1 (MCANSS end of interrupt) | none on the device |
 | DCAN | CANA: classic CAN, 32 message objects, acceptance masks, FIFOs, remote frames, polled | CANA/CANB: same |
 | Flash wrapper | registers; programming through TI's Flash API functions | registers; programming through TI's F021 Flash API functions |
 | Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |

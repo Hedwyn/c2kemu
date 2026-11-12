@@ -91,6 +91,10 @@ pub const Peripherals = struct {
         // The MCAN clock select fields (CLKSRCCTL2, AUXCLKDIVSEL) follow the
         // instance order: MCANA, then MCANB.
         for (self.mcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
+        for (self.mcans(), 0..) |*module, i| module.interrupts = .{
+            pie.lineOf(&self.pie, set.pie_routes, .{ .mcan0 = @intCast(i) }),
+            pie.lineOf(&self.pie, set.pie_routes, .{ .mcan1 = @intCast(i) }),
+        };
         // CLKSRCCTL2 clock select fields: CANA, then CANB.
         for (self.dcans(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .instance = @enumFromInt(i) };
 

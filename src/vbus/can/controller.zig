@@ -26,9 +26,16 @@
 //!
 //! Frames are timed by the bus at its own bit rate; the bit time configured in
 //! NBTP (MCAN clock from CLKSRCCTL2 / AUXCLKDIVSEL) only paces the timestamp
-//! and timeout counters and the bus-off recovery. Interrupt flags (IR) are
-//! kept, the two interrupt lines (INT0, INT1) are published as trace signals,
-//! no interrupt is delivered to the CPU.
+//! and timeout counters and the bus-off recovery.
+//!
+//! Interrupts: IR flags enabled in IE drive line INT0 or INT1 (ILS, ILE); the
+//! lines are published as trace signals and interrupt the CPU through their
+//! PIE channels on a rising edge. Writing the line number + 1 to MCANSS_EOI
+//! (1 for INT0, 2 for INT1, as driverlib's ISRs do) raises the line's PIE
+//! channel again if it is still active, so flags left set by an ISR are not
+//! lost. The MCANSS external timestamp interrupt registers (IE, IES, IECS,
+//! IRS, ICS) hold their enable and raw status, the interrupt itself is not
+//! delivered (no external timestamp counter).
 //!
 //! Not modelled: CAN FD operation (FD frames are carried when CCCR.FDOE is set,
 //! and dropped on reception otherwise), test and loopback modes, clock stop
@@ -47,6 +54,7 @@ const clk = @import("../../clocks.zig");
 const timebase = @import("../../timebase.zig");
 const trace = @import("../../trace.zig");
 const can = @import("bus.zig");
+const pie = @import("../../pie.zig");
 
 const Frame = can.Frame;
 
@@ -185,6 +193,8 @@ pub const Controller = struct {
     trace: ?*trace.Bus = null,
     line_signals: [2]trace.SignalId = .{ 0, 0 },
     lines: [2]bool = .{ false, false },
+    /// PIE channels of INT0 and INT1, null when not wired.
+    interrupts: [2]?pie.Line = .{ null, null },
 
     pub const Regs = mmio.RegisterFile(&.{
         reg("CREL", 0x00, .{ .reset = 0x3233_0000, .read_only = 0xFFFF_FFFF }),
@@ -312,7 +322,14 @@ pub const Controller = struct {
                 .w16 => if (offset & 2 != 0) word >> 16 else word & 0xFFFF,
             };
         }
-        if (offset < core_offset) return self.ss_regs.read((offset - mcanss_offset) >> 1, width);
+        if (offset < core_offset) {
+            const local = (offset - mcanss_offset) >> 1;
+            return switch (local & ~@as(mmio.Offset, 1)) {
+                SsRegs.offsetOf("IES"), SsRegs.offsetOf("IECS") => self.ss_regs.read(SsRegs.offsetOf("IE") | (local & 1), width),
+                SsRegs.offsetOf("ICS") => self.ss_regs.read(SsRegs.offsetOf("IRS") | (local & 1), width),
+                else => self.ss_regs.read(local, width),
+            };
+        }
         if (offset >= ecc_offset) return 0;
         const local = (offset - core_offset) >> 1;
         switch (local & ~@as(mmio.Offset, 1)) {
@@ -359,7 +376,7 @@ pub const Controller = struct {
             }
             return;
         }
-        if (offset < core_offset) return self.ss_regs.write((offset - mcanss_offset) >> 1, value, width);
+        if (offset < core_offset) return self.writeSs((offset - mcanss_offset) >> 1, value, width);
         if (offset >= ecc_offset) return;
         const local = (offset - core_offset) >> 1;
         const now = self.timeNow();
@@ -464,6 +481,7 @@ pub const Controller = struct {
             .trace = self.trace,
             .line_signals = self.line_signals,
             .lines = self.lines,
+            .interrupts = self.interrupts,
             .tsc_origin_ps = now.ps,
         };
         self.updateLines(now);
@@ -683,10 +701,33 @@ pub const Controller = struct {
         const ils = self.regs.get("ILS");
         const ile = self.regs.get("ILE");
         const lines_now = [2]bool{ ile & 1 != 0 and flags & ~ils != 0, ile & 2 != 0 and flags & ils != 0 };
-        for (lines_now, &self.lines, self.line_signals) |level, *line, signal| {
+        for (lines_now, &self.lines, self.line_signals, self.interrupts) |level, *line, signal, interrupt| {
             if (level == line.*) continue;
             line.* = level;
             if (self.trace) |bus| bus.publishAt(signal, @intFromBool(level), at.cycle, at.ps);
+            if (level) if (interrupt) |out| out.raise();
+        }
+    }
+
+    /// MCANSS register write: set / clear forms of the external timestamp
+    /// interrupt enable and raw status, end of interrupt.
+    fn writeSs(self: *Controller, local: mmio.Offset, value: u32, width: mmio.Width) void {
+        const ext_ts: u32 = 0x1;
+        switch (local & ~@as(mmio.Offset, 1)) {
+            SsRegs.offsetOf("IES") => self.ss_regs.set("IE", self.ss_regs.get("IE") | (value & ext_ts)),
+            SsRegs.offsetOf("IECS") => self.ss_regs.set("IE", self.ss_regs.get("IE") & ~(value & ext_ts)),
+            SsRegs.offsetOf("IRS") => self.ss_regs.set("IRS", self.ss_regs.get("IRS") | (value & ext_ts)),
+            SsRegs.offsetOf("ICS") => self.ss_regs.set("IRS", self.ss_regs.get("IRS") & ~(value & ext_ts)),
+            SsRegs.offsetOf("EOI") => {
+                self.ss_regs.write(local, value, width);
+                const line: usize = switch (self.ss_regs.get("EOI") & 0xFF) {
+                    1 => 0,
+                    2 => 1,
+                    else => return,
+                };
+                if (self.lines[line]) if (self.interrupts[line]) |out| out.raise();
+            },
+            else => self.ss_regs.write(local, value, width),
         }
     }
 
@@ -1562,6 +1603,16 @@ const StartTap = struct {
 const test_device = &@import("../../device/root.zig").f28p65x;
 
 test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timestamps at start of frame" {
+    try checkMcanEcho(@embedFile("mcan_echo_elf"), false);
+}
+
+test "mcan_echo_isr: same echoes from the RX FIFO 0 interrupt, main loop in IDLE" {
+    try checkMcanEcho(@embedFile("mcan_echo_isr_elf"), true);
+}
+
+/// Runs mcan_echo or its interrupt-driven variant (`isr`) against a scripted
+/// node and checks the echoes, counters and last received frame.
+fn checkMcanEcho(image: []const u8, isr: bool) !void {
     const elf_mod = @import("../../elf.zig");
     const loader = @import("../../loader.zig");
     const peripherals = @import("../../peripherals.zig");
@@ -1571,13 +1622,15 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("mcan_echo_elf"));
+    var elf = try elf_mod.Elf.parse(arena, image);
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
     try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
     var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = test_device.peripherals.lpmcr;
     var time: timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
 
@@ -1659,4 +1712,59 @@ test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timesta
     try testing.expectEqual(0x0A, try mem.read16(last_rx + 20));
     const expected_rxts = tap.startOf(0x123456B2).? / (15 * 2_000_000);
     try testing.expectEqual(expected_rxts, try mem.read32(last_rx + 8));
+
+    if (isr) {
+        // At least one interrupt per burst, at most one per frame; the CPU
+        // sleeps in between.
+        const interrupts = try mem.read32(symbol.address(&elf, "isrCount"));
+        try testing.expect(interrupts >= 3 and interrupts <= accepted.len);
+        try testing.expect(cpu.instructions < cpu.cycles / 10);
+    }
+}
+
+test "interrupt lines raise their PIE channels, MCANSS EOI re-raises an active line" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    var p: pie.Pie = .{};
+    p.channel_enables[8] = 0x300;
+    f.ctl.interrupts = .{
+        .ofRoute(&p, .{ .source = .{ .mcan0 = 0 }, .group = 9, .channel = 9 }),
+        .ofRoute(&p, .{ .source = .{ .mcan1 = 0 }, .group = 9, .channel = 10 }),
+    };
+    f.set("IE", ir_too | ir_tsw);
+    f.set("ILS", ir_tsw);
+    f.set("ILE", 0x3);
+    f.set("TOCC", 10 << 16 | 1);
+    f.set("CCCR", 0);
+    f.run(20 * Fixture.bit_ps);
+    try testing.expectEqual(.{ true, false }, f.ctl.lines);
+    try testing.expectEqual(0x100, p.flags[8]);
+    try testing.expectEqual(0x100, p.takeRequests());
+    // Vector fetched, flag still set in IR: EOI for INT0 latches it again.
+    _ = p.acknowledge(9);
+    try testing.expectEqual(0, p.flags[8]);
+    f.ctl.write(Controller.ssOffset("EOI"), 2, .w32);
+    try testing.expectEqual(0, p.flags[8]);
+    f.ctl.write(Controller.ssOffset("EOI"), 1, .w32);
+    try testing.expectEqual(0x100, p.flags[8]);
+    // Cleared flag: line low, EOI does nothing.
+    _ = p.acknowledge(9);
+    f.set("IR", ir_too);
+    f.ctl.write(Controller.ssOffset("EOI"), 1, .w32);
+    try testing.expectEqual(0, p.flags[8]);
+}
+
+test "MCANSS external timestamp interrupt enable and raw status: set and clear forms" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.ctl.write(Controller.ssOffset("IES"), 1, .w32);
+    try testing.expectEqual(1, f.ctl.read(Controller.ssOffset("IE"), .w32));
+    f.ctl.write(Controller.ssOffset("IECS"), 1, .w32);
+    try testing.expectEqual(0, f.ctl.read(Controller.ssOffset("IE"), .w32));
+    f.ctl.write(Controller.ssOffset("IRS"), 1, .w32);
+    try testing.expectEqual(1, f.ctl.read(Controller.ssOffset("ICS"), .w32));
+    f.ctl.write(Controller.ssOffset("ICS"), 1, .w32);
+    try testing.expectEqual(0, f.ctl.read(Controller.ssOffset("IRS"), .w32));
 }
