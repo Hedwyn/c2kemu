@@ -13,8 +13,8 @@ kanban-plugin: board
 - [ ] Boot ROM emulation + other boot modes #later
 - [ ] CPU2 + IPC #later
 - [ ] CLA #later
-- [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset) #later
-- [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0) #later
+- [ ] Rest of the C28x / FPU64 / TMU / VCRC instruction set (beyond the `led_blink` subset), in [[M11.4 Full ISA sweep]] #M11
+- [ ] C2xLP addressing (AMODE = 1, PAGE0 = 1) and C27x object mode (OBJMODE = 0): rejected, in [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] VCD string vars for enum signals (`cpu.stop_reason` as text, Surfer/GTKWave support to check) #later
 - [ ] GPIO: pull-ups, open-drain, input qualification, GPxLOCK, core select (CPU2 pins) #later
 - [ ] Simulation CAN backend for GPIO pin events #later
@@ -47,7 +47,7 @@ kanban-plugin: board
 - [ ] Flash API: check on the LaunchPad the FSM status (STATCMD) for a protected-sector erase/program (modelled 0x11 = CMDDONE | FAILWEPROT) and commands issued without the flash semaphore (modelled: ignored) #later
 - [ ] Flash API: bank erase (`Fapi_issueBankEraseCommand`), OTP programming, `Fapi_issueProgrammingCommand` / `DataOnly512` / `EccOnly64`, FSM suspend, `Fapi_doVerifyBy16bits`, FSM state reset on device reset, CPU time of blank check / verify #later
 - [ ] Throughput: CLI run loop ~10% slower than `zig build bench` (call-site codegen), pre-resolved operands in the decode cache #later
-- [ ] RPT kernels: `RPT || VCRC32L/H` (not `repeatable()` yet), RPT block `MOV` fill/copy forms, MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`: not in the ISA subset) #M7
+- [ ] RPT kernels: `RPT || VCRC32L/H` (not `repeatable()` yet), RPT block `MOV` fill/copy forms, MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`: not in the ISA subset), in [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M7
 - [ ] Production bootloader: `boxupdater flash` over vcan0 fails with `flash_error` on the first segment (0x00086000), check flash API / flash programming path #later
 - [ ] Real time: emulation thread preempted on its pinned core sends frames late (32 / 12052 of the production bootloader's frames in 60 s, up to 1.5 ms): SCHED_FIFO when permitted (CAP_SYS_NICE / RLIMIT_RTPRIO), `/dev/cpu_dma_latency`, isolated core; test on a host with privileges #M8
 - [ ] Bench: MIPS move by up to 6 % with the placement of code the bench never runs (`mcan_echo` after the trace ring rewrite); `Cpu.run` aligned to 64 bytes, `mcan_echo` still −3 % vs the M8 baseline. Look at hot loop alignment inside `Cpu.run` #later
@@ -58,7 +58,7 @@ kanban-plugin: board
 - [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
 - [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
 - [ ] FPU: check on hardware the modelled special cases: invalid operations (inf - inf, 0 * inf: +inf), sign of underflowed results (+0), integer-to-float conversions following RNDF32, MAXF32/MINF32 result sanitised (NaN to inf, denormal to +0) when RaH is kept; dump `float_math` on both LaunchPads #later
-- [ ] FPU32 forms not emitted by the examples: `FRACF32`, `EINVF32`, `SWAPF`, `TESTTF`, `MOVD32`, `ZEROA`, `SAVE`/`RESTORE`, `MOV32 RaH,P`/`P,RaH`, `MACF32 R7H,R3H,mem32,*XAR7++` (RPT kernel), in [[M11.4 Full ISA sweep]] #M11
+- [ ] FPU32 forms not emitted by the examples: `FRACF32`, `EINVF32`, `SWAPF`, `TESTTF`, `MOVD32`, `ZEROA`, `SAVE`/`RESTORE`, `MOV32 RaH,P`/`P,RaH`, `MACF32 R7H,R3H,mem32,*XAR7++` (RPT kernel), in [[M11.4.5 FPU32 rest and FPU64]] #M11
 - [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); other undecodable words stop the run as unknown opcodes, as they may be valid instructions not emulated yet #later
 - [ ] Low-power modes: STANDBY and HALT (LPMCR), wakeup by watchdog / GPIO (WAKEINT) #later
 - [ ] Interrupts: check on hardware the RB fields pushed by `PUSH RB` (RE taken as the low 7 bits of the address after the block) and the return address saved by ITRAP (modelled: the word after the illegal opcode) #later
@@ -73,7 +73,13 @@ kanban-plugin: board
 - [ ] [[M11.11 Device identification registers]] #M11
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.8 FSI and SPI controller stubs]] #M11
-- [ ] [[M11.4 Full ISA sweep]] #M11
+- [ ] [[M11.4.2 C28x core forms]] #M11
+- [ ] [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M11
+- [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
+- [ ] [[M11.4.5 FPU32 rest and FPU64]] #M11
+- [ ] [[M11.4.6 IDIV and TMU1]] #M11
+- [ ] [[M11.4.7 VCRC]] #M11
+- [ ] [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M1.6 Hardware validation]] #M1
@@ -83,6 +89,8 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M11.4 Full ISA sweep]] #M11
+- [x] [[M11.4.1 ISA sweep tool]] #M11
 - [ ] [[M8.4 Real-time timing validation]] #M8
 - [ ] [[M7.6 Peripheral polling cost]] #M7
 - [ ] [[M3.1 ISA coverage audit]] #M3

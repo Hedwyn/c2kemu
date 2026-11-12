@@ -15,8 +15,9 @@
 //! each tagged with the ISA extension it belongs to, and counted per device.
 //!
 //! The Markdown report on stdout gives the coverage per device and extension,
-//! the addressing modes of the `loc` field the CPU resolves, the forms not or
-//! partly decoded, and the encodings `dis2000` rejects but `decode` accepts.
+//! the addressing modes of the `loc` field the CPU resolves, the decoded forms
+//! without a semantic table entry (`tools/isa_semantic_table.zig`), the forms not
+//! or partly decoded, and the encodings `dis2000` rejects but `decode` accepts.
 //!
 //! Usage: `zig build isa-sweep [-- --cgt <dir>] [--work <dir>]`. The TI C2000
 //! code generation tools default to `$HOME/ti/ti-cgt-c2000_22.6.1.LTS`, as for
@@ -29,6 +30,7 @@
 const std = @import("std");
 const decode = @import("decode");
 const isa_text = @import("isa_text.zig");
+const semantic = @import("isa_semantic");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -503,6 +505,7 @@ fn writeReport(arena: Allocator, out: *Io.Writer, stages: []const Stage, encodin
     }
 
     try writeModes(arena, out, encodings[0]);
+    try writeSemantic(arena, out, &forms);
 
     try out.writeAll("\n## Gaps\n\nForms not or partly decoded, VCU0/VCU2 left out.\n");
     for (std.enums.values(Ext)) |ext| {
@@ -528,6 +531,48 @@ fn writeReport(arena: Allocator, out: *Io.Writer, stages: []const Stage, encodin
             if (count > 0) try out.print("| `0x{x:0>2}xx` | {d} |\n", .{ hi, count });
         }
     }
+}
+
+/// Semantic table coverage: entries naming no swept form, and decoded forms (VCU0/VCU2 left out) without an entry.
+fn writeSemantic(arena: Allocator, out: *Io.Writer, forms: *const std.StringArrayHashMapUnmanaged(Form)) !void {
+    var tested: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var unknown: std.ArrayList([]const u8) = .empty;
+    for (semantic.entries) |entry| {
+        try tested.put(arena, entry.form, {});
+        if (!forms.contains(entry.form)) try unknown.append(arena, entry.form);
+    }
+
+    var rows: Io.Writer.Allocating = .init(arena);
+    var missing: Io.Writer.Allocating = .init(arena);
+    var decoded_total: u32 = 0;
+    var tested_total: u32 = 0;
+    for (std.enums.values(Ext)) |ext| {
+        if (ext == .vcu) continue;
+        var ext_decoded: u32 = 0;
+        var ext_tested: u32 = 0;
+        for (forms.keys(), forms.values()) |key, form| {
+            if (form.ext != ext or form.decoded == 0) continue;
+            ext_decoded += 1;
+            if (tested.contains(key)) {
+                ext_tested += 1;
+            } else {
+                try missing.writer.print("- `{s}`\n", .{try escapeCell(arena, key)});
+            }
+        }
+        decoded_total += ext_decoded;
+        tested_total += ext_tested;
+        try rows.writer.print("| {s} | {d} | {d} | {d} |\n", .{ ext.label(), ext_decoded, ext_tested, ext_decoded - ext_tested });
+    }
+
+    try out.print("\n## Semantic table\n\n{d} entries in `tools/isa_semantic_table.zig`, executed by `zig build test`. {d} of {d} decoded forms have one.\n\n", .{ semantic.entries.len, tested_total, decoded_total });
+    try out.writeAll("| Extension | Decoded forms | With entry | Missing |\n|---|---:|---:|---:|\n");
+    try out.writeAll(rows.written());
+    if (unknown.items.len > 0) {
+        try out.writeAll("\nEntries naming no swept form:\n\n");
+        for (unknown.items) |form| try out.print("- `{s}`\n", .{form});
+    }
+    try out.writeAll("\nDecoded forms without an entry:\n\n");
+    try out.writeAll(missing.written());
 }
 
 /// Addressing modes of the `loc` field, from the 256 encodings of `MOV AL,loc16` (0x92xx).

@@ -178,6 +178,25 @@ pub fn build(b: *std.Build) void {
     audit_cmd.addPassthruArgs();
     audit_step.dependOn(&audit_cmd.step);
 
+    // ISA sweep over the whole encoding space: `zig build isa-sweep [-- --cgt <dir>]`.
+    const semantic_mod = b.createModule(.{ .root_source_file = b.path("tools/isa_semantic_table.zig") });
+    const sweep_mod = b.createModule(.{
+        .root_source_file = b.path("tools/isa_sweep.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{
+            .{ .name = "decode", .module = decode_mod },
+            .{ .name = "isa_semantic", .module = semantic_mod },
+        },
+    });
+    const sweep_exe = b.addExecutable(.{ .name = "isa_sweep", .root_module = sweep_mod });
+    const sweep_step = b.step("isa-sweep", "Report decoder coverage of the whole C28x encoding space against dis2000");
+    const sweep_cmd = b.addRunArtifact(sweep_exe);
+    sweep_cmd.setCwd(b.path("."));
+    sweep_cmd.has_side_effects = true;
+    sweep_cmd.addPassthruArgs();
+    sweep_step.dependOn(&sweep_cmd.step);
+
     // Throughput benchmark, always optimized: `zig build bench [-- [--cycles <n>] <image.out>...]`.
     const bench_lib = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -219,6 +238,17 @@ pub fn build(b: *std.Build) void {
     const audit_tests = b.addTest(.{ .root_module = audit_mod });
     const run_audit_tests = b.addRunArtifact(audit_tests);
     run_audit_tests.has_side_effects = true;
+    const run_sweep_tests = b.addRunArtifact(b.addTest(.{ .root_module = sweep_mod }));
+
+    // Semantic table of the ISA sweep, run against the emulator's CPU.
+    const semantic_tests_mod = b.createModule(.{
+        .root_source_file = b.path("tools/isa_semantic_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c2kemu", .module = mod }},
+    });
+    const run_semantic_tests = b.addRunArtifact(b.addTest(.{ .root_module = semantic_tests_mod }));
+    run_sweep_tests.has_side_effects = true;
 
     // Test plugins of each language, built as `-Dplugin` builds them.
     const test_plugins = pluginRegistry(b, plugin_api, &.{
@@ -262,6 +292,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
+    test_step.dependOn(&run_sweep_tests.step);
+    test_step.dependOn(&run_semantic_tests.step);
     test_step.dependOn(&run_plugin_tests.step);
     test_step.dependOn(&run_eeprom_tests.step);
 }

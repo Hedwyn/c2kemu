@@ -21,20 +21,10 @@
 
 const std = @import("std");
 const decode = @import("decode");
+const isa_text = @import("isa_text.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-
-/// Memory addressing modes `Cpu.resolve` handles (AMODE = 0), in the canonical
-/// spelling of `canonicalOperand`, plus the opcode-encoded `*XARn` of
-/// `LCR`/`LB *XARn` and `*(0:16bit)`. Keep in sync with `src/cpu.zig`.
-const supported_modes = [_][]const u8{
-    "@6bit",      "*-SP[6bit]",  "*+XARn[3bit]", "*XARn++",  "*--XARn",
-    "*+XARn[AR0]", "*+XARn[AR1]", "*SP++",        "*--SP",    "*XARn",
-    "*(0:16bit)", "@ARn",        "@XARn",        "@AH",      "@AL",
-    "@PH",        "@PL",         "@T",           "@SP",      "@ACC",
-    "@P",         "@XT",
-};
 
 const Status = enum {
     ok,
@@ -141,7 +131,7 @@ fn parseListing(arena: Allocator, example: []const u8, listing: []const u8, inst
         const trimmed_line = std.mem.trim(u8, line, " \t\r");
         if (std.mem.startsWith(u8, trimmed_line, "||") and starts.items.len > 0) {
             const last = &starts.items[starts.items.len - 1];
-            last.text = try std.mem.concat(arena, u8, &.{ last.text, " || ", try collapseSpaces(arena, trimmed_line[2..]) });
+            last.text = try std.mem.concat(arena, u8, &.{ last.text, " || ", try isa_text.collapseSpaces(arena, trimmed_line[2..]) });
             continue;
         }
         var tokens = std.mem.tokenizeAny(u8, line, " \t");
@@ -151,7 +141,7 @@ fn parseListing(arena: Allocator, example: []const u8, listing: []const u8, inst
         const addr = std.fmt.parseInt(u32, addr_text, 16) catch continue;
         const word = std.fmt.parseInt(u16, word_text, 16) catch continue;
         try words.put(arena, addr, word);
-        const text = try collapseSpaces(arena, std.mem.trim(u8, tokens.rest(), " \t\r|"));
+        const text = try isa_text.collapseSpaces(arena, std.mem.trim(u8, tokens.rest(), " \t\r|"));
         if (text.len > 0) try starts.append(arena, .{ .addr = addr, .text = text });
     }
 
@@ -186,13 +176,13 @@ fn classify(arena: Allocator, example: []const u8, addr: u32, text: []const u8, 
             const trimmed = std.mem.trim(u8, raw, " \t");
             const shift = std.mem.indexOf(u8, trimmed, "<<");
             const head = std.mem.trimEnd(u8, trimmed[0 .. shift orelse trimmed.len], " \t");
-            const operand = try canonicalOperand(arena, head);
+            const operand = try isa_text.canonicalOperand(arena, head);
             try form.appendSlice(arena, sep);
             if (operand.memory) {
                 try form.appendSlice(arena, "loc");
                 if (modes.items.len > 0) try modes.appendSlice(arena, ", ");
                 try modes.appendSlice(arena, operand.text);
-                unsupported = unsupported or !isSupportedMode(operand.text);
+                unsupported = unsupported or !isa_text.isSupportedMode(operand.text);
             } else {
                 try form.appendSlice(arena, operand.text);
             }
@@ -222,93 +212,6 @@ fn classify(arena: Allocator, example: []const u8, addr: u32, text: []const u8, 
         instr.status = .unknown_opcode;
     }
     return instr;
-}
-
-const Operand = struct {
-    text: []const u8,
-    /// Memory (loc16/loc32) operand, as opposed to a register, immediate,
-    /// branch target or condition.
-    memory: bool,
-};
-
-/// Canonical spelling of one `dis2000` operand: register numbers become `n`
-/// (`XAR4` -> `XARn`, `R2H` -> `RaH`), offsets and immediates their field
-/// width, addresses and symbols `addr`.
-fn canonicalOperand(arena: Allocator, operand: []const u8) !Operand {
-    if (operand.len == 0) return .{ .text = operand, .memory = false };
-    if (operand[0] == '#') return .{ .text = "#imm", .memory = false };
-    if (std.mem.startsWith(u8, operand, "*(0:")) return .{ .text = "*(0:16bit)", .memory = true };
-    if (std.mem.startsWith(u8, operand, "*-SP[")) return .{ .text = "*-SP[6bit]", .memory = true };
-    if (operand[0] == '*') return .{ .text = try canonicalRegisters(arena, operand), .memory = true };
-    if (operand[0] == '@') {
-        const name = operand[1..];
-        if (isRegisterName(name)) {
-            return .{ .text = try std.mem.concat(arena, u8, &.{ "@", try canonicalRegisters(arena, name) }), .memory = true };
-        }
-        return .{ .text = "@6bit", .memory = true };
-    }
-    if (std.ascii.isDigit(operand[0]) or operand[0] == '-' or operand[0] == '$' or operand[0] == '_' or
-        hasLowercase(operand))
-    {
-        return .{ .text = "addr", .memory = false };
-    }
-    return .{ .text = try canonicalRegisters(arena, operand), .memory = false };
-}
-
-/// Replaces register numbers outside brackets (`XAR4` -> `XARn`, `AR3` ->
-/// `ARn`, `R2H` -> `RaH`) and numeric bracket offsets (`[3]` -> `[3bit]`).
-/// Index registers (`[AR0]`, `[AR1]`) are kept: they are distinct modes.
-fn canonicalRegisters(arena: Allocator, text: []const u8) ![]const u8 {
-    var result: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        if (c == '[') {
-            const end = std.mem.indexOfScalarPos(u8, text, i, ']') orelse text.len - 1;
-            const inner = text[i + 1 .. end];
-            const numeric = inner.len > 0 and for (inner) |d| {
-                if (!std.ascii.isDigit(d)) break false;
-            } else true;
-            try result.appendSlice(arena, if (numeric) "[3bit]" else text[i .. end + 1]);
-            i = end + 1;
-            continue;
-        }
-        const at_word_start = i == 0 or !std.ascii.isAlphanumeric(text[i - 1]);
-        if (at_word_start and std.mem.startsWith(u8, text[i..], "XAR") and i + 3 < text.len and std.ascii.isDigit(text[i + 3])) {
-            try result.appendSlice(arena, "XARn");
-            i += 4;
-        } else if (at_word_start and std.mem.startsWith(u8, text[i..], "AR") and i + 2 < text.len and std.ascii.isDigit(text[i + 2])) {
-            try result.appendSlice(arena, "ARn");
-            i += 3;
-        } else if (at_word_start and c == 'R' and i + 2 < text.len and std.ascii.isDigit(text[i + 1]) and
-            (text[i + 2] == 'H' or text[i + 2] == 'L'))
-        {
-            try result.appendSlice(arena, if (text[i + 2] == 'H') "RaH" else "RaL");
-            i += 3;
-        } else {
-            try result.append(arena, c);
-            i += 1;
-        }
-    }
-    return result.items;
-}
-
-fn isRegisterName(name: []const u8) bool {
-    const fixed = [_][]const u8{ "AH", "AL", "PH", "PL", "T", "TH", "SP", "ACC", "P", "XT", "DP" };
-    for (fixed) |reg| if (std.mem.eql(u8, name, reg)) return true;
-    if (name.len == 4 and std.mem.startsWith(u8, name, "XAR") and std.ascii.isDigit(name[3])) return true;
-    if (name.len == 3 and std.mem.startsWith(u8, name, "AR") and std.ascii.isDigit(name[2])) return true;
-    return false;
-}
-
-fn isSupportedMode(mode: []const u8) bool {
-    for (supported_modes) |supported| if (std.mem.eql(u8, mode, supported)) return true;
-    return false;
-}
-
-fn hasLowercase(text: []const u8) bool {
-    for (text) |c| if (std.ascii.isLower(c)) return true;
-    return false;
 }
 
 fn writeReport(arena: Allocator, out: *Io.Writer, examples: []const ExampleStats, instrs: []const Instr) !void {
@@ -364,7 +267,7 @@ fn writeReport(arena: Allocator, out: *Io.Writer, examples: []const ExampleStats
     modes.sort(ByCount{ .map = &modes });
     try out.writeAll("\n## Addressing-mode histogram\n\n| Mode | Count | Supported |\n|---|---:|---|\n");
     for (modes.keys(), modes.values()) |mode, count| {
-        try out.print("| `{s}` | {d} | {s} |\n", .{ mode, count, if (isSupportedMode(mode)) "yes" else "**no**" });
+        try out.print("| `{s}` | {d} | {s} |\n", .{ mode, count, if (isa_text.isSupportedMode(mode)) "yes" else "**no**" });
     }
 
     const ByGap = struct {
@@ -400,50 +303,13 @@ fn writeReport(arena: Allocator, out: *Io.Writer, examples: []const ExampleStats
     }
 }
 
-/// Listing text with runs of blanks reduced to one space (`dis2000` pads mnemonics to a column).
-fn collapseSpaces(arena: Allocator, text: []const u8) ![]const u8 {
-    var result: std.ArrayList(u8) = .empty;
-    var tokens = std.mem.tokenizeAny(u8, text, " \t\r");
-    while (tokens.next()) |token| {
-        if (result.items.len > 0) try result.append(arena, ' ');
-        try result.appendSlice(arena, token);
-    }
-    return result.items;
-}
-
 /// Escapes the `|` of parallel instructions, which would otherwise split a Markdown table cell.
 fn escapeCell(arena: Allocator, text: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, arena, text, "|", "\\|");
 }
 
-test "canonical operands" {
-    const t = std.testing;
-    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const cases = [_]struct { []const u8, []const u8, bool }{
-        .{ "*-SP[16]", "*-SP[6bit]", true },
-        .{ "*+XAR4[3]", "*+XARn[3bit]", true },
-        .{ "*+XAR4[AR0]", "*+XARn[AR0]", true },
-        .{ "*XAR7++", "*XARn++", true },
-        .{ "*AR6%++", "*ARn%++", true },
-        .{ "*(0:0x7029)", "*(0:16bit)", true },
-        .{ "@0x1a", "@6bit", true },
-        .{ "@AL", "@AL", true },
-        .{ "@XAR5", "@XARn", true },
-        .{ "#-129", "#imm", false },
-        .{ "XAR7--", "XARn--", false },
-        .{ "R2H", "RaH", false },
-        .{ "0x00c756", "addr", false },
-        .{ "$C$L1", "addr", false },
-        .{ "NEQ", "NEQ", false },
-    };
-    for (cases) |case| {
-        const operand = try canonicalOperand(arena, case[0]);
-        try t.expectEqualStrings(case[1], operand.text);
-        try t.expectEqual(case[2], operand.memory);
-    }
+test {
+    _ = isa_text;
 }
 
 test "classification against the decoder" {
