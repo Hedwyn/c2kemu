@@ -13,8 +13,8 @@ device of its `preset`; default F28P65x):
 
 | | Status |
 |---|---|
-| C28x instruction set | instructions emitted by the compiler for the examples and for production bootloader firmware; `zig build isa-audit` reports missing ones |
-| FPU32, FPU64 (F28P65x), TMU, VCRC | subset, same criterion |
+| C28x instruction set | complete, except the instructions kept for C2xLP compatibility (`MAC`/`XMAC` family, `IN`/`OUT`, `XPREAD`/`XPWRITE`, `LOOPZ`/`LOOPNZ`, `XB`/`XCALL`/`XRETC`/`XBANZ`, ...); `zig build isa-audit` reports the instructions of a firmware the emulator does not support. `ESTOP1` stops the run as `ESTOP0`; `RESET` (undocumented) resets the CPU registers and restarts from the entry point, devices untouched |
+| FPU32, FPU64 (F28P65x), TMU, VCRC | instructions emitted by the compiler for the examples and for production bootloader firmware |
 | Floating-point values | as TI documents the FPU: denormal operands read as 0, NaN as infinity; overflow gives infinity (LVF), underflow +0 (LUF); RNDF32 selects rounding to nearest or toward zero for the FPU, TMU results always rounded to nearest. TMU transcendental functions computed in double precision, may differ from the device in the last bit |
 | Cycle counts | per instruction, as documented by TI |
 | Interrupts | PIE registers and vector table; maskable interrupts taken between instructions (`IFR` & `IER`, `INTM`; priority, nesting, not inside `RPT`), 14-cycle entry latency, `IRET`, `INTR`, `TRAP`. Vectors fetched through the PIE (`VMAP` = 1, `ENPIE` = 1) or from address 0 (`VMAP` = 0); a boot ROM vector (PIE disabled) or a null / non-executable vector stops the run. Repeat blocks (`RPTB`) interruptible, saved by `PUSH RB` / `POP RB`. Illegal-instruction trap (`ITRAP0` / `ITRAP1`, opcodes 0x0000 and 0xFFFF) through vector 19, stops the run when that vector is not set up. Peripheral sources: CPU timers, watchdog, MCAN, I2C, DCAN. NMI (vector 18) from the NMI module, taken whatever `INTM` |

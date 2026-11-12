@@ -1651,6 +1651,29 @@ test "BF 16bitOffset,COND: SysCtl_delay loop, 5 cycles per count" {
     try t.expectEqual(4 * 5, b.cpu.cycles);
 }
 
+/// LC to a BAR loop counting XAR1 up to AR2, LRET back to ESTOP1.
+const call_program = [_]u16{ 0x0080, 0x8003, 0x7624, 0xD901, 0x8FCA, 0xFFFF, 0x7614 };
+
+test "LC, BAR, LRET and ESTOP1 in decoded blocks match stepping" {
+    var reference = try Bench.init(&call_program);
+    defer reference.deinit();
+    reference.cpu.xar[2] = 5;
+    while (try reference.cpu.step() == .none) {}
+
+    var b = try Bench.init(&call_program);
+    defer b.deinit();
+    b.cpu.xar[2] = 5;
+    try t.expectEqual(.software_breakpoint, try b.cpu.run(1_000_000));
+    // LC 4, ADDB 5 x 1, BAR 4 x 4 taken and 2 not taken, LRET 8, ESTOP1 1.
+    try t.expectEqual(4 + 5 + 4 * 4 + 2 + 8 + 1, b.cpu.cycles);
+    try t.expectEqual(5, b.cpu.xar[1]);
+    try t.expectEqual(0x8003, b.cpu.pc);
+    try t.expectEqual(0x400, b.cpu.sp);
+    try t.expectEqual(reference.cpu.pc, b.cpu.pc);
+    try t.expectEqual(reference.cpu.cycles, b.cpu.cycles);
+    try t.expectEqual(reference.cpu.instructions, b.cpu.instructions);
+}
+
 /// Loop with an RPT-repeated NOP and a countdown, ended by ESTOP0.
 const block_program = [_]u16{ 0x020A, 0xF603, 0x7700, 0x1901, 0x56C3, 0xFFFF, 0x7625 };
 

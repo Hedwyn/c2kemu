@@ -5,11 +5,14 @@
 //! Decoding is pure: addressing modes are resolved, and memory accessed, only at
 //! execution time (`cpu.zig`).
 //!
-//! Coverage is the subset emitted by the compiler for the firmware in `examples/`
-//! and for production bootloader firmware (C28x, FPU32, TMU, the FPU64 moves and
-//! conversions of doubles, and the VCU CRC-32 instructions), decoded as
-//! in C28x object mode (OBJMODE = 1); `tools/isa_audit.zig` reports what is
-//! missing for a given image. Encodings come from the C28x instruction set
+//! Coverage: the C28x integer instruction set except the instructions kept for
+//! C2xLP compatibility (MAC/XMAC family, program and I/O space moves, LOOPZ/LOOPNZ,
+//! XB/XCALL/XRETC/XBANZ, ...); of the extensions, the subset emitted by the
+//! compiler for the firmware in `examples/` and for production bootloader
+//! firmware (FPU32, TMU, the FPU64 moves and conversions of doubles, the VCU
+//! CRC-32 instructions). Decoded as in C28x object mode (OBJMODE = 1).
+//! `zig build isa-sweep` measures the coverage against the whole encoding space,
+//! `tools/isa_audit.zig` reports what is missing for a given image. Encodings come from the C28x instruction set
 //! reference (SPRU430); FPU, TMU and RPTB encodings, which are not in that
 //! document, were derived from the TI assembler output (`cl2000`/`dis2000`).
 //!
@@ -21,6 +24,24 @@ const std = @import("std");
 
 /// CPU vector number of NMI, the operand of `INTR NMI`.
 pub const nmi_vector = 18;
+/// CPU vector number of EMUINT, the operand of `INTR EMUINT`.
+pub const emuint_vector = 17;
+
+/// ST1 bits set or cleared by `SETC`/`CLRC` with a single-bit operand.
+pub const st1_amode: u16 = 1 << 8;
+pub const st1_objmode: u16 = 1 << 9;
+pub const st1_cnf: u16 = 1 << 10;
+pub const st1_m0m1map: u16 = 1 << 11;
+pub const st1_xf: u16 = 1 << 12;
+
+/// Pointer update of `NORM ACC,*ind` (the `imm` of `Op.norm_acc_arp`).
+pub const NormStep = enum(u3) {
+    none, // *
+    inc, // *++
+    dec, // *--
+    inc_ar0, // *0++
+    dec_ar0, // *0--
+};
 
 pub const Op = enum {
     /// Not an instruction: a hooked function entry, `Instruction.imm` is the hook index.
@@ -72,6 +93,24 @@ pub const Op = enum {
     sub_acc_loc16_shift, // SUB ACC,loc16<<#0..16
     or_acc_imm16_shift, // OR ACC,#16bit<<#0..16
     and_acc_loc16, // AND ACC,loc16
+    and_acc_imm16_shift, // AND ACC,#16bit<<#0..16
+    xor_acc_imm16_shift, // XOR ACC,#16bit<<#0..16
+    add_acc_loc16_t, // ADD ACC,loc16<<T
+    sub_acc_loc16_t, // SUB ACC,loc16<<T
+    mov_acc_loc16_t, // MOV ACC,loc16<<T
+    addl_acc_p_pm, // ADDL ACC,P<<PM
+    subl_acc_p_pm, // SUBL ACC,P<<PM
+    movl_acc_p_pm, // MOVL ACC,P<<PM
+    cmpl_acc_p_pm, // CMPL ACC,P<<PM
+    addul_acc_loc32, // ADDUL ACC,loc32
+    subul_acc_loc32, // SUBUL ACC,loc32
+    subrl_loc32_acc, // SUBRL loc32,ACC
+    maxl_acc_loc32, // MAXL ACC,loc32
+    minl_acc_loc32, // MINL ACC,loc32
+    lsl_acc_t, // LSL ACC,T
+    sfr_acc_t, // SFR ACC,T
+    // NORM ACC,*ind on the XARn selected by ARP (imm = `NormStep`).
+    norm_acc_arp,
 
     // ACC:P (64-bit).
     asr64_imm, // ASR64 ACC:P,#1..16
@@ -114,6 +153,8 @@ pub const Op = enum {
     not_ax, // NOT AX
     min_ax_loc16, // MIN AX,loc16
     max_ax_loc16, // MAX AX,loc16
+    sxtb_ax, // SXTB AX
+    flip_ax, // FLIP AX
 
     // loc16 destination.
     mov_loc16_ax, // MOV loc16,AX
@@ -129,6 +170,14 @@ pub const Op = enum {
     dec_loc16, // DEC loc16
     cmp_loc16_imm16s, // CMP loc16,#16bitSigned
     tbit_loc16_bit, // TBIT loc16,#bit
+    tbit_loc16_t, // TBIT loc16,T
+    tset_loc16_bit, // TSET loc16,#bit
+    tclr_loc16_bit, // TCLR loc16,#bit
+    movb_loc16_ax_msb, // MOVB loc16,AX.MSB (byte select from *+XARn[offset])
+    movh_loc16_acc_shift, // MOVH loc16,ACC<<#1..8
+    mov_loc16_ovc, // MOV loc16,OVC
+    movu_loc16_ovc, // MOVU loc16,OVC
+    movu_ovc_loc16, // MOVU OVC,loc16
     mov_loc16_arn, // MOV loc16,ARn
     mov_loc16_ax_cond, // MOV loc16,AX,COND
     subr_loc16_ax, // SUBR loc16,AX
@@ -161,6 +210,8 @@ pub const Op = enum {
     mov_arn_loc16, // MOV AR6/7,loc16 (upper half of XARn kept)
     addb_xarn_imm7, // ADDB XARn,#7bit
     subb_xarn_imm7, // SUBB XARn,#7bit
+    mov_xarn_pc, // MOV XARn,PC
+    cmpr, // CMPR 0/1/2/3 (imm = comparison)
 
     // P, XT.
     mov_pl_loc16, // MOV PL,loc16
@@ -176,6 +227,11 @@ pub const Op = enum {
     pop_p, // POP P
     addul_p_loc32, // ADDUL P,loc32
     subul_p_loc32, // SUBUL P,loc32
+    maxcul_p_loc32, // MAXCUL P,loc32
+    mincul_p_loc32, // MINCUL P,loc32
+    movx_tl_loc16, // MOVX TL,loc16
+    mov_tl_zero, // MOV TL,#0
+    mov_pm_ax, // MOV PM,AX
 
     // Multiplications.
     mpy_acc_t_loc16, // MPY ACC,T,loc16
@@ -190,6 +246,18 @@ pub const Op = enum {
     impyl_p_xt_loc32, // IMPYL P,XT,loc32
     impyxul_p_xt_loc32, // IMPYXUL P,XT,loc32
     qmpyul_p_xt_loc32, // QMPYUL P,XT,loc32
+    qmpyl_p_xt_loc32, // QMPYL P,XT,loc32
+    qmpyl_acc_xt_loc32, // QMPYL ACC,XT,loc32
+    qmpyal_p_xt_loc32, // QMPYAL P,XT,loc32
+    qmpysl_p_xt_loc32, // QMPYSL P,XT,loc32
+    qmpyxul_p_xt_loc32, // QMPYXUL P,XT,loc32
+    impyal_p_xt_loc32, // IMPYAL P,XT,loc32
+    impysl_p_xt_loc32, // IMPYSL P,XT,loc32
+    mpy_acc_loc16_imm16, // MPY ACC,loc16,#16bit
+    mpy_p_loc16_imm16, // MPY P,loc16,#16bit
+    mpya_p_loc16_imm16, // MPYA P,loc16,#16bit
+    sqra_loc16, // SQRA loc16
+    sqrs_loc16, // SQRS loc16
 
     // SP, DP.
     addb_sp_imm7, // ADDB SP,#7bit
@@ -200,13 +268,14 @@ pub const Op = enum {
     pop_dp, // POP DP
     movw_dp_imm16, // MOVW DP,#16bit
     movz_dp_imm10, // MOVZ DP,#10bit
+    mov_dp_imm10, // MOV DP,#10bit (DP(15:10) kept)
 
     // Status and modes.
     setc_mode, // SETC mode (imm = ST0/ST1 bit mask)
     clrc_mode, // CLRC mode
-    clrc_amode, // CLRC AMODE
-    setc_objmode, // SETC OBJMODE
-    setc_m0m1map, // SETC M0M1MAP
+    setc_st1, // SETC AMODE/OBJMODE/M0M1MAP/CNF/XF (imm = ST1 bit mask)
+    clrc_st1, // CLRC AMODE/OBJMODE/M0M1MAP/CNF/XF (imm = ST1 bit mask)
+    clrc_ovc, // CLRC OVC
     spm, // SPM shift (imm = PM field)
     eallow, // EALLOW
     edis, // EDIS
@@ -243,6 +312,9 @@ pub const Op = enum {
     itrap1, // ITRAP1 (opcode 0xFFFF)
     aborti, // ABORTI
     idle, // IDLE
+    iack_imm16, // IACK #16bit
+    // RESET: not in SPRU430, known to `dis2000`. Run as a CPU core reset.
+    reset,
 
     // Program flow.
     lb_imm22, // LB 22bit
@@ -264,6 +336,13 @@ pub const Op = enum {
     rpt_loc16, // RPT loc16
     nop, // NOP {*ind}
     estop0, // ESTOP0
+    estop1, // ESTOP1
+    lc_imm22, // LC 22bit
+    lc_xar7, // LC *XAR7
+    lret, // LRET
+    lrete, // LRETE
+    // BAR 16bitOffset,ARn,ARm,EQ/NEQ (reg = n, reg2 = m, cond = EQ or NEQ code).
+    bar,
 
     // FPU (single precision subset of FPU64).
     mov32_rah_mem32, // MOV32 RaH,mem32{,CNDF}
@@ -428,8 +507,8 @@ pub const Op = enum {
             .aborti => "ABORTI",
             .idle => "IDLE",
             .movw_dp_imm16 => "MOVW",
-            .setc_mode, .setc_objmode, .setc_m0m1map => "SETC",
-            .clrc_mode, .clrc_amode => "CLRC",
+            .setc_mode, .setc_st1 => "SETC",
+            .clrc_mode, .clrc_st1, .clrc_ovc => "CLRC",
             .spm => "SPM",
             .eallow => "EALLOW",
             .edis => "EDIS",
@@ -568,6 +647,52 @@ pub const Op = enum {
             .vcrc32l_1 => "VCRC32L_1",
             .vcrc32h_1 => "VCRC32H_1",
             .vmov32_vcrc_mem32, .vmov32_mem32_vcrc => "VMOV32",
+            .and_acc_imm16_shift => "AND",
+            .xor_acc_imm16_shift => "XOR",
+            .add_acc_loc16_t => "ADD",
+            .sub_acc_loc16_t => "SUB",
+            .mov_acc_loc16_t, .mov_loc16_ovc, .mov_tl_zero, .mov_pm_ax, .mov_dp_imm10, .mov_xarn_pc => "MOV",
+            .addl_acc_p_pm => "ADDL",
+            .subl_acc_p_pm => "SUBL",
+            .movl_acc_p_pm => "MOVL",
+            .cmpl_acc_p_pm => "CMPL",
+            .addul_acc_loc32 => "ADDUL",
+            .subul_acc_loc32 => "SUBUL",
+            .subrl_loc32_acc => "SUBRL",
+            .maxl_acc_loc32 => "MAXL",
+            .minl_acc_loc32 => "MINL",
+            .maxcul_p_loc32 => "MAXCUL",
+            .mincul_p_loc32 => "MINCUL",
+            .lsl_acc_t => "LSL",
+            .sfr_acc_t => "SFR",
+            .norm_acc_arp => "NORM",
+            .sxtb_ax => "SXTB",
+            .flip_ax => "FLIP",
+            .cmpr => "CMPR",
+            .tbit_loc16_t => "TBIT",
+            .tset_loc16_bit => "TSET",
+            .tclr_loc16_bit => "TCLR",
+            .movb_loc16_ax_msb => "MOVB",
+            .movh_loc16_acc_shift => "MOVH",
+            .movu_loc16_ovc, .movu_ovc_loc16 => "MOVU",
+            .movx_tl_loc16 => "MOVX",
+            .qmpyl_p_xt_loc32, .qmpyl_acc_xt_loc32 => "QMPYL",
+            .qmpyal_p_xt_loc32 => "QMPYAL",
+            .qmpysl_p_xt_loc32 => "QMPYSL",
+            .qmpyxul_p_xt_loc32 => "QMPYXUL",
+            .impyal_p_xt_loc32 => "IMPYAL",
+            .impysl_p_xt_loc32 => "IMPYSL",
+            .mpy_acc_loc16_imm16, .mpy_p_loc16_imm16 => "MPY",
+            .mpya_p_loc16_imm16 => "MPYA",
+            .sqra_loc16 => "SQRA",
+            .sqrs_loc16 => "SQRS",
+            .iack_imm16 => "IACK",
+            .reset => "RESET",
+            .estop1 => "ESTOP1",
+            .lc_imm22, .lc_xar7 => "LC",
+            .lret => "LRET",
+            .lrete => "LRETE",
+            .bar => "BAR",
         };
     }
 
@@ -601,6 +726,16 @@ pub const Op = enum {
             .mov_loc16_p,
             .pread,
             .pwrite,
+            .sub_acc_loc16_t,
+            .addl_acc_p_pm,
+            .subl_acc_p_pm,
+            .addul_acc_loc32,
+            .maxl_acc_loc32,
+            .minl_acc_loc32,
+            .norm_acc_arp,
+            .movh_loc16_acc_shift,
+            .sqra_loc16,
+            .sqrs_loc16,
             => true,
             else => false,
         };
@@ -651,8 +786,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x10...0x1F => .{ .op = .intr, .imm = @as(u32, lo & 0xF) + 1 },
             0x20...0x3F => .{ .op = .trap, .imm = lo & 0x1F },
             0x40...0x7F => .{ .op = .lb_imm22, .size = 2, .imm = imm22(lo, w1) },
+            0x80...0xBF => .{ .op = .lc_imm22, .size = 2, .imm = imm22(lo, w1) },
             0xC0...0xFF => .{ .op = .ffc_imm22, .size = 2, .imm = imm22(lo, w1) },
-            else => null,
         },
         0x01 => .{ .op = .subu_acc_loc16, .loc = lo },
         0x02 => .{ .op = .movb_acc_imm8, .imm = lo },
@@ -669,8 +804,12 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x0D => .{ .op = .addu_acc_loc16, .loc = lo },
         0x0E => .{ .op = .movu_acc_loc16, .loc = lo },
         0x0F => .{ .op = .cmpl_acc_loc32, .loc = lo },
+        // Aliases of MOVA/MOVS/MOVP T,@T.
+        0x10 => if (lo == 0xAC) .{ .op = .addl_acc_p_pm } else null,
+        0x11 => if (lo == 0xAC) .{ .op = .subl_acc_p_pm } else null,
+        0x15 => .{ .op = .mpya_p_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x12 => .{ .op = .mpy_acc_t_loc16, .loc = lo },
-        0x16 => .{ .op = .movp_t_loc16, .loc = lo },
+        0x16 => if (lo == 0xAC) .{ .op = .movl_acc_p_pm } else .{ .op = .movp_t_loc16, .loc = lo },
         0x17 => .{ .op = .mpya_p_t_loc16, .loc = lo },
         0x18 => .{ .op = .and_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x19 => .{ .op = .subb_acc_imm8, .imm = lo },
@@ -697,6 +836,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x31 => .{ .op = .mpyb_p_t_imm8, .imm = lo },
         0x32 => .{ .op = .mpyxu_p_t_loc16, .loc = lo },
         0x33 => .{ .op = .mpy_p_t_loc16, .loc = lo },
+        0x34 => .{ .op = .mpy_acc_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x35 => .{ .op = .mpyb_acc_t_imm8, .imm = lo },
         0x36 => .{ .op = .mpyu_acc_t_loc16, .loc = lo },
         0x37 => .{ .op = .mpyu_p_t_loc16, .loc = lo },
@@ -705,6 +845,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x3C, 0x3D => .{ .op = .movb_loc16_ax_lsb, .reg = a, .loc = lo },
         0x3F => .{ .op = .mov_loc16_p, .loc = lo },
         0x3E => switch (lo) {
+            0x00...0x0F => .{ .op = .and_acc_imm16_shift, .size = 2, .shift = @truncate(lo & 0xF), .imm = w1 },
+            0x20...0x2F => .{ .op = .xor_acc_imm16_shift, .size = 2, .shift = @truncate(lo & 0xF), .imm = w1 },
+            0x58...0x5F => .{ .op = .mov_xarn_pc, .reg = @truncate(lo) },
             0x10...0x1F => .{ .op = .or_acc_imm16_shift, .size = 2, .shift = @truncate(lo & 0xF), .imm = w1 },
             0x60...0x67 => .{ .op = .lcr_xarn, .reg = @truncate(lo) },
             else => null,
@@ -722,6 +865,13 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x72, 0x73 => .{ .op = .add_loc16_ax, .reg = a, .loc = lo },
         0x74, 0x75 => .{ .op = .sub_loc16_ax, .reg = a, .loc = lo },
         0x76 => switch (lo) {
+            0x04 => .{ .op = .lc_xar7 },
+            0x10 => .{ .op = .lrete },
+            0x14 => .{ .op = .lret },
+            0x1C => .{ .op = .intr, .imm = emuint_vector },
+            0x1E => .{ .op = .reset },
+            0x24 => .{ .op = .estop1 },
+            0x3F => .{ .op = .iack_imm16, .size = 2, .imm = w1 },
             0x00 => .{ .op = .pop_st1 },
             0x01 => .{ .op = .pop_dp_st1 },
             0x02 => .{ .op = .iret },
@@ -775,8 +925,10 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x8D => .{ .op = .movl_xarn_imm22, .size = 2, .reg = @truncate(lo >> 6), .imm = imm22(lo, w1) },
         0x8F => switch (lo >> 6) {
             0, 1 => .{ .op = .movl_xarn_imm22, .size = 2, .reg = @as(u3, 4) + @as(u3, @truncate(lo >> 6)), .imm = imm22(lo, w1) },
-            else => null,
+            // BAR: 10 for EQ, 11 for NEQ, then ARn and ARm.
+            else => .{ .op = .bar, .size = 2, .reg = @truncate(lo >> 3), .reg2 = @truncate(lo), .cond = if (lo & 0x40 == 0) 0x1 else 0x0, .imm = w1 },
         },
+        0x8C => .{ .op = .mpy_p_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x90, 0x91 => .{ .op = .andb_ax_imm8, .reg = a, .imm = lo },
         0x92, 0x93 => .{ .op = .mov_ax_loc16, .reg = a, .loc = lo },
         0x94, 0x95 => .{ .op = .add_ax_loc16, .reg = a, .loc = lo },
@@ -790,6 +942,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xAB => .{ .op = .movl_loc32_xt, .loc = lo },
         0xAE => .{ .op = .sub_acc_loc16_shift, .loc = lo },
         0xAF => .{ .op = .or_acc_loc16, .loc = lo },
+        0xB1 => .{ .op = .mov_loc16_acc_shift, .loc = lo, .shift = 1 },
+        0xB3 => .{ .op = .movh_loc16_acc_shift, .loc = lo, .shift = 1 },
         0xB5 => if (lo & 0x80 == 0)
             .{ .op = .rptb_loc16, .size = 2, .loc = @truncate(w1), .imm = lo }
         else
@@ -817,6 +971,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xBE => .{ .op = .movb_xarn_imm8, .reg = 6, .imm = lo },
         0xC0, 0xC1 => .{ .op = .and_loc16_ax, .reg = a, .loc = lo },
         0xC6, 0xC7 => .{ .op = .movb_ax_lsb_loc16, .reg = a, .loc = lo },
+        0xC8, 0xC9 => .{ .op = .movb_loc16_ax_msb, .reg = a, .loc = lo },
         0xCA, 0xCB => .{ .op = .or_ax_loc16, .reg = a, .loc = lo },
         0xCC, 0xCD => .{ .op = .and_ax_loc16_imm16, .size = 2, .reg = a, .loc = lo, .imm = w1 },
         0xCE, 0xCF => .{ .op = .and_ax_loc16, .reg = a, .loc = lo },
@@ -927,6 +1082,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xF4 => .{ .op = .mov_abs16_loc16, .size = 2, .loc = lo, .imm = w1 },
         0xF5 => .{ .op = .mov_loc16_abs16, .size = 2, .loc = lo, .imm = w1 },
         0xF6 => .{ .op = .rpt_imm8, .imm = lo },
+        0xF8...0xFB => .{ .op = .mov_dp_imm10, .imm = w0 & 0x3FF },
         0xF7 => .{ .op = .rpt_loc16, .loc = lo },
         0xFE => .{ .op = if (lo & 0x80 == 0) .addb_sp_imm7 else .subb_sp_imm7, .imm = lo & 0x7F },
         0xFF => decodeFF(lo, w1),
@@ -944,16 +1100,68 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x03 => .{ .op = .mov_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
         0x04 => .{ .op = .add_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
         0x05 => .{ .op = .impyl_p_xt_loc32, .size = 2, .loc = loc },
+        0x06 => locOnly(.mov_acc_loc16_t, w1),
+        0x08 => .{ .op = .and_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
+        // Second word 0000 BBBB LLLL LLLL.
+        0x09 => if (w1 >> 12 == 0) .{ .op = .tclr_loc16_bit, .size = 2, .loc = loc, .imm = (w1 >> 8) & 0xF } else null,
+        0x0D => if (w1 >> 12 == 0) .{ .op = .tset_loc16_bit, .size = 2, .loc = loc, .imm = (w1 >> 8) & 0xF } else null,
         0x10 => .{ .op = .asrl_acc_t },
-        0x16 => .{ .op = .clrc_amode },
-        0x1A => .{ .op = .setc_m0m1map },
+        0x11 => locOnly(.sqrs_loc16, w1),
+        0x12 => .{ .op = .setc_st1, .imm = st1_cnf },
+        0x15 => locOnly(.sqra_loc16, w1),
+        0x16 => .{ .op = .clrc_st1, .imm = st1_amode },
         0x17 => .{ .op = .subcul_acc_loc32, .size = 2, .loc = loc },
-        0x1F => .{ .op = .setc_objmode },
+        // CMPR 0/1/2/3, numbered by comparison.
+        0x18 => .{ .op = .cmpr, .imm = 2 },
+        0x19 => .{ .op = .cmpr, .imm = 1 },
+        0x1C => .{ .op = .cmpr, .imm = 3 },
+        0x1D => .{ .op = .cmpr, .imm = 0 },
+        0x1A => .{ .op = .setc_st1, .imm = st1_m0m1map },
+        0x1B => .{ .op = .clrc_st1, .imm = st1_xf },
+        0x1E => .{ .op = .setc_st1, .imm = st1_amode },
+        0x1F => .{ .op = .setc_st1, .imm = st1_objmode },
+        0x20 => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.dec) },
+        0x21 => locOnly(.movx_tl_loc16, w1),
         0x22 => .{ .op = .lsrl_acc_t },
+        0x23 => locOnly(.add_acc_loc16_t, w1),
+        0x24 => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.none) },
+        0x25 => locOnly(.tbit_loc16_t, w1),
+        0x26 => .{ .op = .setc_st1, .imm = st1_xf },
+        0x27 => locOnly(.sub_acc_loc16_t, w1),
+        0x28 => locOnly(.movu_loc16_ovc, w1),
+        0x29 => locOnly(.mov_loc16_ovc, w1),
         0x2C => .{ .op = .asr64_t },
-        // Second word 0000 COND LLLL LLLL.
-        0x2A, 0x2B => if (w1 >> 12 == 0) .{ .op = .mov_loc16_ax_cond, .size = 2, .reg = @truncate(lo & 1), .loc = loc, .cond = @truncate(w1 >> 8) } else null,
+        // Second word xxxx COND LLLL LLLL.
+        0x2A, 0x2B => .{ .op = .mov_loc16_ax_cond, .size = 2, .reg = @truncate(lo & 1), .loc = loc, .cond = @truncate(w1 >> 8) },
+        // Second word xxxx xSHF LLLL LLLL, SHF = shift - 1.
         0x2D => .{ .op = .mov_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 },
+        0x2F => if (w1 >> 11 == 0) .{ .op = .movh_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 } else null,
+        0x30 => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.dec_ar0) },
+        0x36 => .{ .op = .clrc_st1, .imm = st1_objmode },
+        0x37 => .{ .op = .clrc_st1, .imm = st1_cnf },
+        0x38, 0x39 => .{ .op = .mov_pm_ax, .reg = @truncate(lo & 1) },
+        0x3F => .{ .op = .clrc_st1, .imm = st1_m0m1map },
+        0x42 => locOnly(.qmpyxul_p_xt_loc32, w1),
+        0x43 => locOnly(.impysl_p_xt_loc32, w1),
+        0x45 => locOnly(.qmpysl_p_xt_loc32, w1),
+        0x46 => locOnly(.qmpyal_p_xt_loc32, w1),
+        0x49 => locOnly(.subrl_loc32_acc, w1),
+        0x4C => locOnly(.impyal_p_xt_loc32, w1),
+        0x4E => .{ .op = .xor_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
+        0x50 => locOnly(.minl_acc_loc32, w1),
+        0x51 => locOnly(.maxcul_p_loc32, w1),
+        0x53 => locOnly(.addul_acc_loc32, w1),
+        0x55 => locOnly(.subul_acc_loc32, w1),
+        0x56 => .{ .op = .mov_tl_zero },
+        0x59 => locOnly(.mincul_p_loc32, w1),
+        0x5A => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.inc) },
+        0x5C => .{ .op = .clrc_ovc },
+        0x61 => locOnly(.maxl_acc_loc32, w1),
+        0x62 => locOnly(.movu_ovc_loc16, w1),
+        0x63 => locOnly(.qmpyl_acc_xt_loc32, w1),
+        0x67 => locOnly(.qmpyl_p_xt_loc32, w1),
+        0x70, 0x71 => .{ .op = .flip_ax, .reg = @truncate(lo & 1) },
+        0x77 => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.inc_ar0) },
         0x32 => .{ .op = .negtc_acc },
         0x33 => .{ .op = .zapa },
         0x35 => .{ .op = .csb_acc },
@@ -985,6 +1193,12 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
     };
 }
 
+/// Two-word form whose second word is 0000 0000 LLLL LLLL (`dis2000` rejects
+/// any other high byte).
+fn locOnly(op: Op, w1: u16) ?Instruction {
+    return if (w1 >> 8 == 0) .{ .op = op, .size = 2, .loc = @truncate(w1) } else null;
+}
+
 fn decodeFF(lo: u8, w1: u16) ?Instruction {
     const low4: u5 = @truncate(lo & 0xF);
     const a: u3 = @truncate((lo >> 4) & 1);
@@ -1001,8 +1215,12 @@ fn decodeFF(lo: u8, w1: u16) ?Instruction {
         0x56 => .{ .op = .abs_acc },
         0x57 => .{ .op = .sat_acc },
         0x58 => .{ .op = .test_acc },
+        0x50 => .{ .op = .lsl_acc_t },
+        0x51 => .{ .op = .sfr_acc_t },
+        0x59 => .{ .op = .cmpl_acc_p_pm },
         0x5A => .{ .op = .movl_p_acc },
         0x5C, 0x5D => .{ .op = .neg_ax, .reg = @truncate(lo & 1) },
+        0x60, 0x61 => .{ .op = .sxtb_ax, .reg = @truncate(lo & 1) },
         0x5E, 0x5F => .{ .op = .not_ax, .reg = @truncate(lo & 1) },
         0x62, 0x63 => .{ .op = .lsr_ax_t, .reg = @truncate(lo & 1) },
         0x64, 0x65 => .{ .op = .asr_ax_t, .reg = @truncate(lo & 1) },

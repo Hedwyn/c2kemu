@@ -73,7 +73,6 @@ kanban-plugin: board
 - [ ] [[M11.11 Device identification registers]] #M11
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.8 FSI and SPI controller stubs]] #M11
-- [ ] [[M11.4.2 C28x core forms]] #M11
 - [ ] [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] [[M11.4.5 FPU32 rest and FPU64]] #M11
@@ -103,6 +102,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.4.2 C28x core forms]] #M11
 - [x] [[M11.3 FPU32 and TMU gaps]] #M11
 - [x] [[M11.2 Integer ISA gaps]] #M11
 - [x] [[M11.1 COFF loader and start address]] #M11

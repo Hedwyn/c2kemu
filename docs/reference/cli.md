@@ -86,7 +86,7 @@ stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
 | `cycle_budget` | `--max_cycles` reached |
 | `time_limit` | `--max_time` reached |
 | `--stop_at` symbol | execution reached the symbol |
-| `ESTOP0` | firmware executed `ESTOP0` |
+| `ESTOP0` | firmware executed `ESTOP0` or `ESTOP1` |
 | emulation error | unsupported instruction or access; PC and opcode are printed |
 | Ctrl-C | interrupted by the user |
 

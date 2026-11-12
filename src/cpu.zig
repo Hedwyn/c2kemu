@@ -28,7 +28,7 @@
 //! `step` runs one instruction through the decode cache. `run` decodes straight-line code once into blocks,
 //! one handler per instruction specialised at compile time for its operation (and addressing mode for the most
 //! frequent ones), and jumps from handler to handler (tail calls where the backend has them). A block ends at
-//! a branch, an RPT without a repeatable instruction after it, RPTB, ESTOP0, a hook, the end of its page, or as
+//! a branch, an RPT without a repeatable instruction after it, RPTB, ESTOP0/ESTOP1, a hook, the end of its page, or as
 //! soon as a device state change is due, a device is accessed or decoded code is overwritten: instruction,
 //! cycle and device-access timing are the same as `step`'s. RPTB loops and instructions following an RPT that
 //! was cut off are stepped, as IDLE.
@@ -140,7 +140,8 @@ pub const St1 = packed struct(u16) {
     idlestat: bool = false,
     amode: bool = false,
     objmode: bool = false,
-    _reserved: u1 = 0,
+    /// C2xLP CNF bit: set and cleared by SETC/CLRC CNF, no effect on C28x.
+    cnf: bool = false,
     m0m1map: bool = true,
     xf: bool = false,
     arp: u3 = 0,
@@ -174,7 +175,7 @@ pub const RepeatBlock = struct {
 /// Why `step` returned without error.
 pub const Event = enum(u1) {
     none,
-    /// ESTOP0 software breakpoint. PC already points past it, so execution can
+    /// ESTOP0 / ESTOP1 software breakpoint. PC already points past it, so execution can
     /// be resumed.
     software_breakpoint,
 };
@@ -428,6 +429,37 @@ pub const Cpu = struct {
             .int_vector = self.int_vector,
         };
         if (int_depth != 0) if (self.trace) |bus| bus.publish(self.int_depth_signal, 0);
+    }
+
+    /// CPU registers back to their reset state, memory and devices untouched:
+    /// the RESET instruction (not in SPRU430, behaviour assumed). The caller
+    /// moves PC to `entry`.
+    fn resetCore(self: *Cpu) void {
+        self.acc = 0;
+        self.p = 0;
+        self.xt = 0;
+        self.xar = @splat(0);
+        self.rpc = 0;
+        self.sp = 0x400;
+        self.dp = 0;
+        self.st0 = .{};
+        self.st1 = .{};
+        self.ier = 0;
+        self.ifr = 0;
+        self.dbgier = 0;
+        self.rh = @splat(0);
+        self.rl = @splat(0);
+        self.stf = .{};
+        self.vcrc = 0;
+        self.rptc = null;
+        self.rptb = null;
+        self.rb = 0;
+        self.idle_waiting = false;
+        if (self.int_depth != 0) {
+            self.int_depth = 0;
+            if (self.trace) |bus| bus.publish(self.int_depth_signal, 0);
+        }
+        self.interruptStateChanged();
     }
 
     /// Registers `cpu.int_vector` and `cpu.int_depth` on `bus` and publishes
@@ -1345,7 +1377,7 @@ pub const Cpu = struct {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
             .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret,
-            .itrap0, .itrap1 => true,
+            .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset => true,
             else => false,
         };
     }
@@ -1358,7 +1390,7 @@ pub const Cpu = struct {
         if (next_call != .always_tail) return false;
         return switch (opcode) {
             .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret, .itrap0,
-            .itrap1 => false,
+            .itrap1, .estop1, .lrete, .reset => false,
             else => true,
         };
     }
@@ -2184,6 +2216,7 @@ pub const Cpu = struct {
             .push_dp => try self.push16(self.dp),
             .pop_dp => self.dp = try self.pop16(),
             .movz_dp_imm10 => self.dp = @truncate(i.imm),
+            .mov_dp_imm10 => self.dp = (self.dp & 0xFC00) | @as(u16, @truncate(i.imm)),
 
             // Status and modes.
             .setc_mode, .clrc_mode => {
@@ -2208,15 +2241,13 @@ pub const Cpu = struct {
                 if (mask & 0x30 != 0) cyc = 2;
                 if (mask & 0x10 != 0) self.interruptStateChanged();
             },
-            .clrc_amode => self.st1.amode = false,
-            .setc_objmode => {
-                self.st1.objmode = true;
-                cyc = 5;
+            .setc_st1, .clrc_st1 => {
+                const mask: u16 = @truncate(i.imm);
+                const st1: u16 = @bitCast(self.st1);
+                self.st1 = @bitCast(if (opcode == .setc_st1) st1 | mask else st1 & ~mask);
+                if (mask & (decode_mod.st1_objmode | decode_mod.st1_m0m1map) != 0) cyc = 5;
             },
-            .setc_m0m1map => {
-                self.st1.m0m1map = true;
-                cyc = 5;
-            },
+            .clrc_ovc => self.st0.ovc = 0,
             .spm => self.st0.pm = @truncate(i.imm),
             .eallow, .edis => {
                 self.st1.eallow = opcode == .eallow;
@@ -2757,6 +2788,229 @@ pub const Cpu = struct {
             },
             .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32As(class, i.loc),
             .vmov32_mem32_vcrc => try self.write32(try self.resolveAs(class, i.loc, .w32), self.vcrc),
+
+            // ACC (C28x core forms).
+            .and_acc_imm16_shift, .xor_acc_imm16_shift => {
+                const x = i.imm << i.shift;
+                self.acc = if (opcode == .and_acc_imm16_shift) self.acc & x else self.acc ^ x;
+                self.setNz32(self.acc);
+            },
+            .add_acc_loc16_t, .sub_acc_loc16_t, .mov_acc_loc16_t => {
+                const x = self.extend16(try self.readLoc16As(class, i.loc)) << @as(u5, @truncate(self.t() & 0xF));
+                if (opcode == .mov_acc_loc16_t) {
+                    self.acc = x;
+                    self.setNz32(x);
+                } else {
+                    self.acc = self.addSub32(self.acc, x, 0, opcode == .sub_acc_loc16_t);
+                }
+            },
+            .addl_acc_p_pm, .subl_acc_p_pm => self.acc = self.addSub32(self.acc, self.productShifted(), 0, opcode == .subl_acc_p_pm),
+            .movl_acc_p_pm => {
+                self.acc = self.productShifted();
+                self.setNz32(self.acc);
+            },
+            .cmpl_acc_p_pm => {
+                const v = self.productShifted();
+                self.compare(@as(i32, @bitCast(self.acc)), @as(i32, @bitCast(v)), self.acc, v);
+            },
+            .addul_acc_loc32, .subul_acc_loc32 => self.acc = self.addSubUnsigned32(self.acc, try self.readLoc32As(class, i.loc), opcode == .subul_acc_loc32),
+            .subrl_loc32_acc => {
+                const op = try self.resolveAs(class, i.loc, .w32);
+                try self.write32(op, self.addSub32(self.acc, try self.read32(op), 0, true));
+            },
+            // Flags as CMPL, V set when ACC takes loc32.
+            .maxl_acc_loc32, .minl_acc_loc32 => {
+                const x = try self.readLoc32As(class, i.loc);
+                const a: i32 = @bitCast(self.acc);
+                const b: i32 = @bitCast(x);
+                self.compare(a, b, self.acc, x);
+                if (if (opcode == .maxl_acc_loc32) a < b else a > b) {
+                    self.st0.v = true;
+                    self.acc = x;
+                }
+            },
+            .lsl_acc_t => {
+                const s: u5 = @truncate(self.t() & 0xF);
+                self.st0.c = s != 0 and (self.acc << (s -% 1)) & 0x8000_0000 != 0;
+                self.acc <<= s;
+                self.setNz32(self.acc);
+            },
+            .sfr_acc_t => {
+                const s: u5 = @truncate(self.t() & 0xF);
+                self.st0.c = s != 0 and (self.acc >> (s -% 1)) & 1 != 0;
+                self.acc = if (self.st0.sxm) @bitCast(@as(i32, @bitCast(self.acc)) >> s) else self.acc >> s;
+                self.setNz32(self.acc);
+            },
+            // As NORM ACC,XARn++/--, on the XARn selected by ARP.
+            .norm_acc_arp => {
+                const top = self.acc >> 30;
+                if (self.acc != 0 and (top == 0 or top == 3)) {
+                    self.acc <<= 1;
+                    self.st0.tc = false;
+                    const n = self.st1.arp;
+                    switch (@as(decode_mod.NormStep, @fromBackingInt(@as(u3, @intCast(i.imm))))) {
+                        .none => {},
+                        .inc => self.xar[n] +%= 1,
+                        .dec => self.xar[n] -%= 1,
+                        .inc_ar0 => self.xar[n] +%= self.ar(0),
+                        .dec_ar0 => self.xar[n] -%= self.ar(0),
+                    }
+                } else {
+                    self.st0.tc = true;
+                }
+                self.setNz32(self.acc);
+                cyc = 4;
+            },
+
+            // AX, auxiliary registers (C28x core forms).
+            .sxtb_ax => {
+                const r: u16 = @bitCast(@as(i16, @as(i8, @bitCast(@as(u8, @truncate(self.getAx(i.reg)))))));
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+            .flip_ax => {
+                const r = @bitReverse(self.getAx(i.reg));
+                self.setAx(i.reg, r);
+                self.setNz16(r);
+            },
+            .mov_xarn_pc => self.xar[i.reg] = self.pc,
+            // AR[ARP] compared with AR0, unsigned: 0 equal, 1 below, 2 above, 3 different.
+            .cmpr => {
+                const ar0 = self.ar(0);
+                const other = self.ar(self.st1.arp);
+                self.st0.tc = switch (i.imm) {
+                    0 => other == ar0,
+                    1 => other < ar0,
+                    2 => other > ar0,
+                    else => other != ar0,
+                };
+            },
+
+            // loc16 (C28x core forms).
+            // T(3:0) = 0 tests bit 15, 15 tests bit 0.
+            .tbit_loc16_t => {
+                const v = try self.readLoc16As(class, i.loc);
+                const bit: u4 = 15 - @as(u4, @truncate(self.t()));
+                self.st0.tc = (v >> bit) & 1 != 0;
+            },
+            .tset_loc16_bit, .tclr_loc16_bit => {
+                const op = try self.resolveAs(class, i.loc, .w16);
+                const v = try self.read16(op);
+                const mask = @as(u16, 1) << @intCast(i.imm);
+                self.st0.tc = v & mask != 0;
+                try self.store16(op, if (opcode == .tset_loc16_bit) v | mask else v & ~mask);
+            },
+            .movb_loc16_ax_msb => try self.writeByteLoc16(i.loc, @truncate(self.getAx(i.reg) >> 8)),
+            .movh_loc16_acc_shift => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate((self.acc << i.shift) >> 16)),
+            // OVC in bits 15:10 (MOV) or 5:0 (MOVU), other bits zero.
+            .mov_loc16_ovc => try self.store16(try self.resolveAs(class, i.loc, .w16), @as(u16, @as(u6, @bitCast(self.st0.ovc))) << 10),
+            .movu_loc16_ovc => try self.store16(try self.resolveAs(class, i.loc, .w16), @as(u6, @bitCast(self.st0.ovc))),
+            .movu_ovc_loc16 => self.st0.ovc = @bitCast(@as(u6, @truncate(try self.readLoc16As(class, i.loc)))),
+
+            // P, XT (C28x core forms).
+            .movx_tl_loc16 => self.xt = @bitCast(@as(i32, @as(i16, @bitCast(try self.readLoc16As(class, i.loc))))),
+            .mov_tl_zero => self.xt &= 0xFFFF_0000,
+            .mov_pm_ax => self.st0.pm = @truncate(self.getAx(i.reg)),
+            // 64-bit maximum/minimum, low halves: N and Z come from MAXL/MINL on
+            // the high halves.
+            .maxcul_p_loc32, .mincul_p_loc32 => {
+                const x = try self.readLoc32As(class, i.loc);
+                const is_max = opcode == .maxcul_p_loc32;
+                const s = self.st0;
+                if (!s.z and s.n == is_max) {
+                    self.p = x;
+                } else if (s.z and !s.n and (if (is_max) self.p < x else self.p > x)) {
+                    self.st0.v = true;
+                    self.p = x;
+                }
+            },
+
+            // Multiplications (C28x core forms). The accumulating forms add or
+            // subtract the previous P before it is overwritten.
+            .qmpyl_p_xt_loc32, .qmpyl_acc_xt_loc32, .qmpyal_p_xt_loc32, .qmpysl_p_xt_loc32, .qmpyxul_p_xt_loc32 => {
+                const x = try self.readLoc32As(class, i.loc);
+                const xt: i64 = @as(i32, @bitCast(self.xt));
+                const product = if (opcode == .qmpyxul_p_xt_loc32) xt * @as(i64, x) else xt * @as(i32, @bitCast(x));
+                const high: u32 = @truncate(@as(u64, @bitCast(product)) >> 32);
+                switch (opcode) {
+                    .qmpyl_acc_xt_loc32 => {
+                        self.acc = high;
+                        self.setNz32(high);
+                        cyc = 2;
+                    },
+                    .qmpyal_p_xt_loc32, .qmpysl_p_xt_loc32 => {
+                        self.acc = self.addSub32(self.acc, self.productShifted(), 0, opcode == .qmpysl_p_xt_loc32);
+                        self.p = high;
+                    },
+                    else => self.p = high,
+                }
+            },
+            // ACC +/- P unsigned, PM ignored; OVC counts carries and borrows.
+            .impyal_p_xt_loc32, .impysl_p_xt_loc32 => {
+                const x: i32 = @bitCast(try self.readLoc32As(class, i.loc));
+                self.acc = self.addSubUnsigned32(self.acc, self.p, opcode == .impysl_p_xt_loc32);
+                self.p = self.productBits(@as(i64, @as(i32, @bitCast(self.xt))) * x);
+            },
+            // MPY P,loc16,#16bit leaves T unchanged; the other two load it.
+            .mpy_acc_loc16_imm16, .mpy_p_loc16_imm16, .mpya_p_loc16_imm16 => {
+                const v = try self.readLoc16As(class, i.loc);
+                const product: u32 = @bitCast(@as(i32, @as(i16, @bitCast(v))) * @as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
+                switch (opcode) {
+                    .mpy_acc_loc16_imm16 => {
+                        self.setT(v);
+                        self.acc = product;
+                        self.setNz32(product);
+                    },
+                    .mpy_p_loc16_imm16 => self.p = product,
+                    else => {
+                        self.acc = self.addSub32(self.acc, self.productShifted(), 0, false);
+                        self.setT(v);
+                        self.p = product;
+                    },
+                }
+            },
+            .sqra_loc16, .sqrs_loc16 => {
+                const v = try self.readLoc16As(class, i.loc);
+                self.acc = self.addSub32(self.acc, self.productShifted(), 0, opcode == .sqrs_loc16);
+                self.setT(v);
+                const sv: i32 = @as(i16, @bitCast(v));
+                self.p = @bitCast(sv * sv);
+            },
+
+            // Program flow and emulation (C28x core forms).
+            // LC/LRET save the return address on the stack, low word first;
+            // RPC is left untouched.
+            .lc_imm22, .lc_xar7 => {
+                try self.push16(@truncate(next));
+                try self.push16(@truncate(next >> 16));
+                new_pc = if (opcode == .lc_imm22) @truncate(i.imm) else @truncate(self.xar[7]);
+                cyc = 4;
+            },
+            .lret, .lrete => {
+                const high = try self.pop16();
+                const low = try self.pop16();
+                new_pc = @truncate(@as(u32, high) << 16 | low);
+                if (opcode == .lrete) {
+                    self.st1.intm = false;
+                    self.interruptStateChanged();
+                }
+                cyc = 8;
+            },
+            .bar => {
+                const equal = self.ar(i.reg) == self.ar(i.reg2);
+                const taken = if (i.cond == 0x1) equal else !equal;
+                if (taken) new_pc = self.relative(@as(i16, @bitCast(@as(u16, @truncate(i.imm)))));
+                cyc = if (taken) 4 else 2;
+            },
+            // The acknowledge value goes to the data bus, which no emulated
+            // peripheral captures.
+            .iack_imm16 => {},
+            // Halts as ESTOP0 when a debugger is attached.
+            .estop1 => event = .software_breakpoint,
+            .reset => {
+                self.resetCore();
+                new_pc = self.entry;
+            },
         }
 
         return .{ .pc = new_pc, .cycles = @intCast(cyc), .event = event };

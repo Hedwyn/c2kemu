@@ -40,7 +40,7 @@ Default selection: `gpio.*,marker.*`.
 
 | Value | Reason |
 |---|---|
-| 1 | `ESTOP0` |
+| 1 | `ESTOP0` / `ESTOP1` |
 | 2 | cycle budget |
 | 3 | `--stop_at` |
 | 4 | emulation error |

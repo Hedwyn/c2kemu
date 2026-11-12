@@ -19,7 +19,7 @@ A run stops on the first of:
 | Cycle budget reached | `--max_cycles <n>` (`0`: no limit) |
 | Emulated time reached | `--max_time <duration>`, e.g. `10s`, `250ms`, `50us` |
 | Execution reaches a symbol | `--stop_at <symbol>`, e.g. `--stop_at main` |
-| Firmware executes `ESTOP0` | always |
+| Firmware executes `ESTOP0` or `ESTOP1` | always |
 | Ctrl-C | always; exports are finalized (a second Ctrl-C kills the process) |
 
 Without any option, the budget is 400,000,000 cycles: 2 s at 200 MHz. With

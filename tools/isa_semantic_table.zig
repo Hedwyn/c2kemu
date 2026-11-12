@@ -3,21 +3,50 @@
 //!
 //! `isa_semantic_test.zig` executes every entry under `zig build test`, and
 //! `zig build isa-sweep` lists the decoded forms that have no entry. Forms are
-//! named as the sweep report names them (`ADD ACC,#imm << s`).
+//! named as the sweep report names them (`ADD ACC,#imm << s`); a form may have
+//! several entries.
 //!
-//! Only the fields that are set are initialized or checked.
+//! Only the fields that are set are initialized or checked. Code starts at
+//! 0x8000; data words used by the entries live in M0 RAM (0x100 with DP = 4,
+//! `@0x0` as `loc`), the stack at its reset value 0x400.
 //!
 //! @date: 12.11.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
 
+/// One data word, written before the instruction (`init`) or checked after it
+/// (`expect`).
+pub const Word = struct { addr: u32, value: u16 };
+
 pub const Regs = struct {
     acc: ?u32 = null,
     p: ?u32 = null,
+    xt: ?u32 = null,
+    xar: [8]?u32 = @splat(null),
+    sp: ?u16 = null,
+    dp: ?u16 = null,
+    /// PC after the instruction (only checked).
+    pc: ?u32 = null,
+    // ST0.
     sxm: ?bool = null,
-    n: ?bool = null,
-    z: ?bool = null,
+    ovm: ?bool = null,
+    tc: ?bool = null,
     c: ?bool = null,
+    z: ?bool = null,
+    n: ?bool = null,
+    v: ?bool = null,
+    pm: ?u3 = null,
+    ovc: ?i6 = null,
+    // ST1.
+    intm: ?bool = null,
+    vmap: ?bool = null,
+    amode: ?bool = null,
+    objmode: ?bool = null,
+    cnf: ?bool = null,
+    m0m1map: ?bool = null,
+    xf: ?bool = null,
+    arp: ?u3 = null,
+    mem: []const Word = &.{},
 };
 
 pub const Entry = struct {
@@ -27,7 +56,25 @@ pub const Entry = struct {
     words: []const u16,
     init: Regs = .{},
     expect: Regs = .{},
+    /// CPU cycles of the instruction (SPRU430), when checked.
+    cycles: ?u64 = null,
+    /// Whether the instruction stops at a software breakpoint.
+    breakpoint: bool = false,
 };
+
+/// Data word at `@0x0` with DP = 4.
+const data = 0x100;
+
+/// 32-bit value at `@0x0` with DP = 4, low word first.
+fn data32(comptime v: u32) []const Word {
+    return &.{ .{ .addr = data, .value = v & 0xFFFF }, .{ .addr = data + 1, .value = v >> 16 } };
+}
+
+fn xars(comptime n: u3, comptime v: u32) [8]?u32 {
+    var regs: [8]?u32 = @splat(null);
+    regs[n] = v;
+    return regs;
+}
 
 pub const entries = [_]Entry{
     .{
@@ -41,5 +88,533 @@ pub const entries = [_]Entry{
         .words = &.{ 0xFF20, 0xFFFF },
         .init = .{ .sxm = true },
         .expect = .{ .acc = 0xFFFF_FFFF, .n = true, .z = false },
+    },
+
+    // C28x core forms. `loc` is `@0x0` (data word 0x100) unless the comment
+    // names a register (`@AL` = 0xA9, `@AH` = 0xA8, `@P` = 0xAB).
+
+    // ADD/SUB/MOV ACC,loc16 << T: shift by T(3:0).
+    .{
+        .form = "ADD ACC,loc << s",
+        .words = &.{ 0x5623, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 3 }}, .xt = 0x0004_0000, .acc = 1 },
+        .expect = .{ .acc = 0x31, .n = false, .z = false, .c = false },
+        .cycles = 1,
+    },
+    .{
+        .form = "SUB ACC,loc << s",
+        .words = &.{ 0x5627, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 3 }}, .xt = 0x0004_0000, .acc = 0x100 },
+        .expect = .{ .acc = 0xD0, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOV ACC,loc << s",
+        .words = &.{ 0x5606, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xFFFF }}, .xt = 0x0004_0000, .sxm = true },
+        .expect = .{ .acc = 0xFFFF_FFF0, .n = true },
+        .cycles = 1,
+    },
+    // ACC,P << PM forms; PM = 0 shifts left by 1, PM = 2 right by 1.
+    .{
+        .form = "ADDL ACC,P << s",
+        .words = &.{0x10AC},
+        .init = .{ .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .pc = 0x8001 },
+        .cycles = 1,
+    },
+    .{
+        .form = "SUBL ACC,P << s",
+        .words = &.{0x11AC},
+        .init = .{ .acc = 0x20, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x10, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVL ACC,P << s",
+        .words = &.{0x16AC},
+        .init = .{ .p = 0xFFFF_FFF0, .pm = 2 },
+        .expect = .{ .acc = 0xFFFF_FFF8, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "CMPL ACC,P << s",
+        .words = &.{0xFF59},
+        .init = .{ .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x10, .z = true, .n = false, .c = true },
+        .cycles = 1,
+    },
+    // Unsigned 32-bit add/subtract: OVC counts carries and borrows (`@P`).
+    .{
+        .form = "ADDUL ACC,loc",
+        .words = &.{ 0x5653, 0x00AB },
+        .init = .{ .acc = 0xFFFF_FFFF, .p = 1, .ovc = 0 },
+        .expect = .{ .acc = 0, .c = true, .z = true, .ovc = 1 },
+        .cycles = 1,
+    },
+    .{
+        .form = "SUBUL ACC,loc",
+        .words = &.{ 0x5655, 0x00AB },
+        .init = .{ .acc = 0, .p = 1, .ovc = 0 },
+        .expect = .{ .acc = 0xFFFF_FFFF, .c = false, .n = true, .ovc = -1 },
+        .cycles = 1,
+    },
+    .{
+        .form = "SUBRL loc,ACC",
+        .words = &.{ 0x5649, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(3), .acc = 10 },
+        .expect = .{ .mem = data32(7), .acc = 10, .c = true, .n = false, .z = false },
+        .cycles = 1,
+    },
+    // 32-bit maximum/minimum, and the conditional unsigned low halves.
+    .{
+        .form = "MAXL ACC,loc",
+        .words = &.{ 0x5661, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x10), .acc = 5 },
+        .expect = .{ .acc = 0x10, .n = true, .z = false, .c = false, .v = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MINL ACC,loc",
+        .words = &.{ 0x5650, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x10), .acc = 0x20 },
+        .expect = .{ .acc = 0x10, .n = false, .z = false, .c = true, .v = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MAXCUL P,loc",
+        .words = &.{ 0x5651, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x10), .p = 5, .n = false, .z = true, .v = false },
+        .expect = .{ .p = 0x10, .v = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MINCUL P,loc",
+        .words = &.{ 0x5659, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x10), .p = 0x20, .n = false, .z = false, .v = false },
+        .expect = .{ .p = 0x10, .v = false },
+        .cycles = 1,
+    },
+    // Logic with a shifted immediate.
+    .{
+        .form = "AND ACC,#imm",
+        .words = &.{ 0x3E00, 0x00F0 },
+        .init = .{ .acc = 0xFFFF_FFFF },
+        .expect = .{ .acc = 0xF0, .n = false, .z = false, .pc = 0x8002 },
+        .cycles = 1,
+    },
+    .{
+        .form = "AND ACC,#imm << s",
+        .words = &.{ 0x5608, 0xFF00 },
+        .init = .{ .acc = 0xFFFF_FFFF },
+        .expect = .{ .acc = 0xFF00_0000, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "AND ACC,#imm << s",
+        .words = &.{ 0x3E04, 0x00FF },
+        .init = .{ .acc = 0xFFFF_FFFF },
+        .expect = .{ .acc = 0x0FF0, .n = false },
+    },
+    .{
+        .form = "XOR ACC,#imm",
+        .words = &.{ 0x3E20, 0x00FF },
+        .init = .{ .acc = 0x0F0F },
+        .expect = .{ .acc = 0x0FF0 },
+        .cycles = 1,
+    },
+    .{
+        .form = "XOR ACC,#imm << s",
+        .words = &.{ 0x564E, 0x8000 },
+        .init = .{ .acc = 0 },
+        .expect = .{ .acc = 0x8000_0000, .n = true },
+        .cycles = 1,
+    },
+    // Shifts by T(3:0): C takes the last bit out.
+    .{
+        .form = "LSL ACC,T",
+        .words = &.{0xFF50},
+        .init = .{ .acc = 0x1000_0001, .xt = 0x0004_0000 },
+        .expect = .{ .acc = 0x10, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "SFR ACC,T",
+        .words = &.{0xFF51},
+        .init = .{ .acc = 0x8000_0018, .xt = 0x0004_0000, .sxm = true },
+        .expect = .{ .acc = 0xF800_0001, .c = true, .n = true },
+        .cycles = 1,
+    },
+    // NORM ACC,*++ on XAR2 (ARP = 2).
+    .{
+        .form = "NORM ACC,loc",
+        .words = &.{0x565A},
+        .init = .{ .acc = 0x2000_0000, .arp = 2, .xar = xars(2, 7) },
+        .expect = .{ .acc = 0x4000_0000, .tc = false, .xar = xars(2, 8) },
+        .cycles = 4,
+    },
+    // AX.
+    .{
+        .form = "SXTB AX",
+        .words = &.{0xFF60},
+        .init = .{ .acc = 0x1234_0080 },
+        .expect = .{ .acc = 0x1234_FF80, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "FLIP AX",
+        .words = &.{0x5670},
+        .init = .{ .acc = 0x0000_0001 },
+        .expect = .{ .acc = 0x0000_8000, .n = true },
+        .cycles = 1,
+    },
+    // Auxiliary registers.
+    .{
+        .form = "MOV XARn,PC",
+        .words = &.{0x3E5C},
+        .expect = .{ .xar = xars(4, 0x8000) },
+        .cycles = 1,
+    },
+    // CMPR 2: AR[ARP] > AR0; CMPR 1: AR[ARP] < AR0.
+    .{
+        .form = "CMPR addr",
+        .words = &.{0x5618},
+        .init = .{ .arp = 1, .xar = .{ 0x1111, 0x2222, null, null, null, null, null, null } },
+        .expect = .{ .tc = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "CMPR addr",
+        .words = &.{0x5619},
+        .init = .{ .arp = 1, .xar = .{ 0x1111, 0x2222, null, null, null, null, null, null }, .tc = true },
+        .expect = .{ .tc = false },
+    },
+    // loc16 bit tests: TBIT by T (T = 0 is bit 15), TCLR bit 15, TSET bit 0 (`@AL`).
+    .{
+        .form = "TBIT loc,T",
+        .words = &.{ 0x5625, 0x00A9 },
+        .init = .{ .acc = 0x8000, .xt = 0 },
+        .expect = .{ .tc = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "TCLR loc,#imm",
+        .words = &.{ 0x5609, 0x0FA9 },
+        .init = .{ .acc = 0x8001 },
+        .expect = .{ .tc = true, .acc = 0x0001, .n = false },
+        .cycles = 1,
+    },
+    .{
+        .form = "TSET loc,#imm",
+        .words = &.{ 0x560D, 0x00A9 },
+        .init = .{ .acc = 0 },
+        .expect = .{ .tc = false, .acc = 1 },
+        .cycles = 1,
+    },
+    // Stores of the shifted accumulator (`@AH` / `@AL`).
+    .{
+        .form = "MOV loc,ACC << s",
+        .words = &.{0xB1A8},
+        .init = .{ .acc = 0x0000_C000 },
+        .expect = .{ .acc = 0x8000_C000, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVH loc,ACC << s",
+        .words = &.{ 0x562F, 0x02A9 },
+        .init = .{ .acc = 0x1000_0000 },
+        .expect = .{ .acc = 0x1000_8000, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVH loc,ACC << s",
+        .words = &.{0xB3A9},
+        .init = .{ .acc = 0x4000_0000 },
+        .expect = .{ .acc = 0x4000_8000 },
+    },
+    // MOV @AH,AL,UNC, with reserved second-word bits set.
+    .{
+        .form = "MOV loc,AX,COND",
+        .words = &.{ 0x562A, 0x1FA8 },
+        .init = .{ .acc = 0x0000_1234 },
+        .expect = .{ .acc = 0x1234_1234 },
+        .cycles = 1,
+    },
+    // AH.MSB to the high byte of XAR4 + 0 (odd byte offset 1).
+    .{
+        .form = "MOVB loc,AX.MSB",
+        .words = &.{0xC9CC},
+        .init = .{ .acc = 0x1200_0000, .xar = xars(4, data), .mem = &.{.{ .addr = data, .value = 0xABCD }} },
+        .expect = .{ .mem = &.{.{ .addr = data, .value = 0x12CD }} },
+        .cycles = 1,
+    },
+    // Overflow counter moves (`@AL`).
+    .{
+        .form = "MOV loc,OVC",
+        .words = &.{ 0x5629, 0x00A9 },
+        .init = .{ .acc = 0, .ovc = -1 },
+        .expect = .{ .acc = 0xFC00, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVU loc,OVC",
+        .words = &.{ 0x5628, 0x00A9 },
+        .init = .{ .acc = 0xFFFF, .ovc = 5 },
+        .expect = .{ .acc = 5 },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVU OVC,loc",
+        .words = &.{ 0x5662, 0x00A9 },
+        .init = .{ .acc = 0x00FF, .ovc = 0 },
+        .expect = .{ .ovc = -1 },
+        .cycles = 1,
+    },
+    // XT, PM, DP.
+    .{
+        .form = "MOVX TL,loc",
+        .words = &.{ 0x5621, 0x00A9 },
+        .init = .{ .acc = 0x8001 },
+        .expect = .{ .xt = 0xFFFF_8001 },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOV TL,#imm",
+        .words = &.{0x5656},
+        .init = .{ .xt = 0x1234_5678 },
+        .expect = .{ .xt = 0x1234_0000 },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOV PM,AX",
+        .words = &.{0x5639},
+        .init = .{ .acc = 0x0005_0000, .pm = 0 },
+        .expect = .{ .pm = 5 },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOV DP,#imm",
+        .words = &.{0xF923},
+        .init = .{ .dp = 0xFC00 },
+        .expect = .{ .dp = 0xFD23 },
+        .cycles = 1,
+    },
+    // 32 x 32 multiplications: 0x4000_0000 squared is 2^60, upper half 2^28.
+    .{
+        .form = "QMPYL P,XT,loc",
+        .words = &.{ 0x5667, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x4000_0000), .xt = 0x4000_0000 },
+        .expect = .{ .p = 0x1000_0000 },
+        .cycles = 1,
+    },
+    .{
+        .form = "QMPYL ACC,XT,loc",
+        .words = &.{ 0x5663, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x4000_0000), .xt = 0x4000_0000 },
+        .expect = .{ .acc = 0x1000_0000, .n = false, .z = false },
+        .cycles = 2,
+    },
+    .{
+        .form = "QMPYAL P,XT,loc",
+        .words = &.{ 0x5646, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x4000_0000), .xt = 0x4000_0000, .acc = 1, .p = 2, .pm = 1 },
+        .expect = .{ .acc = 3, .p = 0x1000_0000 },
+        .cycles = 1,
+    },
+    .{
+        .form = "QMPYSL P,XT,loc",
+        .words = &.{ 0x5645, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x4000_0000), .xt = 0x4000_0000, .acc = 5, .p = 2, .pm = 1 },
+        .expect = .{ .acc = 3, .p = 0x1000_0000 },
+        .cycles = 1,
+    },
+    // Signed 2 times unsigned 0xFFFF_FFFF: upper half 1 (-1 if signed).
+    .{
+        .form = "QMPYXUL P,XT,loc",
+        .words = &.{ 0x5642, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0xFFFF_FFFF), .xt = 2 },
+        .expect = .{ .p = 1 },
+        .cycles = 1,
+    },
+    .{
+        .form = "IMPYAL P,XT,loc",
+        .words = &.{ 0x564C, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(3), .xt = 5, .acc = 10, .p = 7, .pm = 1 },
+        .expect = .{ .acc = 17, .p = 15 },
+        .cycles = 1,
+    },
+    .{
+        .form = "IMPYSL P,XT,loc",
+        .words = &.{ 0x5643, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(3), .xt = 5, .acc = 10, .p = 7, .pm = 1 },
+        .expect = .{ .acc = 3, .p = 15, .c = true },
+        .cycles = 1,
+    },
+    // 16 x 16 multiplications by an immediate (`@AL` = 3).
+    .{
+        .form = "MPY ACC,loc,#imm",
+        .words = &.{ 0x34A9, 0xFFFE },
+        .init = .{ .acc = 3 },
+        .expect = .{ .acc = 0xFFFF_FFFA, .xt = 0x0003_0000, .n = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MPY P,loc,#imm",
+        .words = &.{ 0x8CA9, 0x0004 },
+        .init = .{ .acc = 3, .xt = 0 },
+        .expect = .{ .p = 12, .xt = 0 },
+        .cycles = 1,
+    },
+    .{
+        .form = "MPYA P,loc,#imm",
+        .words = &.{ 0x15A9, 0x0002 },
+        .init = .{ .acc = 3, .p = 10, .pm = 1 },
+        .expect = .{ .acc = 13, .xt = 0x0003_0000, .p = 6 },
+        .cycles = 1,
+    },
+    // Squares: data word -3.
+    .{
+        .form = "SQRA loc",
+        .words = &.{ 0x5615, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xFFFD }}, .acc = 10, .p = 4, .pm = 1 },
+        .expect = .{ .acc = 14, .xt = 0xFFFD_0000, .p = 9 },
+        .cycles = 1,
+    },
+    .{
+        .form = "SQRS loc",
+        .words = &.{ 0x5611, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xFFFD }}, .acc = 10, .p = 4, .pm = 1 },
+        .expect = .{ .acc = 6, .xt = 0xFFFD_0000, .p = 9 },
+        .cycles = 1,
+    },
+    // Status bits.
+    .{
+        .form = "SETC flags",
+        .words = &.{0x5626},
+        .init = .{ .xf = false },
+        .expect = .{ .xf = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "SETC flags",
+        .words = &.{0x5612},
+        .init = .{ .cnf = false },
+        .expect = .{ .cnf = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "SETC flags",
+        .words = &.{0x561E},
+        .init = .{ .amode = false },
+        .expect = .{ .amode = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "CLRC flags",
+        .words = &.{0x561B},
+        .init = .{ .xf = true },
+        .expect = .{ .xf = false },
+        .cycles = 1,
+    },
+    .{
+        .form = "CLRC flags",
+        .words = &.{0x5637},
+        .init = .{ .cnf = true },
+        .expect = .{ .cnf = false },
+        .cycles = 1,
+    },
+    .{
+        .form = "CLRC flags",
+        .words = &.{0x5636},
+        .init = .{ .objmode = true },
+        .expect = .{ .objmode = false },
+        .cycles = 5,
+    },
+    .{
+        .form = "CLRC flags",
+        .words = &.{0x563F},
+        .init = .{ .m0m1map = true },
+        .expect = .{ .m0m1map = false },
+        .cycles = 5,
+    },
+    .{
+        .form = "CLRC flags",
+        .words = &.{0x565C},
+        .init = .{ .ovc = 5 },
+        .expect = .{ .ovc = 0 },
+        .cycles = 1,
+    },
+    // Program flow: BAR taken (EQ) and not taken (NEQ) on AR1, AR2.
+    .{
+        .form = "BAR addr,ARn,ARn,COND",
+        .words = &.{ 0x8F8A, 0x0010 },
+        .init = .{ .xar = .{ null, 5, 5, null, null, null, null, null } },
+        .expect = .{ .pc = 0x8010 },
+        .cycles = 4,
+    },
+    .{
+        .form = "BAR addr,ARn,ARn,COND",
+        .words = &.{ 0x8FCA, 0x0010 },
+        .init = .{ .xar = .{ null, 5, 5, null, null, null, null, null } },
+        .expect = .{ .pc = 0x8002 },
+        .cycles = 2,
+    },
+    // LC pushes the return address, low word first; LRET/LRETE pop it.
+    .{
+        .form = "LC addr",
+        .words = &.{ 0x0080, 0x9000 },
+        .init = .{ .sp = 0x400 },
+        .expect = .{ .pc = 0x9000, .sp = 0x402, .mem = &.{ .{ .addr = 0x400, .value = 0x8002 }, .{ .addr = 0x401, .value = 0 } } },
+        .cycles = 4,
+    },
+    .{
+        .form = "LC loc",
+        .words = &.{0x7604},
+        .init = .{ .sp = 0x400, .xar = xars(7, 0x9000) },
+        .expect = .{ .pc = 0x9000, .sp = 0x402, .mem = &.{ .{ .addr = 0x400, .value = 0x8001 }, .{ .addr = 0x401, .value = 0 } } },
+        .cycles = 4,
+    },
+    .{
+        .form = "LRET",
+        .words = &.{0x7614},
+        .init = .{ .sp = 0x402, .mem = &.{ .{ .addr = 0x400, .value = 0x9000 }, .{ .addr = 0x401, .value = 0 } } },
+        .expect = .{ .pc = 0x9000, .sp = 0x400 },
+        .cycles = 8,
+    },
+    .{
+        .form = "LRETE",
+        .words = &.{0x7610},
+        .init = .{ .sp = 0x402, .intm = true, .mem = &.{ .{ .addr = 0x400, .value = 0x9000 }, .{ .addr = 0x401, .value = 0 } } },
+        .expect = .{ .pc = 0x9000, .sp = 0x400, .intm = false },
+        .cycles = 8,
+    },
+    // INTR EMUINT: vector 17, read from 0x22 with VMAP = 0.
+    .{
+        .form = "INTR EMU",
+        .words = &.{0x761C},
+        .init = .{ .vmap = false, .mem = &.{ .{ .addr = 0x22, .value = 0x9000 }, .{ .addr = 0x23, .value = 0 } } },
+        .expect = .{ .pc = 0x9000, .intm = true },
+        .cycles = 8,
+    },
+    // Emulation and bus-only instructions.
+    .{
+        .form = "ESTOP1",
+        .words = &.{0x7624},
+        .expect = .{ .pc = 0x8001 },
+        .cycles = 1,
+        .breakpoint = true,
+    },
+    .{
+        .form = "IACK #imm",
+        .words = &.{ 0x763F, 0x1234 },
+        .expect = .{ .pc = 0x8002 },
+        .cycles = 1,
+    },
+    // CPU core reset: registers to their reset state, PC to the entry point.
+    .{
+        .form = "RESET",
+        .words = &.{0x761E},
+        .init = .{ .acc = 5, .sp = 0x500 },
+        .expect = .{ .acc = 0, .sp = 0x400, .pc = 0x8000 },
     },
 };

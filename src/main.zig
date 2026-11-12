@@ -5,7 +5,7 @@
 //! prints its sections and global symbols, then runs it from its entry point
 //! (the device's flash entry for flash images, as after a device reset, or the
 //! image's own entry point, as after a debugger load or a bootloader jump) until a cycle budget or emulated time limit
-//! is spent, an `ESTOP0` is hit, optionally a given symbol is reached, or Ctrl-C
+//! is spent, an `ESTOP0`/`ESTOP1` is hit, optionally a given symbol is reached, or Ctrl-C
 //! is pressed (exports are then finalized). Device resets (watchdog, simulated
 //! resets) restart execution from that entry point without stopping the run.
 //! GPIO pin changes can be printed as they happen, with their cycle count and

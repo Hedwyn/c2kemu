@@ -21,7 +21,7 @@ const Address = @import("memory.zig").Address;
 /// Values of `cpu.stop_reason`.
 pub const StopReason = enum(u3) {
     running = 0,
-    /// ESTOP0 software breakpoint.
+    /// ESTOP0 / ESTOP1 software breakpoint.
     software_breakpoint = 1,
     cycle_budget = 2,
     /// Execution reached the requested stop address.
