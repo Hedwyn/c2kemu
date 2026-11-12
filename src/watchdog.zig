@@ -16,9 +16,14 @@
 //! wrong WDCHK bits while enabled. The first service after a reset is not
 //! window-checked (WDWCR.FIRSTKEY), which lets firmware configure the window
 //! then service before enabling. A trip requests a watchdog reset (WDRS) from
-//! the reset controller, or raises the watchdog interrupt flag when
-//! SCSR.WDENINT selects interrupt mode. The reset is immediate, the 512 OSCCLK
-//! cycles reset pulse is not emulated. WDOVERRIDE is storage only.
+//! the reset controller; the reset is immediate, the 512 OSCCLK cycles reset
+//! pulse is not emulated.
+//!
+//! With SCSR.WDENINT set, a trip pulses WDINTn low for 512 OSCCLK cycles instead
+//! (SCSR.WDINTS reads 0 meanwhile) and interrupts through the PIE (WAKE, channel
+//! 1.8) at the start of the pulse. Trips during the pulse are absorbed by it.
+//! Clearing WDENINT while the pulse is active resets the device, as the TRM
+//! warns. WDOVERRIDE is storage only.
 //!
 //! The register table differs between devices (`Variant`): SYNCBUSYWD only
 //! exists on some.
@@ -33,6 +38,7 @@ const memory = @import("memory.zig");
 const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
 const reset_mod = @import("reset.zig");
+const pie = @import("pie.zig");
 
 pub const base: memory.Address = 0x007000;
 pub const frame_words = 0x2C;
@@ -44,6 +50,10 @@ pub const wdcr_wdchk_valid = 0x28;
 pub const wdcr_wddis = 0x40;
 pub const wdcr_wdpreclkdiv = 0xF00;
 pub const scsr_wdenint = 0x2;
+/// WDINTn level: 0 while the interrupt pulse is active.
+pub const scsr_wdints = 0x4;
+/// Length of the WDINTn pulse, in OSCCLK cycles.
+pub const interrupt_pulse_oscclk = 512;
 pub const wdwcr_min = 0xFF;
 pub const wdwcr_firstkey = 0x100;
 pub const wdkey_enable = 0x55;
@@ -79,17 +89,19 @@ pub const Watchdog = struct {
     /// Receives watchdog reset requests. Without it, trips are ignored and the
     /// counter wraps around.
     reset_controller: ?*reset_mod.Controller = null,
-    /// Watchdog interrupt (WDINT) raised by a trip in interrupt mode, to be
-    /// taken by the PIE once modelled. Cleared by a device reset.
-    interrupt_pending: bool = false,
+    /// Interrupt output (WDINT, PIE WAKE channel), null when not wired.
+    interrupt: ?pie.Line = null,
+    /// CPU cycles left of the active WDINTn pulse, 0 when inactive.
+    pulse_left: u64 = 0,
     /// Bus counter changes are published on, and the `WDCNTR` signal.
     trace: ?*trace.Bus = null,
     counter_signal: trace.SignalId = 0,
 
     pub const Regs = mmio.LayoutRegisterFile(Layout, .{
         .f28p65x = &.{
-            // WDOVERRIDE (bit 0) set at reset, cleared by writing 1. WDINTS read-only.
-            .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
+            // WDOVERRIDE (bit 0) set at reset, cleared by writing 1. WDINTS read-only,
+            // 1 while WDINTn is inactive.
+            .{ .name = "SCSR", .offset = 0x22, .reset = 0x5, .w1c = 0x1, .read_only = scsr_wdints },
             .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
             .{ .name = "WDKEY", .offset = 0x25 },
             .{ .name = "SYNCBUSYWD", .offset = 0x28, .read_only = 0xFFFF },
@@ -99,7 +111,7 @@ pub const Watchdog = struct {
             .{ .name = "WDWCR", .offset = 0x2A, .read_only = 0x100 },
         },
         .f28004x = &.{
-            .{ .name = "SCSR", .offset = 0x22, .reset = 0x1, .w1c = 0x1, .read_only = 0x4 },
+            .{ .name = "SCSR", .offset = 0x22, .reset = 0x5, .w1c = 0x1, .read_only = scsr_wdints },
             .{ .name = "WDCNTR", .offset = 0x23, .read_only = 0xFFFF },
             .{ .name = "WDKEY", .offset = 0x25 },
             .{ .name = "WDCR", .offset = 0x29, .write_only = wdcr_wdchk },
@@ -145,6 +157,15 @@ pub const Watchdog = struct {
             if (was_enabled and value & wdcr_wdchk != wdcr_wdchk_valid) self.trip();
             return;
         }
+        if (offset == Regs.offsetOf("SCSR")) {
+            self.regs.write(offset, value, width);
+            // Leaving interrupt mode with WDINTn active resets the device.
+            if (self.pulse_left != 0 and value & scsr_wdenint == 0) {
+                self.endPulse();
+                if (self.reset_controller) |ctl| ctl.requestReset(.wdrs);
+            }
+            return;
+        }
         self.regs.write(offset, value, width);
         if (offset != Regs.offsetOf("WDKEY")) return;
         switch (value & 0xFF) {
@@ -167,16 +188,29 @@ pub const Watchdog = struct {
         self.setCounter(0);
     }
 
-    /// Watchdog output: reset request, or interrupt when SCSR.WDENINT is set.
+    /// Watchdog output: reset request, or WDINTn pulse when SCSR.WDENINT is set.
     fn trip(self: *Watchdog) void {
         if (self.regs.get("SCSR") & scsr_wdenint != 0) {
-            self.interrupt_pending = true;
+            if (self.pulse_left != 0) return;
+            const oscclk = self.clocks.oscclkHz();
+            const sysclk = @max(self.clocks.sysclk_hz, 1);
+            self.pulse_left = @max(1, std.math.divCeil(u64, interrupt_pulse_oscclk * sysclk, oscclk) catch unreachable);
+            self.regs.set("SCSR", self.regs.get("SCSR") & ~@as(u32, scsr_wdints));
+            if (self.interrupt) |line| line.raise();
         } else if (self.reset_controller) |ctl| {
             ctl.requestReset(.wdrs);
         }
     }
 
+    fn endPulse(self: *Watchdog) void {
+        self.pulse_left = 0;
+        self.regs.set("SCSR", self.regs.get("SCSR") | scsr_wdints);
+    }
+
     pub fn tick(self: *Watchdog, cycles: u64) void {
+        if (self.pulse_left != 0) {
+            if (cycles >= self.pulse_left) self.endPulse() else self.pulse_left -= cycles;
+        }
         if (!self.enabled()) return;
         const sysclk = self.clocks.sysclk_hz;
         if (sysclk == 0) return;
@@ -191,21 +225,23 @@ pub const Watchdog = struct {
     }
 
     /// Device reset hook: registers back to reset values (watchdog enabled, no
-    /// window), counter and interrupt cleared.
+    /// window), counter cleared, WDINTn inactive.
     pub fn reset(self: *Watchdog, kind: mmio.ResetKind) void {
         _ = kind;
         self.setCounter(0);
         self.regs = .init(self.variant.layout);
         self.phase = 0;
         self.key_armed = false;
-        self.interrupt_pending = false;
+        self.pulse_left = 0;
     }
 
+    /// Cycles until the next count or the end of the WDINTn pulse.
     pub fn cyclesUntilChange(self: *const Watchdog) u64 {
+        const pulse_end = if (self.pulse_left != 0) self.pulse_left else std.math.maxInt(u64);
         const sysclk = self.clocks.sysclk_hz;
-        if (!self.enabled() or sysclk == 0) return std.math.maxInt(u64);
+        if (!self.enabled() or sysclk == 0) return pulse_end;
         const period = sysclk << self.dividerLog2();
-        return std.math.divCeil(u64, period - self.phase, clk.intosc1_hz) catch unreachable;
+        return @min(pulse_end, std.math.divCeil(u64, period - self.phase, clk.intosc1_hz) catch unreachable);
     }
 
     pub fn enabled(self: *const Watchdog) bool {
@@ -324,9 +360,42 @@ test "counter overflow requests a watchdog reset unless WDENINT is set" {
     wd.tick(256 * 128);
     try testing.expectEqual(0, wd.regs.get("WDCNTR"));
     try testing.expectEqual(null, ctl.request);
-    try testing.expect(wd.interrupt_pending);
+    try testing.expect(wd.pulse_left != 0);
     wd.reset(.warm);
-    try testing.expect(!wd.interrupt_pending);
+    try testing.expectEqual(0, wd.pulse_left);
+}
+
+test "interrupt mode: WDINTn pulse of 512 OSCCLK cycles, PIE raised at its start" {
+    // SYSCLK = INTOSC2 / 4 = OSCCLK / 4: 128 CPU cycles per pulse.
+    const clocks: clk.Clocks = .{};
+    var ctl: reset_mod.Controller = .{};
+    var p: pie.Pie = .{};
+    p.channel_enables[0] = 1 << 7;
+    var wd: Watchdog = .{
+        .clocks = &clocks,
+        .reset_controller = &ctl,
+        .interrupt = .ofRoute(&p, .{ .source = .wake, .group = 1, .channel = 8 }),
+    };
+    const scsr = Watchdog.Regs.offsetOf("SCSR");
+    try testing.expectEqual(scsr_wdints, wd.read(scsr, .w16) & scsr_wdints);
+    wd.write(scsr, scsr_wdenint, .w16);
+    wd.tick(256 * 128);
+    try testing.expectEqual(1, p.takeRequests());
+    try testing.expectEqual(1 << 7, p.flags[0]);
+    try testing.expectEqual(0, wd.read(scsr, .w16) & scsr_wdints);
+    try testing.expectEqual(128, wd.cyclesUntilChange());
+    wd.tick(127);
+    try testing.expectEqual(0, wd.read(scsr, .w16) & scsr_wdints);
+    wd.tick(1);
+    try testing.expectEqual(scsr_wdints, wd.read(scsr, .w16) & scsr_wdints);
+    try testing.expectEqual(null, ctl.request);
+    // Counter wrapped: next trip one full count range later.
+    try testing.expectEqual(1, wd.regs.get("WDCNTR"));
+    wd.tick(255 * 128);
+    try testing.expect(wd.pulse_left != 0);
+    // Back to reset mode while WDINTn is active: device reset.
+    wd.write(scsr, 0, .w16);
+    try testing.expectEqual(.wdrs, ctl.request);
 }
 
 test "expiry time follows the predivider and prescaler" {

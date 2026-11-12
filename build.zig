@@ -80,6 +80,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("watchdog_reset_elf", .{
         .root_source_file = b.path("examples/watchdog_reset/watchdog_reset.out"),
     });
+    test_mod.addAnonymousImport("watchdog_isr_elf", .{
+        .root_source_file = b.path("examples/watchdog_isr/watchdog_isr.out"),
+    });
     test_mod.addAnonymousImport("timer_poll_elf", .{
         .root_source_file = b.path("examples/timer_poll/timer_poll.out"),
     });

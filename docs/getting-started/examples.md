@@ -12,6 +12,7 @@ a starting point for your own firmware.
 | [`timer_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
 | [`timer_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_isr) | Blink from a CPU Timer0 ISR, main loop in `IDLE` (F28P65x, F28004x) | interrupts, PIE, `IDLE` |
 | [`watchdog_reset`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
+| [`watchdog_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_isr) | Watchdog in interrupt mode, serviced from its ISR (F28P65x, F28004x) | watchdog interrupt |
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |

@@ -79,6 +79,7 @@ pub const Peripherals = struct {
             .{ .clocks = &self.clocks },
             .{ .clocks = &self.clocks, .clock_ctl = &self.timer2_clock_ctl },
         };
+        self.watchdog.interrupt = pie.lineOf(&self.pie, set.pie_routes, .wake);
         // TINT1 and TINT2 bypass the PIE groups (INT13, INT14) on every device.
         self.cpu_timers[0].interrupt = pie.lineOf(&self.pie, set.pie_routes, .timer0);
         self.cpu_timers[1].interrupt = .ofCpu(&self.pie, .int13);
@@ -652,6 +653,57 @@ test "timer_isr: Timer 0 ISR toggles GPIO12 every period, same timing with and w
     try t.expectEqual(20_000_000, idle.toggles[1] - idle.toggles[0]);
     // A spinning loop delays the entry by at most its longest instruction.
     for (idle.toggles, spin.toggles) |a, b| try t.expect(@max(a, b) - @min(a, b) <= 8);
+}
+
+test "watchdog_isr: watchdog timeouts interrupt through PIE 1.8, no reset" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("watchdog_isr_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = test_device.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [16]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "GPIO12", "cpu.int_vector", "cpu.reset" } });
+    try bus.begin(arena);
+
+    // Board_initLed, then 3 toggles from the ISR.
+    var toggles: [4]u64 = undefined;
+    var count: usize = 0;
+    while (count < toggles.len) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 1_000_000));
+        try t.expect(cpu.cycles < 100_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == cpu.int_vector_signal) {
+                try t.expectEqual(1, event.value);
+            } else {
+                try t.expectEqual(periph.gpio.pinSignal(12).?, event.signal);
+                toggles[count] = event.cycle;
+                count += 1;
+            }
+        }
+    }
+    // WDCLK = INTOSC1 / 4096: 256 counts of 81,920 cycles at 200 MHz. The ISR
+    // services the counter at the start of a count, the period stays 256 counts.
+    for (toggles[2..], toggles[1..3]) |toggle, previous| try t.expectEqual(256 * 81_920, toggle - previous);
+    try t.expectEqual(3, try mem.read32(@intCast(elf.findSymbol("wd_interrupt_count").?.value)));
+    try t.expectEqual(null, periph.reset_controller.request);
 }
 
 test "reduced set: absent modules are not attached, have no instance and no signal" {
