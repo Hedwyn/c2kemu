@@ -2445,6 +2445,45 @@ pub const Cpu = struct {
                 // With a 16-bit shift, a carry sets C but no carry leaves it unchanged.
                 if (i.shift == 16) self.st0.c = self.st0.c or c;
             },
+            .sub_acc_loc16_shift => {
+                const x = self.extend16(try self.readLoc16As(class, i.loc)) << i.shift;
+                const c = self.st0.c;
+                self.acc = self.addSub32(self.acc, x, 0, true);
+                // With a 16-bit shift, a borrow clears C but no borrow leaves it unchanged.
+                if (i.shift == 16) self.st0.c = self.st0.c and c;
+            },
+            .or_acc_imm16_shift => {
+                self.acc |= i.imm << i.shift;
+                self.setNz32(self.acc);
+            },
+            .mpyb_acc_t_imm8 => {
+                self.acc = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * @as(i32, @intCast(i.imm)));
+                self.setNz32(self.acc);
+            },
+            .mpyxu_acc_t_loc16 => {
+                self.acc = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * @as(i32, try self.readLoc16As(class, i.loc)));
+                self.setNz32(self.acc);
+            },
+            .mpyxu_p_t_loc16 => self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * @as(i32, try self.readLoc16As(class, i.loc))),
+            .mpy_p_t_loc16 => {
+                const x: i16 = @bitCast(try self.readLoc16As(class, i.loc));
+                self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * x);
+            },
+            .mpya_p_t_loc16 => {
+                const x: i16 = @bitCast(try self.readLoc16As(class, i.loc));
+                self.acc = self.addSub32(self.acc, self.productShifted(), 0, false);
+                self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * x);
+            },
+            .mov_arn_loc16 => self.setAr(i.reg, try self.readLoc16As(class, i.loc)),
+            .mov_loc16_ax_cond => {
+                // The addressing mode is applied whether the condition holds or not.
+                const op = try self.resolveAs(class, i.loc, .w16);
+                if (self.condition(i.cond)) try self.store16(op, self.getAx(i.reg));
+            },
+            .subr_loc16_ax => {
+                const op = try self.resolveAs(class, i.loc, .w16);
+                try self.write16(op, self.addSub16(self.getAx(i.reg), try self.read16(op), true));
+            },
             .and_acc_loc16 => {
                 self.acc &= try self.readLoc16As(class, i.loc);
                 self.setNz32(self.acc);

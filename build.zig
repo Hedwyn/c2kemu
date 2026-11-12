@@ -99,6 +99,12 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("rts_math_f28004x_elf", .{
         .root_source_file = b.path("examples/rts_math/f28004x/rts_math.out"),
     });
+    test_mod.addAnonymousImport("int_math_elf", .{
+        .root_source_file = b.path("examples/int_math/int_math.out"),
+    });
+    test_mod.addAnonymousImport("int_math_f28004x_elf", .{
+        .root_source_file = b.path("examples/int_math/f28004x/int_math.out"),
+    });
     test_mod.addAnonymousImport("flash_program_elf", .{
         .root_source_file = b.path("examples/flash_program/flash_program.out"),
     });

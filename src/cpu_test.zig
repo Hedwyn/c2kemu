@@ -324,6 +324,128 @@ fn expectRtsMathResults(image: []const u8, device: *const @import("device/root.z
     try t.expectEqual(0, failures);
 }
 
+/// Host computation of the `int_math` results block (layout in its `main.c`):
+/// `value[10]` (32-bit), `forms[48]` (16-bit words written by `forms.asm`),
+/// checksum, done.
+fn intMathExpected() [70]u16 {
+    const in = [8]i16{ -3000, 7, -32767, 1234, 0x7FFF, 3, 0xFF, 200 };
+    const x = [6]i32{ 120, -45, 3001, -32768, 77, 9 };
+    const c = [6]i32{ -7, 300, 12, 2, -1000, 32767 };
+    const l: u32 = 0x0012_3456;
+    const u: u16 = 0xBEEF;
+    const v: u16 = 0x1234;
+    const w32 = struct {
+        fn of(value: i64) u32 {
+            return @truncate(@as(u64, @bitCast(value)));
+        }
+    }.of;
+
+    var mac: i32 = 0;
+    for (x, c) |xi, ci| mac += xi * ci;
+    const values = [10]u32{
+        l -% 7,
+        w32(@as(i64, x[2]) * 100),
+        w32(@as(i64, x[1]) * u),
+        v, // v < u: stored
+        @bitCast(mac),
+        l | 0x0006_8000,
+        (l & 0xFFFF_0000) | u,
+        v -% u,
+        @intCast(@abs(x[1] - x[2])),
+        0x7FFF, // 32767 + 120 saturated
+    };
+
+    const a: i64 = in[0];
+    const t_times_pl = w32(a * 0x8001);
+    // Status words: OVC (15:10), V (0x40), N (0x20), Z (0x10), C (0x08).
+    var forms: [48]u16 = @splat(0);
+    const words32 = [_]struct { usize, u32 }{
+        .{ 0, 0x002A_0000 | @as(u32, @as(u16, @bitCast(in[0]))) },
+        .{ 2, 0x0015_0000 | 7 },
+        .{ 4, w32((0x10 << 15) - a - (7 << 3)) },
+        .{ 6, w32((0x10 << 15) - a - (7 << 3) - (1234 << 16)) },
+        .{ 8, 0x0020 }, // borrow with << 16: C cleared, N
+        .{ 10, (0x7000 << 15) - (7 << 16) },
+        .{ 12, 0x0000 }, // no borrow with << 16: C left clear
+        .{ 14, 0x8000_0000 - 7 },
+        .{ 16, 0xFC48 }, // overflow: OVC = -1, V, C
+        .{ 18, 0x8000_0000 }, // saturated
+        .{ 20, w32(-(a + 7 - 32767 + 1234)) },
+        .{ 22, 0x0006_8000 | 0x1234 | 1 },
+        .{ 24, 0x8006_9235 },
+        .{ 26, w32(a * 1234) },
+        .{ 28, w32(a * 200) },
+        .{ 30, t_times_pl },
+        .{ 32, t_times_pl },
+        .{ 36, (7 << 16) | (t_times_pl & 0xFFFF) },
+        .{ 42, 0x04D2_0000 | (0x7FFF + 7 + 0xFF) },
+    };
+    for (words32) |entry| {
+        forms[entry[0]] = @truncate(entry[1]);
+        forms[entry[0] + 1] = @truncate(entry[1] >> 16);
+    }
+    forms[34] = 7; // MOV loc16,AL,LO taken
+    forms[35] = 0; // MOV loc16,AL,HI not taken
+    forms[38] = 1234 - 7;
+    forms[39] = 0x7FFF; // 0x8001 - 2
+    forms[40] = 0x8001; // MOV loc16,AL,OV taken, clears V
+    forms[41] = 0; // then not taken
+    forms[44] = 1234 + 7;
+    forms[45] = 6; // 0xFFFF + 7
+    forms[46] = 7; // MOV loc16,AL,HIS on the carry
+
+    var block: [70]u16 = undefined;
+    var sum: u32 = 0;
+    for (values, 0..) |value, k| {
+        block[2 * k] = @truncate(value);
+        block[2 * k + 1] = @truncate(value >> 16);
+        sum = std.math.rotl(u32, sum, 5) ^ value;
+    }
+    for (forms, 0..) |word, k| {
+        block[20 + k] = word;
+        sum = std.math.rotl(u32, sum, 5) ^ word;
+    }
+    block[68] = @truncate(sum);
+    block[69] = @truncate(sum >> 16);
+    return block;
+}
+
+test "int_math results match the host computations" {
+    const devices = @import("device/root.zig");
+    try expectIntMathResults(@embedFile("int_math_elf"), &devices.f28p65x);
+    try expectIntMathResults(@embedFile("int_math_f28004x_elf"), &devices.f280049);
+}
+
+fn expectIntMathResults(image: []const u8, device: *const @import("device/root.zig").Device) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, image);
+    var mem = try Memory.init(arena, device.regions);
+    var periph: peripherals.Peripherals = .{};
+    try periph.attach(&mem, arena, &device.peripherals);
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var time: @import("timebase.zig").TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
+    const results: Address = @intCast(elf.findSymbol("int_results").?.value);
+    while (try mem.read32(results + 70) != 1) {
+        try t.expect(cpu.cycles < 20_000_000);
+        try t.expectEqual(.none, try cpu.step());
+    }
+
+    var failures: usize = 0;
+    for (intMathExpected(), 0..) |want, k| {
+        const actual = try mem.read16(@intCast(results + k));
+        if (actual != want) {
+            std.debug.print("int_math word {d}: 0x{x:0>4}, expected 0x{x:0>4}\n", .{ k, actual, want });
+            failures += 1;
+        }
+    }
+    try t.expectEqual(0, failures);
+}
+
 // ACC arithmetic.
 
 test "code rewritten at the same address runs the new instruction" {
@@ -2419,6 +2541,224 @@ test "ADD ACC,loc16{<<16,<<s} / AND ACC,loc16" {
     try t.expectEqual(0x0002_0013, b.cpu.acc);
     try b.exec(1, 1);
     try t.expectEqual(2, b.cpu.acc);
+}
+
+test "SUB ACC,loc16{<<16,<<s}: C, V, OVC, saturation" {
+    // SUB ACC,@AR4 ; SUB ACC,@AR4<<16 ; SUB ACC,@AR4<<3 ; SUB ACC,@AR4<<16
+    var b = try Bench.init(&.{ 0xAEA4, 0x04A4, 0x5600, 0x03A4, 0x04A4 });
+    defer b.deinit();
+    b.cpu.acc = 1;
+    b.cpu.xar[4] = 2;
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFF_FFFF, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+    try b.expectNz(true, false);
+    // No borrow: C left clear by the 16-bit shift form.
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFD_FFFF, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+    try b.exec(1, 2);
+    try t.expectEqual(0xFFFD_FFEF, b.cpu.acc);
+    try t.expect(b.cpu.st0.c);
+    // Borrow: cleared by the 16-bit shift form.
+    b.cpu.acc = 0x0001_0000;
+    b.cpu.xar[4] = 3;
+    try b.exec(1, 1);
+    try t.expectEqual(0xFFFE_0000, b.cpu.acc);
+    try t.expect(!b.cpu.st0.c);
+    try t.expect(!b.cpu.st0.v);
+}
+
+test "SUB ACC,loc16 overflow: OVC counts, OVM saturates, SXM sign-extends" {
+    // SUB ACC,@AR4 ; SUB ACC,@AR4
+    var b = try Bench.init(&.{ 0xAEA4, 0xAEA4 });
+    defer b.deinit();
+    b.cpu.st0.sxm = true;
+    b.cpu.acc = 0x8000_0000;
+    b.cpu.xar[4] = 1;
+    try b.exec(1, 1);
+    try t.expectEqual(0x7FFF_FFFF, b.cpu.acc);
+    try t.expect(b.cpu.st0.v);
+    try t.expectEqual(-1, b.cpu.st0.ovc);
+    // -1 sign-extended: 0x7FFF_FFFF + 1 overflows, saturated with OVM.
+    b.cpu.st0.ovm = true;
+    b.cpu.xar[4] = 0xFFFF;
+    try b.exec(1, 1);
+    try t.expectEqual(0x7FFF_FFFF, b.cpu.acc);
+    try t.expectEqual(-1, b.cpu.st0.ovc);
+}
+
+test "RPT || SUB ACC,loc16" {
+    // RPT #2 || SUB ACC,*XAR4++
+    var b = try Bench.init(&.{ 0xF602, 0xAE84 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    try b.wr(data, 1);
+    try b.wr(data + 1, 2);
+    try b.wr(data + 2, 3);
+    b.cpu.acc = 10;
+    try b.exec(1, 1);
+    try b.exec(3, 1);
+    try t.expectEqual(4, b.cpu.acc);
+    try t.expectEqual(data + 3, b.cpu.xar[4]);
+}
+
+test "OR ACC,#16bit<<#0..16" {
+    // OR ACC,#0xd<<15 ; OR ACC,#0x8000<<16 ; OR ACC,#0
+    var b = try Bench.init(&.{ 0x3E1F, 0x000D, 0x564A, 0x8000, 0x3E10, 0x0000 });
+    defer b.deinit();
+    b.cpu.acc = 1;
+    try b.exec(1, 2);
+    try t.expectEqual(0x0006_8001, b.cpu.acc);
+    try b.expectNz(false, false);
+    try b.exec(1, 2);
+    try t.expectEqual(0x8006_8001, b.cpu.acc);
+    try b.expectNz(true, false);
+    b.cpu.acc = 0;
+    try b.exec(1, 2);
+    try b.expectNz(false, true);
+}
+
+test "MPY P,T,loc16 / MPYB ACC,T,#8bit / MPYXU ACC,T,loc16 / MPYXU P,T,loc16" {
+    // MPY P,T,@AR4 ; MPYB ACC,T,#200 ; MPYXU ACC,T,@PL ; MPYXU P,T,@AR5 ; MPYB ACC,T,#0
+    var b = try Bench.init(&.{ 0x33A4, 0x35C8, 0x30AB, 0x32A5, 0x3500 });
+    defer b.deinit();
+    b.cpu.xt = @as(u32, 0xFFFD) << 16; // T = -3
+    b.cpu.xar[4] = 0xFFF9; // -7
+    try b.exec(1, 1);
+    try t.expectEqual(21, b.cpu.p);
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -600))), b.cpu.acc);
+    try b.expectNz(true, false);
+    // PL = 21, unsigned.
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -63))), b.cpu.acc);
+    // AR5 = 0xFFFF taken as 65535.
+    b.cpu.xar[5] = 0xFFFF;
+    try b.exec(1, 1);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -3 * 65535))), b.cpu.p);
+    try b.exec(1, 1);
+    try t.expectEqual(0, b.cpu.acc);
+    try b.expectNz(false, true);
+}
+
+test "MPYA P,T,loc16: product shift, RPT multiply-accumulate" {
+    // MPYA P,T,@AR4 ; RPT #2 || MPYA P,T,*XAR5++
+    var b = try Bench.init(&.{ 0x17A4, 0xF602, 0x1785 });
+    defer b.deinit();
+    b.cpu.st0.pm = 1; // no shift
+    b.cpu.xt = @as(u32, 0xFFFD) << 16; // T = -3
+    b.cpu.acc = 10;
+    b.cpu.p = 5;
+    b.cpu.xar[4] = 7;
+    try b.exec(1, 1);
+    try t.expectEqual(15, b.cpu.acc);
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -21))), b.cpu.p);
+    b.cpu.xar[5] = data;
+    try b.wr(data, 1);
+    try b.wr(data + 1, 2);
+    try b.wr(data + 2, 0xFFFF);
+    try b.exec(1, 1);
+    try b.exec(3, 1);
+    // ACC accumulates the previous products: 15 - 21 - 3 - 6, P = -3 * -1.
+    try t.expectEqual(@as(u32, @bitCast(@as(i32, -15))), b.cpu.acc);
+    try t.expectEqual(3, b.cpu.p);
+    try b.expectNz(true, false);
+    // PM = 0: P added shifted left by one.
+    b.cpu.st0.pm = 0;
+    b.cpu.pc = code_base;
+    b.cpu.acc = 0;
+    try b.exec(1, 1);
+    try t.expectEqual(6, b.cpu.acc);
+}
+
+test "MOV AR6/7,loc16" {
+    // MOV AR6,@AL ; MOV AR7,*+XAR4[3]
+    var b = try Bench.init(&.{ 0x5EA9, 0x5FDC });
+    defer b.deinit();
+    b.cpu.acc = 0x0000_8001;
+    b.cpu.xar[6] = 0x0012_3456;
+    b.cpu.xar[7] = 0x0034_0000;
+    b.cpu.xar[4] = data;
+    try b.wr(data + 3, 0xBEEF);
+    b.cpu.st0.z = true;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0012_8001, b.cpu.xar[6]);
+    try b.exec(1, 1);
+    try t.expectEqual(0x0034_BEEF, b.cpu.xar[7]);
+    // Flags untouched.
+    try b.expectNz(false, true);
+}
+
+test "MOV loc16,AX,COND" {
+    // MOV @AR6,AL,LO ; MOV *XAR2++,AL,EQ ; MOV @AL,AH,OV ; MOV @PH,AL,LO
+    var b = try Bench.init(&.{ 0x562A, 0x08A6, 0x562A, 0x0182, 0x562B, 0x0BA9, 0x562A, 0x08AA });
+    defer b.deinit();
+    b.cpu.acc = 0x0000_1234;
+    b.cpu.st0.c = false;
+    try b.exec(1, 2);
+    try t.expectEqual(0x1234, @as(u16, @truncate(b.cpu.xar[6])));
+    // Condition false: no store, the post-increment still happens.
+    b.cpu.xar[2] = data;
+    b.cpu.st0.z = false;
+    try b.exec(1, 2);
+    try t.expectEqual(0, try b.rd(data));
+    try t.expectEqual(data + 1, b.cpu.xar[2]);
+    // To AL: N and Z from the moved value; testing V clears it.
+    b.cpu.acc = 0x8000_0001;
+    b.cpu.st0.v = true;
+    try b.exec(1, 2);
+    try t.expectEqual(0x8000_8000, b.cpu.acc);
+    try b.expectNz(true, false);
+    try t.expect(!b.cpu.st0.v);
+    b.cpu.st0.c = true;
+    b.cpu.p = 0x1111_2222;
+    try b.exec(1, 2);
+    try t.expectEqual(0x1111_2222, b.cpu.p);
+}
+
+test "SUBR loc16,AX" {
+    // SUBR @AR6,AH ; SUBR @T,AL ; SUBR *+XAR4[1],AL
+    var b = try Bench.init(&.{ 0xEBA6, 0xEAAC, 0xEACC });
+    defer b.deinit();
+    b.cpu.acc = 0x0005_8000;
+    b.cpu.xar[6] = 0x0001_0007;
+    try b.exec(1, 1);
+    try t.expectEqual(0x0001_FFFE, b.cpu.xar[6]);
+    try t.expect(!b.cpu.st0.c);
+    try b.expectNz(true, false);
+    // 0x8000 - 1 overflows: V set.
+    b.cpu.xt = 1 << 16;
+    try b.exec(1, 1);
+    try t.expectEqual(0x7FFF, b.cpu.t());
+    try t.expect(b.cpu.st0.v and b.cpu.st0.c);
+    try b.expectNz(false, false);
+    b.cpu.xar[4] = data;
+    try b.wr(data + 1, 0x8000);
+    try b.exec(1, 1);
+    try t.expectEqual(0, try b.rd(data + 1));
+    try b.expectNz(false, true);
+}
+
+test "ADD loc16,AX: PL, PH, ARn, T destinations" {
+    // ADD @PL,AL ; ADD @PL,AH ; ADD @AR1,AL
+    var b = try Bench.init(&.{ 0x72AB, 0x73AB, 0x72A1 });
+    defer b.deinit();
+    b.cpu.p = 0x1234_FFFF;
+    b.cpu.acc = 0x7FFF_0001;
+    try b.exec(1, 1);
+    // Carry out of PL does not reach PH.
+    try t.expectEqual(0x1234_0000, b.cpu.p);
+    try t.expect(b.cpu.st0.c);
+    try b.expectNz(false, true);
+    try b.exec(1, 1);
+    try t.expectEqual(0x1234_7FFF, b.cpu.p);
+    try t.expect(!b.cpu.st0.c and !b.cpu.st0.v);
+    b.cpu.xar[1] = 0xABCD_7FFF;
+    try b.exec(1, 1);
+    try t.expectEqual(0xABCD_8000, b.cpu.xar[1]);
+    try t.expect(b.cpu.st0.v);
+    try b.expectNz(true, false);
 }
 
 test "ASR AX,#imm / LSL, LSR AX,T / NOT AX / MIN, MAX AX,loc16" {

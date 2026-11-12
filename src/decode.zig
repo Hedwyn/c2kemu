@@ -69,6 +69,8 @@ pub const Op = enum {
     asrl_acc_t, // ASRL ACC,T
     movl_loc32_acc_cond, // MOVL loc32,ACC,COND
     add_acc_loc16_shift, // ADD ACC,loc16<<#0..16
+    sub_acc_loc16_shift, // SUB ACC,loc16<<#0..16
+    or_acc_imm16_shift, // OR ACC,#16bit<<#0..16
     and_acc_loc16, // AND ACC,loc16
 
     // ACC:P (64-bit).
@@ -128,6 +130,8 @@ pub const Op = enum {
     cmp_loc16_imm16s, // CMP loc16,#16bitSigned
     tbit_loc16_bit, // TBIT loc16,#bit
     mov_loc16_arn, // MOV loc16,ARn
+    mov_loc16_ax_cond, // MOV loc16,AX,COND
+    subr_loc16_ax, // SUBR loc16,AX
     movb_loc16_imm8_cond, // MOVB loc16,#8bit,COND
     mov_loc16_acc_shift, // MOV loc16,ACC<<#1..8
     movh_loc16_p, // MOVH loc16,P
@@ -154,6 +158,7 @@ pub const Op = enum {
     movb_xarn_imm8, // MOVB XARn,#8bit
     movb_arn_imm8, // MOVB AR6/7,#8bit
     movz_arn_loc16, // MOVZ ARn,loc16
+    mov_arn_loc16, // MOV AR6/7,loc16 (upper half of XARn kept)
     addb_xarn_imm7, // ADDB XARn,#7bit
     subb_xarn_imm7, // SUBB XARn,#7bit
 
@@ -176,6 +181,11 @@ pub const Op = enum {
     mpy_acc_t_loc16, // MPY ACC,T,loc16
     mpyb_p_t_imm8, // MPYB P,T,#8bit
     mpyu_p_t_loc16, // MPYU P,T,loc16
+    mpy_p_t_loc16, // MPY P,T,loc16
+    mpya_p_t_loc16, // MPYA P,T,loc16
+    mpyb_acc_t_imm8, // MPYB ACC,T,#8bit
+    mpyxu_acc_t_loc16, // MPYXU ACC,T,loc16
+    mpyxu_p_t_loc16, // MPYXU P,T,loc16
     impyl_acc_xt_loc32, // IMPYL ACC,XT,loc32
     impyl_p_xt_loc32, // IMPYL P,XT,loc32
     impyxul_p_xt_loc32, // IMPYXUL P,XT,loc32
@@ -504,6 +514,14 @@ pub const Op = enum {
             .dec_loc16 => "DEC",
             .cmp_loc16_imm16s => "CMP",
             .mpyu_p_t_loc16 => "MPYU",
+            .sub_acc_loc16_shift => "SUB",
+            .or_acc_imm16_shift => "OR",
+            .mov_loc16_ax_cond, .mov_arn_loc16 => "MOV",
+            .subr_loc16_ax => "SUBR",
+            .mpy_p_t_loc16 => "MPY",
+            .mpya_p_t_loc16 => "MPYA",
+            .mpyb_acc_t_imm8 => "MPYB",
+            .mpyxu_acc_t_loc16, .mpyxu_p_t_loc16 => "MPYXU",
             .push_st0, .push_st1, .push_ar1h_ar0h, .push_t_st0, .push_dp_st1, .push_arn_arm, .push_rb, .push_dp, .push_ifr, .push_dbgier => "PUSH",
             .pop_st0, .pop_st1, .pop_ar1h_ar0h, .pop_t_st0, .pop_dp_st1, .pop_arn_arm, .pop_rb, .pop_dp, .pop_ifr, .pop_dbgier => "POP",
             .mov_loc16_ier, .mov_ier_loc16 => "MOV",
@@ -539,6 +557,9 @@ pub const Op = enum {
             .subcul_acc_loc32,
             .or_acc_loc16,
             .xor_acc_loc16,
+            .add_acc_loc16_shift,
+            .sub_acc_loc16_shift,
+            .mpya_p_t_loc16,
             .rol_acc,
             .ror_acc,
             .mov_loc16_p,
@@ -604,6 +625,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x07 => .{ .op = .addl_acc_loc32, .loc = lo },
         0x08 => .{ .op = .add_loc16_imm16s, .size = 2, .loc = lo, .imm = w1 },
         0x09 => .{ .op = .addb_acc_imm8, .imm = lo },
+        0x04 => .{ .op = .sub_acc_loc16_shift, .loc = lo, .shift = 16 },
         0x05 => .{ .op = .add_acc_loc16_shift, .loc = lo, .shift = 16 },
         0x0A => .{ .op = .inc_loc16, .loc = lo },
         0x0B => .{ .op = .dec_loc16, .loc = lo },
@@ -613,6 +635,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x0F => .{ .op = .cmpl_acc_loc32, .loc = lo },
         0x12 => .{ .op = .mpy_acc_t_loc16, .loc = lo },
         0x16 => .{ .op = .movp_t_loc16, .loc = lo },
+        0x17 => .{ .op = .mpya_p_t_loc16, .loc = lo },
         0x18 => .{ .op = .and_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x19 => .{ .op = .subb_acc_imm8, .imm = lo },
         0x1A => .{ .op = .or_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
@@ -634,7 +657,11 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x2B => .{ .op = .mov_loc16_zero, .loc = lo },
         0x2D => .{ .op = .mov_t_loc16, .loc = lo },
         0x2F => .{ .op = .mov_ph_loc16, .loc = lo },
+        0x30 => .{ .op = .mpyxu_acc_t_loc16, .loc = lo },
         0x31 => .{ .op = .mpyb_p_t_imm8, .imm = lo },
+        0x32 => .{ .op = .mpyxu_p_t_loc16, .loc = lo },
+        0x33 => .{ .op = .mpy_p_t_loc16, .loc = lo },
+        0x35 => .{ .op = .mpyb_acc_t_imm8, .imm = lo },
         0x36 => .{ .op = .mpyu_acc_t_loc16, .loc = lo },
         0x37 => .{ .op = .mpyu_p_t_loc16, .loc = lo },
         0x38, 0x39 => .{ .op = .movb_ax_msb_loc16, .reg = a, .loc = lo },
@@ -642,6 +669,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x3C, 0x3D => .{ .op = .movb_loc16_ax_lsb, .reg = a, .loc = lo },
         0x3F => .{ .op = .mov_loc16_p, .loc = lo },
         0x3E => switch (lo) {
+            0x10...0x1F => .{ .op = .or_acc_imm16_shift, .size = 2, .shift = @truncate(lo & 0xF), .imm = w1 },
             0x60...0x67 => .{ .op = .lcr_xarn, .reg = @truncate(lo) },
             else => null,
         },
@@ -652,6 +680,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x56 => decode56(lo, w1),
         0x57 => .{ .op = .movh_loc16_p, .loc = lo },
         0x58...0x5D => .{ .op = .movz_arn_loc16, .reg = n, .loc = lo },
+        0x5E, 0x5F => .{ .op = .mov_arn_loc16, .reg = if (hi == 0x5E) 6 else 7, .loc = lo },
         0x60...0x6F => .{ .op = .sb_cond, .cond = @truncate(hi), .imm = lo },
         0x70, 0x71 => .{ .op = .xor_ax_loc16, .reg = a, .loc = lo },
         0x72, 0x73 => .{ .op = .add_loc16_ax, .reg = a, .loc = lo },
@@ -723,6 +752,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xA3 => .{ .op = .movl_p_loc32, .loc = lo },
         0xA9 => .{ .op = .movl_loc32_p, .loc = lo },
         0xAB => .{ .op = .movl_loc32_xt, .loc = lo },
+        0xAE => .{ .op = .sub_acc_loc16_shift, .loc = lo },
         0xAF => .{ .op = .or_acc_loc16, .loc = lo },
         0xB5 => if (lo & 0x80 == 0)
             .{ .op = .rptb_loc16, .size = 2, .loc = @truncate(w1), .imm = lo }
@@ -757,6 +787,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xD0...0xD5 => .{ .op = .movb_xarn_imm8, .reg = n, .imm = lo },
         0xD6, 0xD7 => .{ .op = .movb_arn_imm8, .reg = n, .imm = lo },
         0xD8...0xDF => .{ .op = if (lo & 0x80 == 0) .addb_xarn_imm7 else .subb_xarn_imm7, .reg = n, .imm = lo & 0x7F },
+        0xEA, 0xEB => .{ .op = .subr_loc16_ax, .reg = a, .loc = lo },
         0xEC => .{ .op = .sbf_cond, .cond = 0x1, .imm = lo }, // EQ
         0xED => .{ .op = .sbf_cond, .cond = 0x0, .imm = lo }, // NEQ
         0xEE => .{ .op = .sbf_cond, .cond = 0xD, .imm = lo }, // TC
@@ -852,6 +883,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
 fn decode56(lo: u8, w1: u16) ?Instruction {
     const loc: u8 = @truncate(w1);
     return switch (lo) {
+        // Second word 0000 SHFT LLLL LLLL.
+        0x00 => if (w1 >> 12 == 0) .{ .op = .sub_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) } else null,
         0x01 => .{ .op = .addl_loc32_acc, .size = 2, .loc = loc },
         0x02 => if (w1 >> 8 == 0) .{ .op = .mov_ovc_loc16, .size = 2, .loc = loc } else null,
         0x03 => .{ .op = .mov_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
@@ -864,6 +897,8 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x1F => .{ .op = .setc_objmode },
         0x22 => .{ .op = .lsrl_acc_t },
         0x2C => .{ .op = .asr64_t },
+        // Second word 0000 COND LLLL LLLL.
+        0x2A, 0x2B => if (w1 >> 12 == 0) .{ .op = .mov_loc16_ax_cond, .size = 2, .reg = @truncate(lo & 1), .loc = loc, .cond = @truncate(w1 >> 8) } else null,
         0x2D => .{ .op = .mov_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 },
         0x32 => .{ .op = .negtc_acc },
         0x33 => .{ .op = .zapa },
@@ -874,6 +909,7 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x41 => .{ .op = .subl_loc32_acc, .size = 2, .loc = loc },
         0x44 => .{ .op = .impyl_acc_xt_loc32, .size = 2, .loc = loc },
         0x47 => .{ .op = .qmpyul_p_xt_loc32, .size = 2, .loc = loc },
+        0x4A => .{ .op = .or_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
         0x48 => .{ .op = .movl_loc32_acc_cond, .size = 2, .loc = loc, .cond = @truncate(w1 >> 8) },
         0x52 => .{ .op = .lsl64_t },
         0x54 => .{ .op = .subbl_acc_loc32, .size = 2, .loc = loc },
