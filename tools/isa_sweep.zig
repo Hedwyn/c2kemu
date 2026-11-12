@@ -7,8 +7,10 @@
 //! (the reference decoder) and compares each encoding with `decode.zig`
 //! (mnemonic and size).
 //!
-//! The sweep runs in three stages: every first word with a zero second word,
-//! then every two-word opcode with a sample of second words, then a denser set
+//! The sweep runs in stages: every first word with a zero second word (first
+//! words rejected that way retried with a sample of second words, then with
+//! their whole `*XAR7` second-word range), then every
+//! two-word opcode with a sample of second words, then a denser set
 //! of second words for the opcodes whose instruction changed with the second
 //! word (sub-opcodes encoded there). Encodings are grouped into instruction
 //! forms (mnemonic and operand kinds, every memory operand counted as `loc`),
@@ -150,6 +152,24 @@ pub fn main(init: std.process.Init) !void {
     const stage1: Stage = .{ .name = "first_word", .stride = 2, .w0s = all_w0, .w1s = &.{0} };
     const enc1 = try runStage(arena, io, options, stage1);
 
+    // Stage 1b: first words rejected with a zero second word, retried with sampled second words. Finds the
+    // two-word opcodes whose second word must name a specific operand (`*XAR7` of `MAC P,loc16,*XAR7`).
+    var rejected: std.ArrayList(u16) = .empty;
+    for (enc1) |e| if (isInvalid(e.text)) try rejected.append(arena, e.w0);
+    const stage1b: Stage = .{ .name = "first_word_retry", .stride = 3, .w0s = rejected.items, .w1s = &retry_w1 };
+    const enc1b = try runStage(arena, io, options, stage1b);
+
+    // Their whole `*XAR7` / `*XAR7++` second-word range.
+    var retried: std.ArrayList(u16) = .empty;
+    for (rejected.items, 0..) |w0, i| {
+        for (enc1b[i * retry_w1.len ..][0..retry_w1.len]) |e| if (!isInvalid(e.text)) {
+            try retried.append(arena, w0);
+            break;
+        };
+    }
+    const stage1c: Stage = .{ .name = "xar7_second_word", .stride = 3, .w0s = retried.items, .w1s = &xar7_w1 };
+    const enc1c = try runStage(arena, io, options, stage1c);
+
     // Stage 2: two-word opcodes, sampled second words.
     var two_word: std.ArrayList(u16) = .empty;
     for (enc1) |e| if (e.size == 2) try two_word.append(arena, e.w0);
@@ -171,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
     const stage3: Stage = .{ .name = "sub_opcode", .stride = 3, .w0s = varying.items, .w1s = try denseW1(arena) };
     const enc3 = try runStage(arena, io, options, stage3);
 
-    try writeReport(arena, out, &.{ stage1, stage2, stage3 }, &.{ enc1, enc2, enc3 });
+    try writeReport(arena, out, &.{ stage1, stage1b, stage1c, stage2, stage3 }, &.{ enc1, enc1b, enc1c, enc2, enc3 });
     try out.flush();
 }
 
@@ -208,6 +228,19 @@ const sample_w1 = blk: {
         v.* = @truncate(state >> 8);
     }
     values[24..].* = .{ 0xFFFF, 0x8000, 0x0080, 0x00FF, 0xFF00 };
+    break :blk values;
+};
+
+/// Second words of stage 1b: the stage 2 sample plus `*XAR7` / `*XAR7++` in the high byte.
+const retry_w1 = sample_w1 ++ [_]u16{ 0xC700, 0x8700 };
+
+/// Second words `*XAR7, loc` and `*XAR7++, loc` (high byte 0xC7 / 0x87), every `loc`.
+const xar7_w1 = blk: {
+    var values: [512]u16 = undefined;
+    for (0..256) |x| {
+        values[x] = 0xC700 | @as(u16, x);
+        values[256 + x] = 0x8700 | @as(u16, x);
+    }
     break :blk values;
 };
 

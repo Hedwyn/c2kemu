@@ -21,7 +21,8 @@
 //! same way whatever INTM. Interrupt state is only looked at when it may have changed (an
 //! IFR, IER or INTM write, a device that ran or was accessed), through the
 //! same `attention` path as repeat blocks and resets. Illegal opcodes 0x0000
-//! and 0xFFFF trap through vector 19. IDLE waits for an enabled interrupt by
+//! and 0xFFFF, and register operands of the C2xLP data moves (`DMOV`, `MOVAD`,
+//! `MOVDL`, `XMACD`), trap through vector 19. IDLE waits for an enabled interrupt by
 //! moving emulated time from one device state change to the next
 //! (`executeIdle`).
 //!
@@ -71,6 +72,9 @@ pub const Error = error{
     IllegalInstruction,
     /// IDLE with LPMCR selecting STANDBY or HALT, which are not modelled.
     UnsupportedLowPowerMode,
+    /// IN, OUT or UOUT: the I/O space only exists on devices with an external
+    /// memory interface (XINTF), none of the supported ones.
+    IoSpaceUnavailable,
 } || memory.Error;
 
 /// Interrupt whose vector could not be used, reported with
@@ -683,10 +687,48 @@ pub const Cpu = struct {
     /// unshifted, PM = 2..7 shift right arithmetically by 1..6 (PM = 5 is -4 in
     /// C28x addressing mode).
     fn productShifted(self: *const Cpu) u32 {
+        return self.pmShifted(self.p);
+    }
+
+    /// `v` shifted by the product shift mode, as P in `productShifted`.
+    fn pmShifted(self: *const Cpu, v: u32) u32 {
         const pm = self.st0.pm;
-        if (pm == 0) return self.p << 1;
-        const signed: i32 = @bitCast(self.p);
+        if (pm == 0) return v << 1;
+        const signed: i32 = @bitCast(v);
         return @bitCast(signed >> @intCast(pm - 1));
+    }
+
+    /// Address in the high 64K of program space (0x3F0000 + `low`) of the
+    /// C2xLP-compatible `*(pma)` and `*AL` operands and branch targets.
+    fn highProgram(low: u32) Address {
+        return 0x3F_0000 | @as(Address, @as(u16, @truncate(low)));
+    }
+
+    /// Post-increment of a `*XAR7++` program-memory operand (`i.reg` = 1) by
+    /// `words`: skipped when the `loc` operand itself moves XAR7 (`*XAR7++`,
+    /// `*--XAR7`), which has priority.
+    fn stepXar7(self: *Cpu, i: *const Instruction, words: u32) void {
+        if (i.reg == 1 and i.loc != 0x87 and i.loc != 0x8F) self.xar[7] +%= words;
+    }
+
+    /// Illegal-instruction trap: as TRAP #19, the return address being the word
+    /// after the offending one. Stops execution when vector 19 is not set up
+    /// (no boot ROM handler is emulated).
+    fn illegalInstruction(self: *Cpu, next: Address) Error!Outcome {
+        const pc = self.enterInterrupt(illegal_vector, next, false) catch |err| return switch (err) {
+            error.InterruptVectorUnavailable, error.InvalidInterruptVector => error.IllegalInstruction,
+            else => err,
+        };
+        return .{ .pc = pc, .cycles = software_interrupt_cycles };
+    }
+
+    /// Data operand of the C2xLP data moves (`DMOV`, `MOVAD`, `MOVDL`, `XMACD`):
+    /// a register addressing mode is an illegal instruction (null).
+    inline fn dataMoveOperand(self: *Cpu, comptime class: LocClass, loc: u8, comptime width: Width) Error!?Address {
+        return switch (try self.resolveAs(class, loc, width)) {
+            .mem => |addr| addr,
+            else => null,
+        };
     }
 
     // Addressing modes.
@@ -1054,6 +1096,34 @@ pub const Cpu = struct {
                 @memcpy(to, from);
                 self.xar[n] +%= count;
             },
+            // Block copy between `*(0:16bit)` and `*XARn++`.
+            .mov_abs16_loc16, .mov_loc16_abs16 => {
+                if (instr.loc & 0xF8 != 0x80 or self.st1.amode) return false;
+                const n: u3 = @truncate(instr.loc);
+                const data_addr: Address = @truncate(self.xar[n]);
+                const abs_addr: Address = @as(u16, @truncate(instr.imm));
+                // The 16-bit address wraps within the low 64K.
+                if (@as(u32, abs_addr) + count > 0x1_0000) return false;
+                const from_addr = if (instr.op == .mov_loc16_abs16) abs_addr else data_addr;
+                const to_addr = if (instr.op == .mov_loc16_abs16) data_addr else abs_addr;
+                if (@as(u32, from_addr) < @as(u32, to_addr) + count and @as(u32, to_addr) < @as(u32, from_addr) + count) return false;
+                const from = self.mem.plainWords(from_addr, count, .read) orelse return false;
+                const to = self.mem.plainWords(to_addr, count, .write) orelse return false;
+                @memcpy(to, from);
+                self.xar[n] +%= count;
+            },
+            // Block fill through `*XARn++`.
+            .mov_loc16_imm16, .mov_loc16_zero, .mov_loc16_ax => {
+                if (instr.loc & 0xF8 != 0x80 or self.st1.amode) return false;
+                const n: u3 = @truncate(instr.loc);
+                const to = self.mem.plainWords(@truncate(self.xar[n]), count, .write) orelse return false;
+                @memset(to, switch (instr.op) {
+                    .mov_loc16_imm16 => @as(u16, @truncate(instr.imm)),
+                    .mov_loc16_zero => 0,
+                    else => self.getAx(instr.reg),
+                });
+                self.xar[n] +%= count;
+            },
             else => return false,
         }
         return true;
@@ -1377,7 +1447,9 @@ pub const Cpu = struct {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
             .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret,
-            .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset => true,
+            .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset, .loopz_loc16_imm16,
+            .loopnz_loc16_imm16, .xb_al, .xb_pma_arpn, .xb_pma_cond, .xcall_al, .xcall_pma_arpn, .xcall_pma_cond,
+            .xretc_cond, .xbanz, .xbanz_arpn, .dmov_loc16, .movad_t_loc16, .movdl_xt_loc32, .xmacd_loc16_pma => true,
             else => false,
         };
     }
@@ -2183,14 +2255,15 @@ pub const Cpu = struct {
             .mov_loc16_arn => try self.store16(try self.resolveAs(class, i.loc, .w16), self.ar(i.reg)),
             .mov_loc16_acc_shift => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.acc << i.shift)),
             .movh_loc16_p => try self.store16(try self.resolveAs(class, i.loc, .w16), @truncate(self.productShifted() >> 16)),
+            // A repeated `*(0:16bit)` operand is post-incremented at each repetition.
             .mov_abs16_loc16 => {
                 const v = try self.readLoc16As(class, i.loc);
-                try self.mem.write16(@truncate(i.imm), v);
+                try self.mem.write16(@as(u16, @truncate(i.imm +% self.rpt_index)), v);
                 cyc = 2;
             },
             .mov_loc16_abs16 => {
                 const op = try self.resolveAs(class, i.loc, .w16);
-                try self.write16(op, try self.mem.read16(@truncate(i.imm)));
+                try self.write16(op, try self.mem.read16(@as(u16, @truncate(i.imm +% self.rpt_index))));
                 cyc = 2;
             },
 
@@ -2704,16 +2777,7 @@ pub const Cpu = struct {
                 self.st1.dbgm = true;
                 cyc = 2;
             },
-            // Illegal-instruction trap: as TRAP #19, the return address being
-            // the word after the offending one. Stops execution when vector 19
-            // is not set up (no boot ROM handler is emulated).
-            .itrap0, .itrap1 => {
-                new_pc = self.enterInterrupt(illegal_vector, next, false) catch |err| return switch (err) {
-                    error.InterruptVectorUnavailable, error.InvalidInterruptVector => error.IllegalInstruction,
-                    else => err,
-                };
-                cyc = software_interrupt_cycles;
-            },
+            .itrap0, .itrap1 => return self.illegalInstruction(next),
             .idle => return self.executeIdle(next),
             .and_ier_imm16, .or_ier_imm16, .and_ifr_imm16, .or_ifr_imm16 => {
                 const imm: u16 = @truncate(i.imm);
@@ -3010,6 +3074,188 @@ pub const Cpu = struct {
             .reset => {
                 self.resetCore();
                 new_pc = self.entry;
+            },
+
+            // C2xLP-era multiply-accumulate. A repeated `0:pma` / `*(pma)` / `*AL`
+            // operand walks program memory through a shadow address, the
+            // instruction word itself being unchanged.
+            .mac_p_loc16_pma, .mac_p_loc16_xar7, .xmac_loc16_pma, .xmacd_loc16_pma => {
+                const prog: Address = switch (opcode) {
+                    .mac_p_loc16_pma => @as(u16, @truncate(i.imm +% self.rpt_index)),
+                    .mac_p_loc16_xar7 => @truncate(self.xar[7]),
+                    else => highProgram(i.imm +% self.rpt_index),
+                };
+                const op = try self.resolveAs(class, i.loc, .w16);
+                if (opcode == .xmacd_loc16_pma and op != .mem) return self.illegalInstruction(next);
+                const v = try self.read16(op);
+                const coef: i16 = @bitCast(try self.mem.read16(prog));
+                if (opcode == .mac_p_loc16_xar7) self.stepXar7(i, 1);
+                self.acc = self.addSub32(self.acc, self.productShifted(), 0, false);
+                self.setT(v);
+                self.p = @bitCast(@as(i32, @as(i16, @bitCast(v))) * coef);
+                // XMACD: [loc16 + 1] = T, the delay-line move of a FIR filter.
+                if (opcode == .xmacd_loc16_pma) try self.mem.write16(op.mem +% 1, v);
+                cyc = 2;
+            },
+            // Two 16 x 16 products: high words into ACC (flags), low words into P.
+            .dmac_loc32_xar7 => {
+                const prog: Address = @truncate(self.xar[7]);
+                const x = try self.readLoc32As(class, i.loc);
+                const y = try self.mem.read32(prog);
+                self.stepXar7(i, 2);
+                self.xt = x;
+                const high: u32 = @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(x >> 16))))) * @as(i16, @bitCast(@as(u16, @truncate(y >> 16)))));
+                const low: u32 = @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(x))))) * @as(i16, @bitCast(@as(u16, @truncate(y)))));
+                self.acc = self.addSub32(self.acc, self.pmShifted(high), 0, false);
+                self.p +%= self.pmShifted(low);
+                cyc = 2;
+            },
+            // 32 x 32 products: QMACL keeps the high half and accumulates P << PM,
+            // IMACL keeps the low bits selected by PM and accumulates P unsigned.
+            .qmacl_loc32_xar7, .imacl_loc32_xar7 => {
+                const prog: Address = @truncate(self.xar[7]);
+                const x: i32 = @bitCast(try self.readLoc32As(class, i.loc));
+                const y: i32 = @bitCast(try self.mem.read32(prog));
+                self.stepXar7(i, 2);
+                const product = @as(i64, x) * y;
+                if (opcode == .qmacl_loc32_xar7) {
+                    self.acc = self.addSub32(self.acc, self.productShifted(), 0, false);
+                    self.p = @truncate(@as(u64, @bitCast(product)) >> 32);
+                } else {
+                    self.acc = self.addSubUnsigned32(self.acc, self.p, false);
+                    self.p = self.productBits(product);
+                }
+                cyc = 2;
+            },
+            .mova_t_loc16, .movs_t_loc16 => {
+                const v = try self.readLoc16As(class, i.loc);
+                self.acc = self.addSub32(self.acc, self.productShifted(), 0, opcode == .movs_t_loc16);
+                self.setT(v);
+            },
+            .mpys_p_t_loc16 => {
+                const x: i16 = @bitCast(try self.readLoc16As(class, i.loc));
+                self.acc = self.addSub32(self.acc, self.productShifted(), 0, true);
+                self.p = @bitCast(@as(i32, @as(i16, @bitCast(self.t()))) * x);
+            },
+            // Delay-line moves: [loc + size] = [loc].
+            .dmov_loc16, .movad_t_loc16 => {
+                const addr = try self.dataMoveOperand(class, i.loc, .w16) orelse return self.illegalInstruction(next);
+                const v = try self.mem.read16(addr);
+                try self.mem.write16(addr +% 1, v);
+                if (opcode == .movad_t_loc16) {
+                    self.setT(v);
+                    self.acc = self.addSub32(self.acc, self.productShifted(), 0, false);
+                }
+            },
+            .movdl_xt_loc32 => {
+                const addr = try self.dataMoveOperand(class, i.loc, .w32) orelse return self.illegalInstruction(next);
+                self.xt = try self.mem.read32(addr);
+                try self.mem.write32(addr +% 2, self.xt);
+            },
+            .zalr_acc_loc16 => {
+                self.acc = @as(u32, try self.readLoc16As(class, i.loc)) << 16 | 0x8000;
+                self.setNz32(self.acc);
+            },
+            .sbbu_acc_loc16 => self.acc = self.addSub32(self.acc, try self.readLoc16As(class, i.loc), @intFromBool(!self.st0.c), true),
+            .adrk_imm8 => self.xar[self.st1.arp] +%= i.imm,
+            .sbrk_imm8 => self.xar[self.st1.arp] -%= i.imm,
+
+            // Program and I/O space moves.
+            .xpread_loc16_pma, .xpread_loc16_al => {
+                const low = if (opcode == .xpread_loc16_pma) i.imm else self.al();
+                const v = try self.mem.read16(highProgram(low +% self.rpt_index));
+                try self.store16(try self.resolveAs(class, i.loc, .w16), v);
+                cyc = if (opcode == .xpread_loc16_pma) 2 else 4;
+            },
+            .xpwrite_al_loc16 => {
+                const v = try self.readLoc16As(class, i.loc);
+                try self.mem.write16(highProgram(@as(u32, self.al()) +% self.rpt_index), v);
+                cyc = 4;
+            },
+            .in_loc16_pa, .out_pa_loc16, .uout_pa_loc16 => return error.IoSpaceUnavailable,
+
+            // LOOPZ/LOOPNZ: one test per execution, the instruction branching to
+            // itself while the loop goes on, so that interrupts are taken between
+            // tests (interrupt entry clears ST1.LOOP).
+            .loopz_loc16_imm16, .loopnz_loc16_imm16 => {
+                const v = try self.readLoc16As(class, i.loc) & @as(u16, @truncate(i.imm));
+                self.setNz16(v);
+                const looping = (v == 0) == (opcode == .loopz_loc16_imm16);
+                self.st1.loop = looping;
+                if (looping) new_pc = self.pc;
+                cyc = 5;
+            },
+
+            // C2xLP-compatible flow: targets and return addresses in the high
+            // 64K of program space, 16-bit return address on the stack.
+            .xb_al => {
+                new_pc = highProgram(self.al());
+                cyc = 7;
+            },
+            .xb_pma_arpn => {
+                new_pc = highProgram(i.imm);
+                self.st1.arp = i.reg;
+                cyc = 4;
+            },
+            // SPRU430 also forces PC(21:16) to 0x3F when the condition is false;
+            // not modelled: execution goes on after the instruction.
+            .xb_pma_cond => {
+                const taken = self.condition(i.cond);
+                if (taken) new_pc = highProgram(i.imm);
+                cyc = if (taken) 7 else 4;
+            },
+            .xcall_al => {
+                try self.push16(@truncate(next));
+                new_pc = highProgram(self.al());
+                cyc = 7;
+            },
+            .xcall_pma_arpn => {
+                try self.push16(@truncate(next));
+                new_pc = highProgram(i.imm);
+                self.st1.arp = i.reg;
+                cyc = 4;
+            },
+            .xcall_pma_cond => {
+                const taken = self.condition(i.cond);
+                if (taken) {
+                    try self.push16(@truncate(next));
+                    new_pc = highProgram(i.imm);
+                }
+                cyc = if (taken) 7 else 4;
+            },
+            .xretc_cond => {
+                const taken = self.condition(i.cond);
+                if (taken) new_pc = highProgram(try self.pop16());
+                cyc = if (taken) 7 else 4;
+            },
+            // Branch on AR[ARP] != 0, then the indirect-mode update of XAR[ARP],
+            // then the ARP change.
+            .xbanz, .xbanz_arpn => {
+                const n = self.st1.arp;
+                const taken = self.ar(n) != 0;
+                if (taken) new_pc = highProgram(i.imm);
+                switch (@as(decode_mod.NormStep, @fromBackingInt(@as(u3, @intCast(i.shift))))) {
+                    .none => {},
+                    .inc => self.xar[n] +%= 1,
+                    .dec => self.xar[n] -%= 1,
+                    .inc_ar0 => self.xar[n] +%= self.ar(0),
+                    .dec_ar0 => self.xar[n] -%= self.ar(0),
+                }
+                if (opcode == .xbanz_arpn) self.st1.arp = i.reg;
+                cyc = if (taken) 4 else 2;
+            },
+
+            // MACF32 R7H,R3H,mem32,*XAR7++: the accumulator pair alternates at
+            // each repetition (RbH/R(b-1)H first, then RaH/R(a-1)H).
+            .macf32_mem32_xar7 => {
+                const acc_reg = if (self.rpt_index & 1 == 0) i.reg2 else i.reg;
+                const tmp_reg = acc_reg -% 1;
+                const x = try self.readLoc32As(class, i.loc);
+                const y = try self.mem.read32(@truncate(self.xar[7]));
+                self.xar[7] +%= 2;
+                const sum = self.arithF32(.add, fpuOperand(self.rh[acc_reg]), fpuOperand(self.rh[tmp_reg]));
+                self.rh[tmp_reg] = self.arithF32(.mul, fpuOperand(x), fpuOperand(y));
+                self.rh[acc_reg] = sum;
             },
         }
 

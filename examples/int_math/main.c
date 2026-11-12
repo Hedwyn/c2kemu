@@ -14,7 +14,7 @@
 #include "board.h"
 
 // Words written by `forms_run` (forms.asm).
-#define FORMS_WORDS 48U
+#define FORMS_WORDS 64U
 
 // Result slots of the C part.
 enum
@@ -53,6 +53,8 @@ volatile uint16_t in_n = 6U;
 
 extern void forms_run(const int16_t *in, uint16_t *out);
 
+// 32-bit aligned: read as 32-bit words by the DMAC/QMACL/IMACL kernels.
+#pragma DATA_ALIGN(local_in, 2)
 static int16_t local_in[8];
 static uint16_t local_out[FORMS_WORDS];
 

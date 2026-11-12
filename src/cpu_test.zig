@@ -325,9 +325,9 @@ fn expectRtsMathResults(image: []const u8, device: *const @import("device/root.z
 }
 
 /// Host computation of the `int_math` results block (layout in its `main.c`):
-/// `value[10]` (32-bit), `forms[48]` (16-bit words written by `forms.asm`),
+/// `value[10]` (32-bit), `forms[64]` (16-bit words written by `forms.asm`),
 /// checksum, done.
-fn intMathExpected() [70]u16 {
+fn intMathExpected() [86]u16 {
     const in = [8]i16{ -3000, 7, -32767, 1234, 0x7FFF, 3, 0xFF, 200 };
     const x = [6]i32{ 120, -45, 3001, -32768, 77, 9 };
     const c = [6]i32{ -7, 300, 12, 2, -1000, 32767 };
@@ -357,8 +357,29 @@ fn intMathExpected() [70]u16 {
 
     const a: i64 = in[0];
     const t_times_pl = w32(a * 0x8001);
+
+    // FIR kernels: x = in[0..3], c = in[4..7]; 32-bit words of the inputs,
+    // low word first, for DMAC/QMACL/IMACL.
+    var fir: i64 = 0;
+    for (0..4) |k| fir += (@as(i32, in[k]) * in[4 + k]) >> 1;
+    const in32 = struct {
+        fn of(low: i16, high: i16) i32 {
+            return @bitCast(@as(u32, @as(u16, @bitCast(high))) << 16 | @as(u16, @bitCast(low)));
+        }
+    }.of;
+    const x32 = [2]i64{ in32(in[0], in[1]), in32(in[2], in[3]) };
+    const c32 = [2]i64{ in32(in[4], in[5]), in32(in[6], in[7]) };
+    var qmacl: i64 = 0;
+    var imacl: u32 = 0;
+    for (x32, c32) |xk, ck| {
+        qmacl += (xk * ck) >> 32;
+        imacl +%= w32(xk * ck);
+    }
+    var delay_fir: i64 = 0;
+    for (0..3) |k| delay_fir += (@as(i32, in[k]) * in[4 + k]) >> 2;
+
     // Status words: OVC (15:10), V (0x40), N (0x20), Z (0x10), C (0x08).
-    var forms: [48]u16 = @splat(0);
+    var forms: [64]u16 = @splat(0);
     const words32 = [_]struct { usize, u32 }{
         .{ 0, 0x002A_0000 | @as(u32, @as(u16, @bitCast(in[0]))) },
         .{ 2, 0x0015_0000 | 7 },
@@ -379,6 +400,12 @@ fn intMathExpected() [70]u16 {
         .{ 32, t_times_pl },
         .{ 36, (7 << 16) | (t_times_pl & 0xFFFF) },
         .{ 42, 0x04D2_0000 | (0x7FFF + 7 + 0xFF) },
+        .{ 48, w32(fir) },
+        .{ 50, w32(@as(i32, in[1]) * in[5] + @as(i32, in[3]) * in[7]) },
+        .{ 52, w32(@as(i32, in[0]) * in[4] + @as(i32, in[2]) * in[6]) },
+        .{ 54, w32(qmacl) },
+        .{ 56, imacl },
+        .{ 58, w32(delay_fir) },
     };
     for (words32) |entry| {
         forms[entry[0]] = @truncate(entry[1]);
@@ -393,8 +420,13 @@ fn intMathExpected() [70]u16 {
     forms[44] = 1234 + 7;
     forms[45] = 6; // 0xFFFF + 7
     forms[46] = 7; // MOV loc16,AL,HIS on the carry
+    // Delay line after MOVAD x 2 and DMOV: d[0], d[0], d[1], then d[2] copied.
+    forms[60] = @bitCast(in[0]);
+    forms[61] = @bitCast(in[0]);
+    forms[62] = @bitCast(in[1]);
+    forms[63] = @bitCast(in[1]);
 
-    var block: [70]u16 = undefined;
+    var block: [86]u16 = undefined;
     var sum: u32 = 0;
     for (values, 0..) |value, k| {
         block[2 * k] = @truncate(value);
@@ -405,8 +437,8 @@ fn intMathExpected() [70]u16 {
         block[20 + k] = word;
         sum = std.math.rotl(u32, sum, 5) ^ word;
     }
-    block[68] = @truncate(sum);
-    block[69] = @truncate(sum >> 16);
+    block[84] = @truncate(sum);
+    block[85] = @truncate(sum >> 16);
     return block;
 }
 
@@ -430,10 +462,19 @@ fn expectIntMathResults(image: []const u8, device: *const @import("device/root.z
     periph.clocks.time_base = &time;
     periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
     const results: Address = @intCast(elf.findSymbol("int_results").?.value);
-    while (try mem.read32(results + 70) != 1) {
+    const fir_start: Address = @intCast(elf.findSymbol("forms_fir_start").?.value);
+    const fir_end: Address = @intCast(elf.findSymbol("forms_fir_end").?.value);
+    var fir_start_cycles: ?u64 = null;
+    while (try mem.read32(results + 86) != 1) {
         try t.expect(cpu.cycles < 20_000_000);
+        if (cpu.pc == fir_start) fir_start_cycles = cpu.cycles;
+        if (cpu.pc == fir_end) {
+            // SPM 1, ZAPA 1, RPT #3 1, MAC N + 2 with N = 3, ADDL 1 (SPRU430).
+            try t.expectEqual(1 + 1 + 1 + (3 + 2) + 1, cpu.cycles - fir_start_cycles.?);
+        }
         try t.expectEqual(.none, try cpu.step());
     }
+    try t.expect(fir_start_cycles != null);
 
     var failures: usize = 0;
     for (intMathExpected(), 0..) |want, k| {
@@ -2348,6 +2389,61 @@ test "RPT kernels: PREAD / PWRITE match per-step, overlapping ranges included" {
         try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2484 }, n, setupBlockCopy);
         try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2684 }, n, setupBlockCopy);
     }
+}
+
+fn setupAbsCopy(b: *Bench, rng: std.Random) !void {
+    for (0..0x400) |k| try b.wr(data + @as(Address, @intCast(k)), rng.int(u16));
+    b.cpu.xar[4] = data + rng.uintLessThan(u16, 0x200);
+    b.cpu.acc = rng.int(u32);
+}
+
+test "RPT kernels: MOV block copies through *(0:16bit) and fills match per-step" {
+    inline for (.{ 0, 1, 2, 63, 64, 200 }) |n| {
+        // MOV *XAR4++,*(0:0x9100) ; MOV *(0:0x9100),*XAR4++
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0xF584, 0x9100 }, n, setupAbsCopy);
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0xF484, 0x9100 }, n, setupAbsCopy);
+        // MOV *XAR4++,#0x1234 ; MOV *XAR4++,#0 ; MOV *XAR4++,AL ; MOV *XAR4++,AH
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2884, 0x1234 }, n, setupAbsCopy);
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x2B84 }, n, setupAbsCopy);
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x9684 }, n, setupAbsCopy);
+        try expectKernelMatchesReference(&.{ 0xF600 | n, 0x9784 }, n, setupAbsCopy);
+    }
+}
+
+/// FIR with RPT || MAC, a LOOPZ wait and an XCALL/XRETC pair, ended by ESTOP0.
+const c2xlp_program = [_]u16{
+    0xFF6A, // SPM -1
+    0x5633, // ZAPA
+    0xF602, // RPT #2
+    0x5607, 0x8786, // || MAC P,*XAR6++,*XAR7++
+    0x10AC, // ADDL ACC,P << PM
+    0x2C86, 0x0001, // LOOPZ *XAR6++,#1 (skips zero words)
+    0x7625, // ESTOP0
+};
+
+test "C2xLP-era kernel in decoded blocks matches stepping" {
+    var benches: [2]*Bench = undefined;
+    for (&benches) |*slot| {
+        slot.* = try Bench.init(&c2xlp_program);
+        const b = slot.*;
+        for ([_]u16{ 1, 2, 3, 0, 0, 5 }, 0..) |v, k| try b.wr(data + @as(Address, @intCast(k)), v);
+        for ([_]u16{ 4, 0xFFFB, 6 }, 0..) |v, k| try b.wr(data + 0x100 + @as(Address, @intCast(k)), v);
+        b.cpu.xar[6] = data;
+        b.cpu.xar[7] = data + 0x100;
+    }
+    defer for (benches) |b| b.deinit();
+    const reference, const b = .{ benches[0], benches[1] };
+    while (try reference.cpu.step() == .none) {}
+    try t.expectEqual(.software_breakpoint, try b.cpu.run(1_000_000));
+    // (1*4 >> 1) + (2*-5 >> 1) + (3*6 >> 1) = 2 - 5 + 9.
+    try t.expectEqual(6, b.cpu.acc);
+    // LOOPZ reads 0, 0 then 5: two loops and the exit, 5 cycles each.
+    try t.expectEqual(data + 6, b.cpu.xar[6]);
+    try t.expectEqual(1 + 1 + 1 + (2 + 2) + 1 + 3 * 5 + 4, b.cpu.cycles);
+    try t.expectEqual(reference.cpu.pc, b.cpu.pc);
+    try t.expectEqual(reference.cpu.acc, b.cpu.acc);
+    try t.expectEqual(reference.cpu.cycles, b.cpu.cycles);
+    try t.expectEqual(reference.cpu.instructions, b.cpu.instructions);
 }
 
 test "MOVL *(0:16bit),loc32 / MOVL loc32,*(0:16bit) (VMOV32)" {

@@ -10,10 +10,11 @@ Two parts:
 | Part | Content |
 |---|---|
 | `main.c` (C, `-O4`) | 32-bit minus 16-bit array element, 16-bit multiplies by a byte constant and by an unsigned value, conditional store, multiply-accumulate loop, OR with a shifted constant, half-word merge, reverse subtraction, absolute difference, saturating add |
-| `forms.asm` | forms a short C function does not reliably produce: `MOV AR6/7,loc16`, `SUB ACC,loc16 << 0/1..15/16` (C, V, OVC, OVM saturation, `RPT`), `OR ACC,#16bit << 0..16`, `MPY P,T,loc16`, `MPYB ACC,T,#8bit`, `MPYXU`, `MOV loc16,AX,COND` (including PH/PL destinations and the V test), `SUBR loc16,AX`, `ADD loc16,AX` into PL, ARn and T |
+| `forms.asm` | forms a short C function does not reliably produce: `MOV AR6/7,loc16`, `SUB ACC,loc16 << 0/1..15/16` (C, V, OVC, OVM saturation, `RPT`), `OR ACC,#16bit << 0..16`, `MPY P,T,loc16`, `MPYB ACC,T,#8bit`, `MPYXU`, `MOV loc16,AX,COND` (including PH/PL destinations and the V test), `SUBR loc16,AX`, `ADD loc16,AX` into PL, ARn and T; FIR kernels with the C2xLP-era multiply-accumulate instructions: `RPT` \|\| `MAC`/`DMAC`/`QMACL`/`IMACL`, `MOVP`/`MPYS`/`MOVAD`/`DMOV` on a delay line |
 
 `forms.asm` also stores snapshots of ST0 (V, N, Z, C and OVC only) after the
-flag-sensitive steps.
+flag-sensitive steps. The emulator tests also check the cycle count of the
+`RPT || MAC` kernel against SPRU430.
 
 Inputs are `volatile` globals, so nothing is folded at `-O4`.
 
@@ -21,7 +22,7 @@ Inputs are `volatile` globals, so nothing is folded at `-O4`.
 
 - words 0-19: `value[0 .. R_COUNT-1]`, 32-bit, in the order of the enum at the
   top of `main.c`.
-- words 20-67: `forms[]`, written by `forms_run` (offsets in the comments of
+- words 20-83: `forms[]`, written by `forms_run` (offsets in the comments of
   `forms.asm`).
 - `checksum` (32-bit): rotate-left-5/xor over all values and form words.
 - `done` (32-bit): `0xFFFFFFFF` while computing, `1` once the block is complete.
@@ -41,5 +42,5 @@ listing `int_math.dis`, read by `zig build isa-audit`.
 ## Run on the LaunchPad
 
 As for [`rts_math`](../rts_math/README.md#run-on-the-launchpad): break on
-`GPIO_togglePin`, check `int_results.done` reads 1 and dump the 72 words at
+`GPIO_togglePin`, check `int_results.done` reads 1 and dump the 88 words at
 `int_results`.

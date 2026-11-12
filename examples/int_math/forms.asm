@@ -2,13 +2,17 @@
 ;
 ; Integer instruction forms that cl2000 emits in optimised code but rarely for
 ; a short C function: 16-bit moves and arithmetic on AR6/AR7, PL, PH, T,
-; conditional AX stores, SUB ACC,loc16 shift forms, OR ACC,#imm<<shift, and
-; the 16x16 multiplies MPY P / MPYB ACC / MPYXU. Each result, and some status
-; flags, are written to the output block, checked word for word against the
-; host computation in the emulator tests.
+; conditional AX stores, SUB ACC,loc16 shift forms, OR ACC,#imm<<shift, the
+; 16x16 multiplies MPY P / MPYB ACC / MPYXU, and FIR kernels written with the
+; C2xLP-era multiply-accumulate instructions (RPT || MAC/DMAC/QMACL/IMACL,
+; MOVP/MPYS/MOVAD with a delay line). Each result, and some status flags, are
+; written to the output block, checked word for word against the host
+; computation in the emulator tests. The emulator tests also check the cycle
+; count of the RPT || MAC kernel, between `forms_fir_start` and
+; `forms_fir_end`.
 ;
 ; void forms_run(const int16_t *in, uint16_t *out);
-;   in:  8 inputs (see `forms_in` in main.c), XAR4.
+;   in:  8 inputs (see `forms_in` in main.c), XAR4, 32-bit aligned.
 ;   out: FORMS_WORDS words, zeroed by the caller, XAR5.
 ;
 ; @date: 12.11.2026
@@ -16,9 +20,11 @@
 
         .if __TI_EABI__
         .asg    forms_run, _forms_run
+        .asg    forms_fir_start, _forms_fir_start
+        .asg    forms_fir_end, _forms_fir_end
         .endif
 
-        .global _forms_run
+        .global _forms_run, _forms_fir_start, _forms_fir_end
         .text
 
 ; V, N, Z, C and OVC of ST0 to *XAR5++, zero-extended to 32 bits so that
@@ -137,6 +143,69 @@ _forms_run:
         ADD     @T, AL                  ; carry out
         MOV     *XAR5++, T
         MOV     *XAR5++, AL, HIS
+        ADDB    XAR5, #1                ; out[48]: even for the 32-bit stores
+
+; FIR kernels on x = in[0..3] and c = in[4..7].
+; RPT || MAC P,*XAR6++,*XAR7++: sum of x[i] * c[i] >> 1.    out[48..49]
+        MOVL    XAR6, XAR4
+        MOVL    XAR7, XAR4
+        ADDB    XAR7, #4
+_forms_fir_start:
+        SPM     -1
+        ZAPA
+        RPT     #3
+     || MAC     P, *XAR6++, *XAR7++
+        ADDL    ACC, P << PM
+_forms_fir_end:
+        MOVL    *XAR5++, ACC
+; RPT || DMAC: 32-bit words as two taps, high halves      out[50..53]
+; into ACC, low halves into P.
+        MOVL    XAR6, XAR4
+        MOVL    XAR7, XAR4
+        ADDB    XAR7, #4
+        SPM     0
+        ZAPA
+        RPT     #1
+     || DMAC    ACC:P, *XAR6++, *XAR7++
+        MOVL    *XAR5++, ACC
+        MOVL    *XAR5++, P
+; RPT || QMACL: 32x32 products, high halves summed.         out[54..55]
+        MOVL    XAR6, XAR4
+        MOVL    XAR7, XAR4
+        ADDB    XAR7, #4
+        ZAPA
+        RPT     #1
+     || QMACL   P, *XAR6++, *XAR7++
+        ADDL    ACC, P << PM
+        MOVL    *XAR5++, ACC
+; RPT || IMACL: 32x32 products, low halves summed.          out[56..57]
+        MOVL    XAR6, XAR4
+        MOVL    XAR7, XAR4
+        ADDB    XAR7, #4
+        ZAPA
+        RPT     #1
+     || IMACL   P, *XAR6++, *XAR7++
+        ADDUL   ACC, @P
+        MOVL    *XAR5++, ACC
+; 3-tap FIR on a delay line d = out[60..62] = x[0..2],       out[58..63]
+; products >> 2: MOVP/MPYS start with ACC = 0, MOVAD shifts the
+; delay line while accumulating, DMOV copies d[2] to out[63].
+        MOV     AL, *+XAR4[0]
+        MOV     *+XAR5[2], AL
+        MOV     AL, *+XAR4[1]
+        MOV     *+XAR5[3], AL
+        MOV     AL, *+XAR4[2]
+        MOV     *+XAR5[4], AL
+        SPM     -2
+        MOVP    T, *+XAR5[4]            ; T = d[2], ACC = P >> 2
+        MPYS    P, T, *+XAR4[6]         ; ACC = 0, P = d[2] * c[2]
+        MOVAD   T, *+XAR5[3]            ; T = d[1], d[2] = d[1]
+        MPY     P, T, *+XAR4[5]
+        MOVAD   T, *+XAR5[2]            ; T = d[0], d[1] = d[0]
+        MPY     P, T, *+XAR4[4]
+        ADDL    ACC, P << PM
+        DMOV    *+XAR5[4]               ; out[63] = d[2]
+        MOVL    *XAR5++, ACC
 
         POP     ST0
         POP     XAR1

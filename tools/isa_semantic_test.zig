@@ -32,6 +32,11 @@ test "ISA semantic table" {
 
         try apply(cpu, &mem, entry.init);
         const cycles_before = cpu.cycles;
+        for (1..entry.steps) |_| try t.expectEqual(cpu_mod.Event.none, try cpu.step());
+        if (entry.failure) |failure| {
+            try t.expectError(failure, cpu.step());
+            continue;
+        }
         const event = try cpu.step();
 
         try t.expectEqual(if (entry.breakpoint) cpu_mod.Event.software_breakpoint else cpu_mod.Event.none, event);
@@ -66,7 +71,11 @@ fn apply(cpu: *cpu_mod.Cpu, mem: *memory.Memory, regs: table.Regs) !void {
     if (regs.m0m1map) |v| cpu.st1.m0m1map = v;
     if (regs.xf) |v| cpu.st1.xf = v;
     if (regs.arp) |v| cpu.st1.arp = v;
-    for (regs.mem) |word| try mem.write16(@intCast(word.addr), word.value);
+    if (regs.loop) |v| cpu.st1.loop = v;
+    for (regs.rh, 0..) |rh, n| if (rh) |v| {
+        cpu.rh[n] = v;
+    };
+    for (regs.mem) |word| try mem.program16(@intCast(word.addr), word.value);
 }
 
 fn check(cpu: *cpu_mod.Cpu, mem: *memory.Memory, regs: table.Regs) !void {
@@ -94,5 +103,7 @@ fn check(cpu: *cpu_mod.Cpu, mem: *memory.Memory, regs: table.Regs) !void {
     if (regs.m0m1map) |v| try t.expectEqual(v, cpu.st1.m0m1map);
     if (regs.xf) |v| try t.expectEqual(v, cpu.st1.xf);
     if (regs.arp) |v| try t.expectEqual(v, cpu.st1.arp);
+    if (regs.loop) |v| try t.expectEqual(v, cpu.st1.loop);
+    for (regs.rh, 0..) |rh, n| if (rh) |v| try t.expectEqual(v, cpu.rh[n]);
     for (regs.mem) |word| try t.expectEqual(word.value, try mem.read16(@intCast(word.addr)));
 }

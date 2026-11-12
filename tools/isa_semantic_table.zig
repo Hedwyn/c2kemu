@@ -8,7 +8,8 @@
 //!
 //! Only the fields that are set are initialized or checked. Code starts at
 //! 0x8000; data words used by the entries live in M0 RAM (0x100 with DP = 4,
-//! `@0x0` as `loc`), the stack at its reset value 0x400.
+//! `@0x0` as `loc`), the stack at its reset value 0x400. Data words are written
+//! whatever the region kind (high 64K of program space, in boot ROM, included).
 //!
 //! @date: 12.11.2026
 //! @author: Baptiste Pestourie
@@ -46,6 +47,9 @@ pub const Regs = struct {
     m0m1map: ?bool = null,
     xf: ?bool = null,
     arp: ?u3 = null,
+    loop: ?bool = null,
+    /// FPU registers RnH.
+    rh: [8]?u32 = @splat(null),
     mem: []const Word = &.{},
 };
 
@@ -60,6 +64,10 @@ pub const Entry = struct {
     cycles: ?u64 = null,
     /// Whether the instruction stops at a software breakpoint.
     breakpoint: bool = false,
+    /// Steps executed: 2 for an RPT followed by the instruction it repeats.
+    steps: u8 = 1,
+    /// Error the last step stops with, instead of an expected state.
+    failure: ?anyerror = null,
 };
 
 /// Data word at `@0x0` with DP = 4.
@@ -73,6 +81,31 @@ fn data32(comptime v: u32) []const Word {
 fn xars(comptime n: u3, comptime v: u32) [8]?u32 {
     var regs: [8]?u32 = @splat(null);
     regs[n] = v;
+    return regs;
+}
+
+/// Program-memory operand of the `*XAR7` forms, in M0 RAM.
+const prog = 0x180;
+
+/// Word of the high 64K of program space (`*(pma)`, `*AL` operands) at offset 0x10.
+const high_prog = 0x3F_0010;
+
+fn words32(comptime addr: u32, comptime values: []const u32) []const Word {
+    var out: [2 * values.len]Word = undefined;
+    for (values, 0..) |v, k| {
+        out[2 * k] = .{ .addr = addr + 2 * k, .value = v & 0xFFFF };
+        out[2 * k + 1] = .{ .addr = addr + 2 * k + 1, .value = v >> 16 };
+    }
+    const result = out;
+    return &result;
+}
+
+/// Illegal-instruction vector (19) at 0x26 with VMAP = 0, pointing to 0x9000.
+const illegal_vector: []const Word = &.{ .{ .addr = 0x26, .value = 0x9000 }, .{ .addr = 0x27, .value = 0 } };
+
+fn regs8(comptime pairs: anytype) [8]?u32 {
+    var regs: [8]?u32 = @splat(null);
+    for (pairs) |pair| regs[pair[0]] = pair[1];
     return regs;
 }
 
@@ -616,5 +649,339 @@ pub const entries = [_]Entry{
         .words = &.{0x761E},
         .init = .{ .acc = 5, .sp = 0x500 },
         .expect = .{ .acc = 0, .sp = 0x400, .pc = 0x8000 },
+    },
+
+    // C2xLP-era instructions. Program-memory operands: `*XAR7` at 0x180,
+    // `*(pma)` / `*AL` at 0x3F0010. PM = 0 shifts P left by 1.
+    .{
+        .form = "MAC P,loc,addr",
+        .words = &.{ 0x1400, prog },
+        .init = .{ .dp = 4, .mem = &.{ .{ .addr = data, .value = 3 }, .{ .addr = prog, .value = 0xFFFE } }, .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .xt = 0x0003_0000, .p = 0xFFFF_FFFA, .c = false, .n = false, .z = false },
+        .cycles = 2,
+    },
+    .{
+        .form = "MAC P,loc,loc",
+        .words = &.{ 0x5607, 0x8700 },
+        .init = .{ .dp = 4, .xar = xars(7, prog), .mem = &.{ .{ .addr = data, .value = 3 }, .{ .addr = prog, .value = 4 } }, .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .p = 12, .xar = xars(7, prog + 1) },
+        .cycles = 2,
+    },
+    // MAC P,*XAR7++,*XAR7++: the loc16 update has priority, XAR7 moves once.
+    .{
+        .form = "MAC P,loc,loc",
+        .words = &.{ 0x5607, 0x8787 },
+        .init = .{ .xar = xars(7, prog), .mem = &.{.{ .addr = prog, .value = 5 }}, .acc = 0, .p = 0, .pm = 1 },
+        .expect = .{ .p = 25, .xt = 0x0005_0000, .xar = xars(7, prog + 1) },
+        .cycles = 2,
+    },
+    // RPT #2 || MAC P,*XAR6++,*XAR7++: 3-tap FIR, 1 + (2 + 2) cycles.
+    .{
+        .form = "MAC P,loc,loc",
+        .words = &.{ 0xF602, 0x5607, 0x8786 },
+        .init = .{
+            .xar = regs8(.{ .{ 6, data }, .{ 7, prog } }),
+            .mem = &.{ .{ .addr = data, .value = 1 }, .{ .addr = data + 1, .value = 2 }, .{ .addr = data + 2, .value = 3 }, .{ .addr = prog, .value = 4 }, .{ .addr = prog + 1, .value = 5 }, .{ .addr = prog + 2, .value = 6 } },
+            .acc = 0,
+            .p = 0,
+            .pm = 1,
+        },
+        .expect = .{ .acc = 4 + 10, .p = 18, .xar = regs8(.{ .{ 6, data + 3 }, .{ 7, prog + 3 } }), .pc = 0x8003 },
+        .cycles = 5,
+        .steps = 2,
+    },
+    // High words into ACC, low words into P, both shifted by PM (1: none).
+    .{
+        .form = "DMAC ACC:P,loc,loc",
+        .words = &.{ 0x564B, 0x8700 },
+        .init = .{ .dp = 4, .xar = xars(7, prog), .mem = data32(0x0003_0002) ++ words32(prog, &.{0xFFFF_0005}), .acc = 0x10, .p = 1, .pm = 1 },
+        .expect = .{ .acc = 0xD, .p = 11, .xt = 0x0003_0002, .xar = xars(7, prog + 2), .c = true },
+        .cycles = 2,
+    },
+    .{
+        .form = "QMACL P,loc,loc",
+        .words = &.{ 0x564F, 0xC700 },
+        .init = .{ .dp = 4, .xar = xars(7, prog), .mem = data32(0x4000_0000) ++ words32(prog, &.{8}), .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .p = 2, .xar = xars(7, prog) },
+        .cycles = 2,
+    },
+    // ACC += P unsigned (carry counted in OVC), P = low product bits (PM = 1).
+    .{
+        .form = "IMACL P,loc,loc",
+        .words = &.{ 0x564D, 0x8700 },
+        .init = .{ .dp = 4, .xar = xars(7, prog), .mem = data32(0x0001_0000) ++ words32(prog, &.{3}), .acc = 0xFFFF_FFFF, .p = 1, .pm = 1, .ovc = 0 },
+        .expect = .{ .acc = 0, .p = 0x0003_0000, .c = true, .z = true, .ovc = 1, .xar = xars(7, prog + 2) },
+        .cycles = 2,
+    },
+    .{
+        .form = "XMAC P,loc,*(PA)",
+        .words = &.{ 0x8400, 0x0010 },
+        .init = .{ .dp = 4, .mem = &.{ .{ .addr = data, .value = 3 }, .{ .addr = high_prog, .value = 0xFFFE } }, .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .xt = 0x0003_0000, .p = 0xFFFF_FFFA },
+        .cycles = 2,
+    },
+    // XMACD: also [loc16 + 1] = T.
+    .{
+        .form = "XMACD P,loc,*(PA)",
+        .words = &.{ 0xA400, 0x0010 },
+        .init = .{ .dp = 4, .mem = &.{ .{ .addr = data, .value = 3 }, .{ .addr = high_prog, .value = 0xFFFE } }, .acc = 0x10, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x20, .p = 0xFFFF_FFFA, .mem = &.{.{ .addr = data + 1, .value = 3 }} },
+        .cycles = 2,
+    },
+    .{
+        .form = "MOVA T,loc",
+        .words = &.{0x1000},
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 5 }}, .acc = 0x10, .p = 8, .pm = 0, .xt = 0 },
+        .expect = .{ .acc = 0x20, .xt = 0x0005_0000, .c = false, .n = false, .z = false },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVS T,loc",
+        .words = &.{0x1100},
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 5 }}, .acc = 0x20, .p = 8, .pm = 0, .xt = 0 },
+        .expect = .{ .acc = 0x10, .xt = 0x0005_0000, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MPYS P,T,loc",
+        .words = &.{0x1300},
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xFFFE }}, .xt = 0x0003_0000, .acc = 0x20, .p = 8, .pm = 0 },
+        .expect = .{ .acc = 0x10, .p = 0xFFFF_FFFA, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVAD T,loc",
+        .words = &.{0xA700},
+        .init = .{ .dp = 4, .mem = &.{ .{ .addr = data, .value = 7 }, .{ .addr = data + 1, .value = 0 } }, .acc = 1, .p = 2, .pm = 1, .xt = 0 },
+        .expect = .{ .acc = 3, .xt = 0x0007_0000, .mem = &.{.{ .addr = data + 1, .value = 7 }} },
+        .cycles = 1,
+    },
+    .{
+        .form = "MOVDL XT,loc",
+        .words = &.{0xA600},
+        .init = .{ .dp = 4, .mem = data32(0x1234_5678) },
+        .expect = .{ .xt = 0x1234_5678, .mem = &.{ .{ .addr = data + 2, .value = 0x5678 }, .{ .addr = data + 3, .value = 0x1234 } } },
+        .cycles = 1,
+    },
+    .{
+        .form = "DMOV loc",
+        .words = &.{0xA500},
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xBEEF }} },
+        .expect = .{ .mem = &.{.{ .addr = data + 1, .value = 0xBEEF }} },
+        .cycles = 1,
+    },
+    // DMOV @AL: register modes are illegal instructions (ITRAP, vector 19).
+    .{
+        .form = "DMOV loc",
+        .words = &.{0xA5A9},
+        .init = .{ .vmap = false, .mem = illegal_vector },
+        .expect = .{ .pc = 0x9000, .intm = true },
+        .cycles = 8,
+    },
+    .{
+        .form = "ZALR ACC,loc",
+        .words = &.{ 0x5613, 0x0000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0x8001 }} },
+        .expect = .{ .acc = 0x8001_8000, .n = true, .z = false },
+        .cycles = 1,
+    },
+    // ACC - 0:[loc16] - ~C.
+    .{
+        .form = "SBBU ACC,loc",
+        .words = &.{0x1D00},
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 3 }}, .acc = 0x10, .c = false },
+        .expect = .{ .acc = 0xC, .c = true },
+        .cycles = 1,
+    },
+    .{
+        .form = "ADRK #imm",
+        .words = &.{0xFC05},
+        .init = .{ .arp = 2, .xar = xars(2, 0x100) },
+        .expect = .{ .xar = xars(2, 0x105) },
+        .cycles = 1,
+    },
+    .{
+        .form = "SBRK #imm",
+        .words = &.{0xFD05},
+        .init = .{ .arp = 2, .xar = xars(2, 0x100) },
+        .expect = .{ .xar = xars(2, 0xFB) },
+        .cycles = 1,
+    },
+    .{
+        .form = "XPREAD loc,*(PA)",
+        .words = &.{ 0xAC00, 0x0010 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = high_prog, .value = 0x1234 }} },
+        .expect = .{ .mem = &.{.{ .addr = data, .value = 0x1234 }} },
+        .cycles = 2,
+    },
+    // RPT #1 || XPREAD *XAR4++,*(pma): the program address is post-incremented.
+    .{
+        .form = "XPREAD loc,*(PA)",
+        .words = &.{ 0xF601, 0xAC84, 0x0010 },
+        .init = .{ .xar = xars(4, data), .mem = &.{ .{ .addr = high_prog, .value = 0x1234 }, .{ .addr = high_prog + 1, .value = 0x5678 } } },
+        .expect = .{ .xar = xars(4, data + 2), .mem = &.{ .{ .addr = data, .value = 0x1234 }, .{ .addr = data + 1, .value = 0x5678 } } },
+        .cycles = 1 + 3,
+        .steps = 2,
+    },
+    .{
+        .form = "XPREAD loc,*AL",
+        .words = &.{ 0x563C, 0x0000 },
+        .init = .{ .dp = 4, .acc = 0x10, .mem = &.{.{ .addr = high_prog, .value = 0x1234 }} },
+        .expect = .{ .mem = &.{.{ .addr = data, .value = 0x1234 }} },
+        .cycles = 4,
+    },
+    // Program write to the boot ROM: the write is ignored.
+    .{
+        .form = "XPWRITE *AL,loc",
+        .words = &.{ 0x563D, 0x0000 },
+        .init = .{ .dp = 4, .acc = 0x10, .mem = &.{ .{ .addr = data, .value = 0x5555 }, .{ .addr = high_prog, .value = 0x1234 } } },
+        .expect = .{ .pc = 0x8002, .mem = &.{.{ .addr = high_prog, .value = 0x1234 }} },
+        .cycles = 4,
+    },
+    // No I/O space on the supported devices.
+    .{ .form = "IN loc,*(PA)", .words = &.{ 0xB400, 0x0300 }, .failure = error.IoSpaceUnavailable },
+    .{ .form = "OUT *(PA),loc", .words = &.{ 0xBC00, 0x0300 }, .failure = error.IoSpaceUnavailable },
+    .{ .form = "UOUT *(PA),loc", .words = &.{ 0xB000, 0x0300 }, .failure = error.IoSpaceUnavailable },
+    // LOOPZ/LOOPNZ: one test per execution, branching to itself while looping.
+    .{
+        .form = "LOOPZ loc,#imm",
+        .words = &.{ 0x2C00, 0x0004 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0xFFFB }} },
+        .expect = .{ .pc = 0x8000, .loop = true, .z = true, .n = false },
+        .cycles = 5,
+    },
+    .{
+        .form = "LOOPZ loc,#imm",
+        .words = &.{ 0x2C00, 0x0004 },
+        .init = .{ .dp = 4, .loop = true, .mem = &.{.{ .addr = data, .value = 0x0004 }} },
+        .expect = .{ .pc = 0x8002, .loop = false, .z = false },
+        .cycles = 5,
+    },
+    .{
+        .form = "LOOPNZ loc,#imm",
+        .words = &.{ 0x2E00, 0x8000 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0x8000 }} },
+        .expect = .{ .pc = 0x8000, .loop = true, .n = true },
+        .cycles = 5,
+    },
+    // C2xLP-compatible flow: targets in the high 64K of program space.
+    .{
+        .form = "XB *AL",
+        .words = &.{0x5614},
+        .init = .{ .acc = 0x1234 },
+        .expect = .{ .pc = 0x3F_1234 },
+        .cycles = 7,
+    },
+    .{
+        .form = "XB addr,COND",
+        .words = &.{ 0x56D1, 0x1234 },
+        .init = .{ .z = true },
+        .expect = .{ .pc = 0x3F_1234 },
+        .cycles = 7,
+    },
+    .{
+        .form = "XB addr,COND",
+        .words = &.{ 0x56D1, 0x1234 },
+        .init = .{ .z = false },
+        .expect = .{ .pc = 0x8002 },
+        .cycles = 4,
+    },
+    .{
+        .form = "XB addr,loc,ARPn",
+        .words = &.{ 0x3E73, 0x1234 },
+        .expect = .{ .pc = 0x3F_1234, .arp = 3 },
+        .cycles = 4,
+    },
+    .{
+        .form = "XCALL *AL",
+        .words = &.{0x5634},
+        .init = .{ .acc = 0x1234 },
+        .expect = .{ .pc = 0x3F_1234, .sp = 0x401, .mem = &.{.{ .addr = 0x400, .value = 0x8001 }} },
+        .cycles = 7,
+    },
+    .{
+        .form = "XCALL addr,COND",
+        .words = &.{ 0x56EF, 0x1234 },
+        .expect = .{ .pc = 0x3F_1234, .sp = 0x401, .mem = &.{.{ .addr = 0x400, .value = 0x8002 }} },
+        .cycles = 7,
+    },
+    .{
+        .form = "XCALL addr,loc,ARPn",
+        .words = &.{ 0x3E6D, 0x1234 },
+        .expect = .{ .pc = 0x3F_1234, .arp = 5, .sp = 0x401, .mem = &.{.{ .addr = 0x400, .value = 0x8002 }} },
+        .cycles = 4,
+    },
+    .{
+        .form = "XRETC COND",
+        .words = &.{0x56FF},
+        .init = .{ .sp = 0x401, .mem = &.{.{ .addr = 0x400, .value = 0x2000 }} },
+        .expect = .{ .pc = 0x3F_2000, .sp = 0x400 },
+        .cycles = 7,
+    },
+    .{
+        .form = "XRETC COND",
+        .words = &.{0x56F1},
+        .init = .{ .z = false, .sp = 0x401 },
+        .expect = .{ .pc = 0x8001, .sp = 0x401 },
+        .cycles = 4,
+    },
+    // XBANZ pma,*--: AR[ARP] = 3 taken, then XAR[ARP] decremented.
+    .{
+        .form = "XBANZ addr,loc",
+        .words = &.{ 0x560B, 0x1234 },
+        .init = .{ .arp = 2, .xar = xars(2, 3) },
+        .expect = .{ .pc = 0x3F_1234, .xar = xars(2, 2) },
+        .cycles = 4,
+    },
+    .{
+        .form = "XBANZ addr,loc",
+        .words = &.{ 0x560B, 0x1234 },
+        .init = .{ .arp = 2, .xar = xars(2, 0x0001_0000) },
+        .expect = .{ .pc = 0x8002, .xar = xars(2, 0xFFFF) },
+        .cycles = 2,
+    },
+    // XBANZ pma,*0++,ARP2: XAR1 += AR0, then ARP = 2.
+    .{
+        .form = "XBANZ addr,loc,ARPn",
+        .words = &.{ 0x3E4A, 0x1234 },
+        .init = .{ .arp = 1, .xar = regs8(.{ .{ 0, 0x10 }, .{ 1, 5 } }) },
+        .expect = .{ .pc = 0x3F_1234, .arp = 2, .xar = xars(1, 0x15) },
+        .cycles = 4,
+    },
+    // MACF32 R7H,R3H,@0x0,*XAR7++: R3H += R2H, R2H = [mem32] * Prog[XAR7++].
+    .{
+        .form = "MACF32 RnH,RnH,loc,loc",
+        .words = &.{ 0xE250, 0x1F00 },
+        .init = .{
+            .dp = 4,
+            .xar = xars(7, prog),
+            .rh = regs8(.{ .{ 2, 0x4000_0000 }, .{ 3, 0x3F80_0000 } }),
+            .mem = data32(0x4040_0000) ++ words32(prog, &.{0x4080_0000}),
+        },
+        .expect = .{ .rh = regs8(.{ .{ 2, 0x4140_0000 }, .{ 3, 0x4040_0000 } }), .xar = xars(7, prog + 2) },
+    },
+    // RPT #1 || MACF32 R7H,R3H,*XAR4++,*XAR7++: the second repetition uses R7H/R6H.
+    .{
+        .form = "MACF32 RnH,RnH,loc,loc",
+        .words = &.{ 0xF601, 0xE250, 0x1F84 },
+        .init = .{
+            .xar = regs8(.{ .{ 4, data }, .{ 7, prog } }),
+            .rh = regs8(.{ .{ 2, 0 }, .{ 3, 0 }, .{ 6, 0 }, .{ 7, 0 } }),
+            .mem = words32(data, &.{ 0x4000_0000, 0x4040_0000 }) ++ words32(prog, &.{ 0x4080_0000, 0x40A0_0000 }),
+        },
+        .expect = .{
+            .rh = regs8(.{ .{ 2, 0x4100_0000 }, .{ 3, 0 }, .{ 6, 0x4170_0000 }, .{ 7, 0 } }),
+            .xar = regs8(.{ .{ 4, data + 4 }, .{ 7, prog + 4 } }),
+        },
+        .steps = 2,
+    },
+    // RPT #2 || MOV *XAR4++,*(0:16bit): block copy, the address post-incremented.
+    .{
+        .form = "MOV loc,loc",
+        .words = &.{ 0xF602, 0xF584, prog },
+        .init = .{ .xar = xars(4, data), .mem = &.{ .{ .addr = prog, .value = 1 }, .{ .addr = prog + 1, .value = 2 }, .{ .addr = prog + 2, .value = 3 } } },
+        .expect = .{ .xar = xars(4, data + 3), .mem = &.{ .{ .addr = data, .value = 1 }, .{ .addr = data + 1, .value = 2 }, .{ .addr = data + 2, .value = 3 } } },
+        .cycles = 1 + 4,
+        .steps = 2,
     },
 };

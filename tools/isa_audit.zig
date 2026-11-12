@@ -329,7 +329,8 @@ test "classification against the decoder" {
     try t.expectEqualStrings("*+XARn[3bit]", shifted.modes);
     // MOVL ACC,*AR6%++ (circular addressing, loc byte 0b10_111_110 is not resolved by the CPU).
     try t.expectEqual(Status.unsupported_mode, (try classify(arena, "x", 0, "MOVL ACC, *AR6%++", 0x06BE, 0, 1)).status);
-    try t.expectEqual(Status.unknown_opcode, (try classify(arena, "x", 0, "SBRK #1", 0xFD01, 0, 1)).status);
+    // VSATON: VCU0/VCU2, on none of the supported devices.
+    try t.expectEqual(Status.unknown_opcode, (try classify(arena, "x", 0, "VSATON", 0xE506, 0, 1)).status);
     const parallel = try classify(arena, "x", 0, "MPYF32 R5H, R0H, R4H || MOV32 R3H, *+XAR4[4]", 0xE308, 0x2BE4, 2);
     try t.expectEqualStrings("MPYF32", parallel.mnemonic);
     try t.expectEqualStrings("MPYF32 RaH, RaH, RaH || MOV32 RaH, loc", parallel.form);

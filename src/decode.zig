@@ -5,9 +5,9 @@
 //! Decoding is pure: addressing modes are resolved, and memory accessed, only at
 //! execution time (`cpu.zig`).
 //!
-//! Coverage: the C28x integer instruction set except the instructions kept for
-//! C2xLP compatibility (MAC/XMAC family, program and I/O space moves, LOOPZ/LOOPNZ,
-//! XB/XCALL/XRETC/XBANZ, ...); of the extensions, the subset emitted by the
+//! Coverage: the C28x integer instruction set, including the instructions kept
+//! for C2xLP source compatibility (MAC/XMAC family, program and I/O space moves,
+//! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); of the extensions, the subset emitted by the
 //! compiler for the firmware in `examples/` and for production bootloader
 //! firmware (FPU32, TMU, the FPU64 moves and conversions of doubles, the VCU
 //! CRC-32 instructions). Decoded as in C28x object mode (OBJMODE = 1).
@@ -344,6 +344,44 @@ pub const Op = enum {
     // BAR 16bitOffset,ARn,ARm,EQ/NEQ (reg = n, reg2 = m, cond = EQ or NEQ code).
     bar,
 
+    // Instructions kept for C2xLP source compatibility, valid C28x code. Program
+    // memory operands: `0:pma` addresses the low 64K, `*(pma)` and `*AL` the high
+    // 64K (0x3F0000 + address), `*XAR7/++` the whole space (reg = 1 for `*XAR7++`).
+    mac_p_loc16_pma, // MAC P,loc16,0:pma (imm = pma)
+    mac_p_loc16_xar7, // MAC P,loc16,*XAR7/++
+    dmac_loc32_xar7, // DMAC ACC:P,loc32,*XAR7/++
+    qmacl_loc32_xar7, // QMACL P,loc32,*XAR7/++
+    imacl_loc32_xar7, // IMACL P,loc32,*XAR7/++
+    xmac_loc16_pma, // XMAC P,loc16,*(pma) (imm = pma)
+    xmacd_loc16_pma, // XMACD P,loc16,*(pma) (imm = pma)
+    mova_t_loc16, // MOVA T,loc16
+    movs_t_loc16, // MOVS T,loc16
+    movad_t_loc16, // MOVAD T,loc16
+    movdl_xt_loc32, // MOVDL XT,loc32
+    mpys_p_t_loc16, // MPYS P,T,loc16
+    dmov_loc16, // DMOV loc16
+    zalr_acc_loc16, // ZALR ACC,loc16
+    sbbu_acc_loc16, // SBBU ACC,loc16
+    adrk_imm8, // ADRK #8bit
+    sbrk_imm8, // SBRK #8bit
+    xpread_loc16_pma, // XPREAD loc16,*(pma) (imm = pma)
+    xpread_loc16_al, // XPREAD loc16,*AL
+    xpwrite_al_loc16, // XPWRITE *AL,loc16
+    in_loc16_pa, // IN loc16,*(PA) (imm = PA)
+    out_pa_loc16, // OUT *(PA),loc16 (imm = PA)
+    uout_pa_loc16, // UOUT *(PA),loc16 (imm = PA)
+    loopz_loc16_imm16, // LOOPZ loc16,#16bit
+    loopnz_loc16_imm16, // LOOPNZ loc16,#16bit
+    xb_al, // XB *AL
+    xb_pma_arpn, // XB pma,*,ARPn (imm = pma, reg = n)
+    xb_pma_cond, // XB pma,COND (imm = pma)
+    xcall_al, // XCALL *AL
+    xcall_pma_arpn, // XCALL pma,*,ARPn (imm = pma, reg = n)
+    xcall_pma_cond, // XCALL pma,COND (imm = pma)
+    xretc_cond, // XRETC COND
+    xbanz, // XBANZ pma,*ind (imm = pma, shift = `NormStep` of *ind)
+    xbanz_arpn, // XBANZ pma,*ind,ARPn (imm = pma, shift = `NormStep` of *ind, reg = n)
+
     // FPU (single precision subset of FPU64).
     mov32_rah_mem32, // MOV32 RaH,mem32{,CNDF}
     mov32_mem32_rah, // MOV32 mem32,RaH
@@ -398,6 +436,9 @@ pub const Op = enum {
     macf32_r3_mov32_load,
     // MACF32 R7H,R6H,RaH,RbH,RcH || MOV32 RdH,mem32: R7H += R6H, RaH = RbH * RcH.
     macf32_r7_mov32_load,
+    // MACF32 RaH,RbH,mem32,*XAR7++ (documented as R7H,R3H): RbH += R(b-1)H,
+    // R(b-1)H = [mem32] * Prog[*XAR7++]; repetitions alternate with RaH and R(a-1)H.
+    macf32_mem32_xar7,
 
     // Parallel FPU pairs on registers only.
     // MPYF32 RaH,RbH,RcH || ADDF32 RdH,ReH,RfH (imm = ReH | RfH << 3); also
@@ -604,7 +645,7 @@ pub const Op = enum {
             .maxf32_imm, .maxf32_mov32 => "MAXF32",
             .minf32_imm, .minf32_mov32 => "MINF32",
             .mpyf32_addf32, .mpyf32_subf32 => "MPYF32",
-            .macf32_r3_mov32_load, .macf32_r7_mov32_load => "MACF32",
+            .macf32_r3_mov32_load, .macf32_r7_mov32_load, .macf32_mem32_xar7 => "MACF32",
             .mpy2pif32 => "MPY2PIF32",
             .div2pif32 => "DIV2PIF32",
             .divf32 => "DIVF32",
@@ -693,6 +734,33 @@ pub const Op = enum {
             .lret => "LRET",
             .lrete => "LRETE",
             .bar => "BAR",
+            .mac_p_loc16_pma, .mac_p_loc16_xar7 => "MAC",
+            .dmac_loc32_xar7 => "DMAC",
+            .qmacl_loc32_xar7 => "QMACL",
+            .imacl_loc32_xar7 => "IMACL",
+            .xmac_loc16_pma => "XMAC",
+            .xmacd_loc16_pma => "XMACD",
+            .mova_t_loc16 => "MOVA",
+            .movs_t_loc16 => "MOVS",
+            .movad_t_loc16 => "MOVAD",
+            .movdl_xt_loc32 => "MOVDL",
+            .mpys_p_t_loc16 => "MPYS",
+            .dmov_loc16 => "DMOV",
+            .zalr_acc_loc16 => "ZALR",
+            .sbbu_acc_loc16 => "SBBU",
+            .adrk_imm8 => "ADRK",
+            .sbrk_imm8 => "SBRK",
+            .xpread_loc16_pma, .xpread_loc16_al => "XPREAD",
+            .xpwrite_al_loc16 => "XPWRITE",
+            .in_loc16_pa => "IN",
+            .out_pa_loc16 => "OUT",
+            .uout_pa_loc16 => "UOUT",
+            .loopz_loc16_imm16 => "LOOPZ",
+            .loopnz_loc16_imm16 => "LOOPNZ",
+            .xb_al, .xb_pma_arpn, .xb_pma_cond => "XB",
+            .xcall_al, .xcall_pma_arpn, .xcall_pma_cond => "XCALL",
+            .xretc_cond => "XRETC",
+            .xbanz, .xbanz_arpn => "XBANZ",
         };
     }
 
@@ -736,6 +804,25 @@ pub const Op = enum {
             .movh_loc16_acc_shift,
             .sqra_loc16,
             .sqrs_loc16,
+            .mac_p_loc16_pma,
+            .mac_p_loc16_xar7,
+            .dmac_loc32_xar7,
+            .qmacl_loc32_xar7,
+            .imacl_loc32_xar7,
+            .xmac_loc16_pma,
+            .xmacd_loc16_pma,
+            .mova_t_loc16,
+            .movs_t_loc16,
+            .movdl_xt_loc32,
+            .mpys_p_t_loc16,
+            .dmov_loc16,
+            .xpread_loc16_pma,
+            .xpread_loc16_al,
+            .xpwrite_al_loc16,
+            .in_loc16_pa,
+            .out_pa_loc16,
+            .uout_pa_loc16,
+            .macf32_mem32_xar7,
             => true,
             else => false,
         };
@@ -804,9 +891,25 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0x0D => .{ .op = .addu_acc_loc16, .loc = lo },
         0x0E => .{ .op = .movu_acc_loc16, .loc = lo },
         0x0F => .{ .op = .cmpl_acc_loc32, .loc = lo },
-        // Aliases of MOVA/MOVS/MOVP T,@T.
-        0x10 => if (lo == 0xAC) .{ .op = .addl_acc_p_pm } else null,
-        0x11 => if (lo == 0xAC) .{ .op = .subl_acc_p_pm } else null,
+        // MOVA/MOVS/MOVP T,@T are aliases of ADDL/SUBL/MOVL ACC,P<<PM.
+        0x10 => if (lo == 0xAC) .{ .op = .addl_acc_p_pm } else .{ .op = .mova_t_loc16, .loc = lo },
+        0x11 => if (lo == 0xAC) .{ .op = .subl_acc_p_pm } else .{ .op = .movs_t_loc16, .loc = lo },
+        0x13 => .{ .op = .mpys_p_t_loc16, .loc = lo },
+        0x14 => .{ .op = .mac_p_loc16_pma, .size = 2, .loc = lo, .imm = w1 },
+        0x1D => .{ .op = .sbbu_acc_loc16, .loc = lo },
+        0x2C => .{ .op = .loopz_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
+        0x2E => .{ .op = .loopnz_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
+        0x84 => .{ .op = .xmac_loc16_pma, .size = 2, .loc = lo, .imm = w1 },
+        0xA4 => .{ .op = .xmacd_loc16_pma, .size = 2, .loc = lo, .imm = w1 },
+        0xA5 => .{ .op = .dmov_loc16, .loc = lo },
+        0xA6 => .{ .op = .movdl_xt_loc32, .loc = lo },
+        0xA7 => .{ .op = .movad_t_loc16, .loc = lo },
+        0xAC => .{ .op = .xpread_loc16_pma, .size = 2, .loc = lo, .imm = w1 },
+        0xB0 => .{ .op = .uout_pa_loc16, .size = 2, .loc = lo, .imm = w1 },
+        0xB4 => .{ .op = .in_loc16_pa, .size = 2, .loc = lo, .imm = w1 },
+        0xBC => .{ .op = .out_pa_loc16, .size = 2, .loc = lo, .imm = w1 },
+        0xFC => .{ .op = .adrk_imm8, .imm = lo },
+        0xFD => .{ .op = .sbrk_imm8, .imm = lo },
         0x15 => .{ .op = .mpya_p_loc16_imm16, .size = 2, .loc = lo, .imm = w1 },
         0x12 => .{ .op = .mpy_acc_t_loc16, .loc = lo },
         0x16 => if (lo == 0xAC) .{ .op = .movl_acc_p_pm } else .{ .op = .movp_t_loc16, .loc = lo },
@@ -850,6 +953,16 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x58...0x5F => .{ .op = .mov_xarn_pc, .reg = @truncate(lo) },
             0x10...0x1F => .{ .op = .or_acc_imm16_shift, .size = 2, .shift = @truncate(lo & 0xF), .imm = w1 },
             0x60...0x67 => .{ .op = .lcr_xarn, .reg = @truncate(lo) },
+            // XBANZ pma,*ind,ARPn: *, *++, *--, *0++, *0-- by groups of eight.
+            0x30...0x57 => .{ .op = .xbanz_arpn, .size = 2, .reg = @truncate(lo), .imm = w1, .shift = switch ((lo - 0x30) >> 3) {
+                0 => @backingInt(NormStep.none),
+                1 => @backingInt(NormStep.inc),
+                2 => @backingInt(NormStep.dec),
+                3 => @backingInt(NormStep.inc_ar0),
+                else => @backingInt(NormStep.dec_ar0),
+            } },
+            0x68...0x6F => .{ .op = .xcall_pma_arpn, .size = 2, .reg = @truncate(lo), .imm = w1 },
+            0x70...0x77 => .{ .op = .xb_pma_arpn, .size = 2, .reg = @truncate(lo), .imm = w1 },
             else => null,
         },
         0x40...0x4F => .{ .op = .tbit_loc16_bit, .loc = lo, .imm = hi & 0xF },
@@ -999,6 +1112,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x02 => .{ .op = .mov32_mem32_ral, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x03 => .{ .op = .mov32_mem32_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x13 => .{ .op = .mov16_mem16_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            // Second word xxbb baaa LLLL LLLL.
+            0x50 => .{ .op = .macf32_mem32_xar7, .size = 2, .reg = @truncate(w1 >> 8), .reg2 = @truncate(w1 >> 11), .loc = @truncate(w1) },
             0x70 => fpuRegs(.mpy2pif32, w1),
             0x71 => fpuRegs(.div2pif32, w1),
             0x74 => fpuRegs(.divf32, w1),
@@ -1102,6 +1217,24 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x05 => .{ .op = .impyl_p_xt_loc32, .size = 2, .loc = loc },
         0x06 => locOnly(.mov_acc_loc16_t, w1),
         0x08 => .{ .op = .and_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
+        // Second word 1x00 0111 LLLL LLLL: *XAR7 (x = 1) or *XAR7++ (x = 0).
+        0x07 => xar7Prog(.mac_p_loc16_xar7, w1),
+        0x4B => xar7Prog(.dmac_loc32_xar7, w1),
+        0x4D => xar7Prog(.imacl_loc32_xar7, w1),
+        0x4F => xar7Prog(.qmacl_loc32_xar7, w1),
+        0x0A => .{ .op = .xbanz, .size = 2, .imm = w1, .shift = @backingInt(NormStep.inc) },
+        0x0B => .{ .op = .xbanz, .size = 2, .imm = w1, .shift = @backingInt(NormStep.dec) },
+        0x0C => .{ .op = .xbanz, .size = 2, .imm = w1, .shift = @backingInt(NormStep.none) },
+        0x0E => .{ .op = .xbanz, .size = 2, .imm = w1, .shift = @backingInt(NormStep.inc_ar0) },
+        0x0F => .{ .op = .xbanz, .size = 2, .imm = w1, .shift = @backingInt(NormStep.dec_ar0) },
+        0x13 => locOnly(.zalr_acc_loc16, w1),
+        0x14 => .{ .op = .xb_al },
+        0x34 => .{ .op = .xcall_al },
+        0x3C => locOnly(.xpread_loc16_al, w1),
+        0x3D => locOnly(.xpwrite_al_loc16, w1),
+        0xD0...0xDF => .{ .op = .xb_pma_cond, .size = 2, .cond = @truncate(lo), .imm = w1 },
+        0xE0...0xEF => .{ .op = .xcall_pma_cond, .size = 2, .cond = @truncate(lo), .imm = w1 },
+        0xF0...0xFF => .{ .op = .xretc_cond, .cond = @truncate(lo) },
         // Second word 0000 BBBB LLLL LLLL.
         0x09 => if (w1 >> 12 == 0) .{ .op = .tclr_loc16_bit, .size = 2, .loc = loc, .imm = (w1 >> 8) & 0xF } else null,
         0x0D => if (w1 >> 12 == 0) .{ .op = .tset_loc16_bit, .size = 2, .loc = loc, .imm = (w1 >> 8) & 0xF } else null,
@@ -1189,6 +1322,16 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0xA0...0xAF => .{ .op = .lsl64_imm, .shift = @as(u5, @truncate(lo & 0xF)) + 1 },
         0xB0...0xBF => .{ .op = .movb_loc16_imm8_cond, .size = 2, .loc = loc, .imm = w1 >> 8, .cond = @truncate(lo) },
         0xC0...0xCF => .{ .op = .bf_cond, .size = 2, .cond = @truncate(lo), .imm = w1 },
+        else => null,
+    };
+}
+
+/// MAC family with a `*XAR7` / `*XAR7++` program-memory operand: second word
+/// 1100 0111 LLLL LLLL (`*XAR7`) or 1000 0111 LLLL LLLL (`*XAR7++`, reg = 1).
+fn xar7Prog(op: Op, w1: u16) ?Instruction {
+    return switch (w1 >> 8) {
+        0xC7 => .{ .op = op, .size = 2, .loc = @truncate(w1) },
+        0x87 => .{ .op = op, .size = 2, .loc = @truncate(w1), .reg = 1 },
         else => null,
     };
 }
