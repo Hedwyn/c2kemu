@@ -31,7 +31,7 @@ to it. The constraints come from what is emulated:
 
 | Requirement | Flag |
 |---|---|
-| ELF output | `--abi=eabi` |
+| Executable format | `--abi=eabi` (ELF) or `--abi=coffabi` (COFF) |
 | C28x object mode, large memory model | `-v28 -ml -mt` |
 | Device: F28P65x CPU1, F28004x | linker command file and driverlib of the device (`f28p65x`, `f28004x`), `--define=CPU1` |
 
@@ -89,7 +89,7 @@ hex2000 --romwidth=16 --memwidth=16 -i -o fw.hex fw.out
 
 `examples/led_blink/Makefile`: `--opt_level=off`, `--define=RAM`, and the
 C2000Ware RAM linker command file (`28p65x_generic_ram_lnk_cpu1.cmd`). The
-image is loaded as a debug probe would and starts at its ELF entry point.
+image is loaded as a debug probe would and starts at its entry point.
 
 ## Check your firmware before running it
 

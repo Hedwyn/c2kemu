@@ -41,8 +41,8 @@ F280041; LAUNCHXL-F280049C board preset), CPU1.
 ## Features
 
 * C28x core with FPU, TMU and VCRC instructions, per-instruction cycle counts
-* Loads ELF executables and Intel hex images; several images per run (e.g.
-  bootloader and application)
+* Loads ELF and COFF executables and Intel hex images; several images per run
+  (e.g. bootloader and application)
 * Boot from flash or from RAM, device resets (watchdog, reset pin, power
   cycle) with RAM kept across warm resets
 * On-chip peripherals: clocks and PLL, watchdog, GPIO, CPU timers, I2C, MCAN

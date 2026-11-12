@@ -24,6 +24,7 @@ pub const gpio = @import("gpio.zig");
 pub const flash = @import("flash.zig");
 pub const reset = @import("reset.zig");
 pub const peripherals = @import("peripherals.zig");
+pub const coff = @import("coff.zig");
 pub const elf = @import("elf.zig");
 pub const ihex = @import("ihex.zig");
 pub const loader = @import("loader.zig");

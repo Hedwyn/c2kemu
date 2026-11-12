@@ -7,6 +7,8 @@
  *  - .TI.noinit (variables declared __attribute__((noinit))) gets its own RAM
  *    block, left untouched by the RTS init, so it survives a warm reset.
  *  - With --define=FLASH_API, the flash API library code also runs from RAM.
+ *  - --define=APP_ORIGIN=<address> links the image for an application slot at
+ *    that bank 0 address instead of 0x80000, as behind a bootloader.
  *
  * Portions derived from C2000Ware (c) Texas Instruments Incorporated, BSD-3-Clause.
  *
@@ -15,9 +17,13 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#ifndef APP_ORIGIN
+#define APP_ORIGIN 0x080000
+#endif
+
 MEMORY
 {
-   BEGIN            : origin = 0x080000, length = 0x000002
+   BEGIN            : origin = APP_ORIGIN, length = 0x000002
 
    BOOT_RSVD        : origin = 0x000002, length = 0x0001AF     /* Boot ROM stack */
    RAMM0            : origin = 0x0001B1, length = 0x00024F
@@ -37,7 +43,7 @@ MEMORY
 
    RAMGS0           : origin = 0x010000, length = 0x002000
 
-   FLASH_BANK0      : origin = 0x080002, length = 0x01FFFE
+   FLASH_BANK0      : origin = APP_ORIGIN + 2, length = 0x0A0000 - (APP_ORIGIN + 2)
    FLASH_BANK1      : origin = 0x0A0000, length = 0x020000
    /* Bank 2 is left free for flash_program, which erases and programs it. */
 

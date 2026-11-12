@@ -3,13 +3,19 @@
 #
 # Flags are those of production firmware: EABI, -O4, hardware FPU + TMU0,
 # flash-linked image booting from 0x80000, RAM functions copied by the RTS boot
-# through the BINIT table, LZSS-compressed init tables, prebuilt C2000Ware
-# libraries. Device-specific settings come from device.mk (`DEVICE=...`) and
+# through the BINIT table, LZSS-compressed init tables (EABI only: COFF builds,
+# `ABI=coffabi`, keep plain tables), prebuilt C2000Ware libraries.
+# Device-specific settings come from device.mk (`DEVICE=...`) and
 # common/<device>/ (clock configuration, linker command file).
 #
 # A per-example Makefile sets NAME, SRCS, DEVICES (devices it is ported to) and
 # optionally CMD (linker command file), LIBS, EXTRA_CFLAGS and EXTRA_LFLAGS,
 # then includes this file.
+#
+# `APP_ORIGIN=<address>` links the image for an application slot at that flash
+# address instead of 0x80000, as behind a bootloader (F28P65x; outputs in
+# $(OUT)/slot/).
+#
 # Outputs, in $(OUT) (see device.mk): $(NAME).out, .map, the dis2000 listing
 # $(NAME).dis, read by the ISA coverage audit (tools/isa_audit.zig), and the
 # hex2000 Intel hex image $(NAME).hex (16-bit word addresses), as flash
@@ -26,7 +32,7 @@ include $(dir $(COMMON_MK))device.mk
 BOARD := $(COMMON)/$(DEVICE)
 CMD ?= $(BOARD)/flash_lnk.cmd
 
-CFLAGS := --abi=eabi -v28 -ml -mt $(FLOAT_FLAGS) $(TMU_FLAGS) \
+CFLAGS := --abi=$(ABI) -v28 -ml -mt $(FLOAT_FLAGS) $(TMU_FLAGS) \
           --opt_level=4 --ramfunc=on \
           --define=CPU1 --define=_FLASH --define=$(BOARD_DEFINE) \
           --diag_warning=225 --diag_suppress=10063 \
@@ -34,9 +40,15 @@ CFLAGS := --abi=eabi -v28 -ml -mt $(FLOAT_FLAGS) $(TMU_FLAGS) \
           -I$(BOARD) $(EXTRA_CFLAGS)
 
 LFLAGS := --entry_point=code_start --stack_size=0x3F8 --heap_size=0x200 \
-          --cinit_compression=lzss --rom_model \
+          $(if $(filter eabi,$(ABI)),--cinit_compression=lzss) --rom_model \
           -i$(CGT)/lib -i$(FAPI)/lib $(EXTRA_LFLAGS) $(CMD) \
           $(LIBS) $(DRV)/ccs/Release/$(DRIVERLIB) -l$(RTS_LIB)
+
+ifneq ($(APP_ORIGIN),)
+OUT    := $(OUT)/slot
+# Before the linker command file, which reads it.
+LFLAGS := --define=APP_ORIGIN=$(APP_ORIGIN) $(LFLAGS)
+endif
 
 ALL_SRCS := $(SRCS) $(COMMON)/board.c $(CODESTART)
 TARGET   := $(OUT)/$(NAME)
@@ -56,6 +68,6 @@ $(TARGET).hex: $(TARGET).out
 
 clean:
 	rm -f *.obj *.out *.map *.dis *.hex
-	rm -rf $(filter-out $(DEFAULT_DEVICE),$(KNOWN_DEVICES))
+	rm -rf slot $(filter-out $(DEFAULT_DEVICE),$(KNOWN_DEVICES))
 
 .PHONY: all clean

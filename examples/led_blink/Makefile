@@ -4,7 +4,7 @@ DEVICES := f28p65x f28004x
 
 include ../device.mk
 
-CFLAGS := --abi=eabi -v28 -ml -mt $(FLOAT_FLAGS) --opt_level=off \
+CFLAGS := --abi=$(ABI) -v28 -ml -mt $(FLOAT_FLAGS) --opt_level=off \
           --define=CPU1 --define=RAM --define=$(BOARD_DEFINE) \
           --diag_warning=225 --diag_suppress=10063 \
           -I$(CGT)/include -I$(C2000WARE) -I$(DEV)/include -I$(DRV)

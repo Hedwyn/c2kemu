@@ -1,10 +1,10 @@
 //! Command-line entry point: loads a C28x executable into the memory of the
 //! emulated device (F28P65x CPU1 unless the board file names another), along
-//! with other program images (ELF or Intel hex, `--load`) and the flash content
-//! saved by a previous run (`--flash_image`, saved again at the end), prints its
-//! sections and global symbols, then runs it from its entry point (the device's
-//! flash entry for flash images, as after a device reset, or the ELF entry
-//! point, as after a debugger load) until a cycle budget or emulated time limit
+//! with other program images (ELF, COFF or Intel hex, `--load`) and the flash
+//! content saved by a previous run (`--flash_image`, saved again at the end),
+//! prints its sections and global symbols, then runs it from its entry point
+//! (the device's flash entry for flash images, as after a device reset, or the
+//! image's own entry point, as after a debugger load or a bootloader jump) until a cycle budget or emulated time limit
 //! is spent, an `ESTOP0` is hit, optionally a given symbol is reached, or Ctrl-C
 //! is pressed (exports are then finalized). Device resets (watchdog, simulated
 //! resets) restart execution from that entry point without stopping the run.
@@ -60,7 +60,7 @@ const Args = struct {
 const Options = struct {
     max_cycles: ?u64 = null,
     max_time: ?[]const u8 = null,
-    boot: emu.loader.Boot = .auto,
+    boot: ?[]const u8 = null,
     stop_at: ?[]const u8 = null,
     log_pins: bool = false,
     log_bus: ?[]const u8 = null,
@@ -81,13 +81,13 @@ const Options = struct {
 };
 
 const arg_doc = [_]easycli.ArgInfo{
-    .{ .name = "program", .help = "C28x executable (.out) or Intel hex image (hex2000 --romwidth=16 --memwidth=16) to load and run" },
+    .{ .name = "program", .help = "C28x executable (.out, ELF or COFF) or Intel hex image (hex2000 --romwidth=16 --memwidth=16) to load and run" },
 };
 
 const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time nor --can)" },
     .{ .name = "max_time", .help = "Stops the run after this much emulated time, e.g. 10s, 250ms, 50us" },
-    .{ .name = "boot", .help = "Start address: flash (device flash entry, 0x80000 on F28P65x: device reset), elf (ELF entry point, debugger load), auto (flash when the image programs the flash entry)" },
+    .{ .name = "boot", .help = "Start address: flash (device flash entry, 0x80000 on F28P65x: device reset), app (entry point of the image: debugger load, or application started by a bootloader; elf is an alias), an address (e.g. 0x88000), auto (flash when the image programs the flash entry, app otherwise) (default: auto)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
     .{ .name = "log_pins", .help = "Prints GPIO pin changes as they happen" },
     .{ .name = "log_bus", .help = "Prints the transactions of the board's virtual buses, comma-separated globs (e.g. i2c.*)" },
@@ -99,7 +99,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
     .{ .name = "board", .help = "Board file (TOML): device, crystal frequency, external resets, parts on the virtual buses" },
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
-    .{ .name = "load", .help = "Other program image loaded after the program, ELF or Intel hex, repeatable (e.g. a bootloader)" },
+    .{ .name = "load", .help = "Other program image loaded after the program, executable or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
     .{ .name = "can", .help = "Bridges CAN modules (MCAN, DCAN) to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0, CANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
@@ -144,6 +144,11 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     } else null;
+    const boot: emu.loader.Boot = if (params.options.boot) |text| emu.loader.Boot.parse(text) orelse {
+        try out.print("invalid --boot {s}: expected auto, flash, app or an address (e.g. 0x88000)\n", .{text});
+        try out.flush();
+        return;
+    } else .auto;
     const paced_slice_ps: u64 = if (params.options.real_time_resolution) |text| emu.timebase.parseDuration(text) catch 0 else default_paced_slice_ps;
     if (paced_slice_ps == 0) {
         try out.print("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)\n", .{params.options.real_time_resolution.?});
@@ -194,7 +199,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
     }
-    // Symbols (--stop_at, --vcd_mark, hooked functions) come from the first ELF image.
+    // Symbols (--stop_at, --vcd_mark, hooked functions) come from the first executable (ELF, COFF).
     const elf: emu.elf.Elf = for (images) |image| {
         if (image.elf) |elf| break elf;
     } else .{ .entry = 0, .sections = &.{}, .segments = &.{}, .symbols = &.{} };
@@ -278,9 +283,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     for (images) |*image| try image.load(&mem);
-    const entry = images[0].entryPoint(params.options.boot, device.flash_entry) catch |err| switch (err) {
+    const entry = images[0].entryPoint(boot, device.flash_entry) catch |err| switch (err) {
         error.NoEntryPoint => {
-            try out.print("{s}: no entry point (Intel hex without start address), use --boot flash\n", .{images[0].name});
+            try out.print("{s}: no entry point (Intel hex without start address), use --boot flash or --boot <address>\n", .{images[0].name});
             try out.flush();
             return;
         },

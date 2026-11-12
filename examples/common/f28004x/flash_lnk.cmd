@@ -1,5 +1,5 @@
 /*
- * Flash linker command file for the F28004x examples (EABI).
+ * Flash linker command file for the F28004x examples (EABI and COFF ABI).
  *
  * Derived from C2000Ware's 28004x_generic_flash_lnk.cmd. Differences:
  *  - Only flash bank 0 is used, so images also fit the single-bank F280041.
@@ -10,6 +10,8 @@
  *  - .TI.noinit (variables declared __attribute__((noinit))) gets its own RAM
  *    block, left untouched by the RTS init, so it survives a warm reset.
  *  - With --define=FLASH_API, the flash API library code also runs from RAM.
+ *  - COFF ABI builds place the COFF section names (.econst, .ebss, .esysmem,
+ *    .pinit) and link the COFF flash API library.
  *
  * Portions derived from C2000Ware (c) Texas Instruments Incorporated, BSD-3-Clause.
  *
@@ -51,21 +53,33 @@ SECTIONS
    .binit           : > FLASH_BANK0, ALIGN(8)
    .switch          : > FLASH_BANK0, ALIGN(8)
    .init_array      : > FLASH_BANK0, ALIGN(8)
+#if defined(__TI_EABI__)
    .const           : > FLASH_BANK0, ALIGN(8)
+#else
+   .econst          : > FLASH_BANK0, ALIGN(8)
+   .pinit           : > FLASH_BANK0, ALIGN(8)
+#endif
    .reset           : > RESET, TYPE = DSECT
 
    .stack           : > RAMM1
+#if defined(__TI_EABI__)
    .bss             : > RAMLS5
    .bss:output      : > RAMLS3
    .data            : > RAMLS5
    .sysmem          : > RAMLS4
+#else
+   .ebss            : > RAMLS5
+   .esysmem         : > RAMLS4
+#endif
    .TI.noinit       : > RAMLS6
 
    GROUP
    {
        .TI.ramfunc
-#if defined(FLASH_API)
+#if defined(FLASH_API) && defined(__TI_EABI__)
        { -l F021_API_F28004x_FPU32_EABI.lib }
+#elif defined(FLASH_API)
+       { -l F021_API_F28004x_FPU32.lib }
 #endif
    } LOAD = FLASH_BANK0, RUN = RAMGS0,
      table(BINIT), ALIGN(8)

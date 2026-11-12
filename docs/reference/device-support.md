@@ -28,7 +28,7 @@ device of its `preset`; default F28P65x):
 | Memory map (RAM, flash banks, OTP, ROM, peripheral frames) | region addresses and sizes, per device |
 | Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model (F28P65x v3, F28004x F021) |
 | Access protection (EALLOW, DCSM) | not modelled |
-| Boot ROM | not emulated: execution starts at 0x80000 or at the ELF entry point |
+| Boot ROM | not emulated: execution starts at 0x80000, at the image's entry point or at a given address |
 | `Device_cal` (analog trims, TI OTP or boot ROM) | returns at once, nothing trimmed |
 
 ## Peripherals

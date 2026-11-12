@@ -4,15 +4,17 @@
 //! included, as a debugger or flash programmer would (CCS, `c2000db flash`).
 //! Uninitialized (NOBITS) memory is left untouched.
 //!
-//! Execution then starts either at the ELF entry point, like after a debugger
-//! load (RAM images such as `led_blink`), or at the device's flash entry point
+//! Execution then starts either at the image's own entry point, like after a
+//! debugger load (RAM images such as `led_blink`) or a jump from a bootloader
+//! (application linked for a flash slot), or at the device's flash entry point
 //! (0x80000 on F28P65x), where a device reset lands when the boot pins select
-//! "boot to flash". The boot ROM itself is not run: the CPU starts from its
-//! reset state.
+//! "boot to flash". The boot ROM and bootloader are not run: the CPU starts from
+//! its reset state, whatever they would have set up (see `Boot.app`).
 //!
-//! Several program images can be loaded in one run (`Image`: ELF executables or
-//! Intel hex files), e.g. a bootloader and an application; images writing the
-//! same addresses are reported by `findOverlaps`, the last one loaded wins.
+//! Several program images can be loaded in one run (`Image`: ELF or COFF
+//! executables, Intel hex files), e.g. a bootloader and an application; images
+//! writing the same addresses are reported by `findOverlaps`, the last one
+//! loaded wins.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -20,6 +22,7 @@
 
 const std = @import("std");
 const elf_mod = @import("elf.zig");
+const coff = @import("coff.zig");
 const memory = @import("memory.zig");
 const ihex = @import("ihex.zig");
 
@@ -30,17 +33,39 @@ const Address = memory.Address;
 pub const Error = error{ OddSegmentSize, AddressOutOfRange } || memory.Error;
 
 /// Where execution starts.
-pub const Boot = enum {
-    /// `flash` when the image programs the flash entry point, `elf` otherwise.
+pub const Boot = union(enum) {
+    /// `flash` when the image programs the flash entry point, `app` otherwise.
     auto,
     /// Device reset with "boot to flash": the device's flash entry point.
     flash,
-    /// Debugger load: the ELF entry point.
-    elf,
+    /// The image's entry point (ELF/COFF entry, Intel hex start address), as
+    /// after a debugger load or a bootloader jump. An image linked for a flash
+    /// slot behind a bootloader runs without it this way, but the CPU and
+    /// peripherals are in their reset state, not in the state the boot ROM and
+    /// bootloader leave: the watchdog in particular is enabled and counting
+    /// since the start, where a bootloader may have disabled or serviced it.
+    /// Device resets restart at the same address.
+    app,
+    /// Given address, as `app` (images without entry point).
+    address: Address,
+
+    /// `auto`, `flash`, `app` (`elf` is accepted as an alias), or an address
+    /// (decimal, or hexadecimal with `0x`).
+    pub fn parse(text: []const u8) ?Boot {
+        if (std.mem.eql(u8, text, "elf")) return .app;
+        if (std.meta.stringToEnum(std.meta.Tag(Boot), text)) |tag| return switch (tag) {
+            .auto => .auto,
+            .flash => .flash,
+            .app => .app,
+            .address => null,
+        };
+        const addr = std.fmt.parseInt(Address, text, 0) catch return null;
+        return if (addr < memory.address_space_words) .{ .address = addr } else null;
+    }
 };
 
-/// Copies the loadable segments of `elf` into `mem` and returns the ELF entry
-/// point (see `entryPoint` for the boot-to-flash alternative).
+/// Copies the loadable segments of `elf` (ELF or COFF) into `mem` and returns
+/// its entry point (see `entryPoint` for the boot-to-flash alternative).
 pub fn load(mem: *Memory, elf: *const Elf) Error!Address {
     for (elf.segments) |segment| {
         if (segment.kind != elf_mod.pt_load or segment.data.len == 0) continue;
@@ -62,7 +87,8 @@ pub fn load(mem: *Memory, elf: *const Elf) Error!Address {
 pub fn entryPoint(elf: *const Elf, boot: Boot, flash_entry: Address) Error!Address {
     const elf_entry = std.math.cast(Address, elf.entry) orelse return error.AddressOutOfRange;
     return switch (boot) {
-        .elf => elf_entry,
+        .app => elf_entry,
+        .address => |addr| addr,
         .flash => flash_entry,
         .auto => if (programsAddress(elf, flash_entry)) flash_entry else elf_entry,
     };
@@ -72,21 +98,27 @@ pub fn entryPoint(elf: *const Elf, boot: Boot, flash_entry: Address) Error!Addre
 pub const Image = struct {
     /// File name, for reports.
     name: []const u8,
-    /// Loadable words: ELF segments at their load address, or hex data.
+    /// Loadable words: executable segments at their load address, or hex data.
     blocks: []const ihex.Block,
-    /// ELF entry point, or hex start address record.
+    /// Executable entry point, or hex start address record.
     entry: ?u32,
-    /// Sections and symbols, ELF images only.
+    /// Sections and symbols, executables (ELF, COFF) only.
     elf: ?Elf,
 
-    pub const ParseError = error{OddSegmentSize} || elf_mod.ParseError || ihex.ParseError;
+    pub const ParseError = error{OddSegmentSize} || elf_mod.ParseError || coff.ParseError || ihex.ParseError;
 
-    /// ELF executable when `bytes` starts with the ELF magic, Intel hex
-    /// otherwise. `bytes` must outlive the image (ELF sections and symbols
-    /// point into it).
+    /// ELF or COFF executable when `bytes` starts with their file header,
+    /// Intel hex otherwise. `bytes` must outlive the image (sections and
+    /// symbols point into it).
     pub fn parse(gpa: std.mem.Allocator, name: []const u8, bytes: []const u8, diag: ?*ihex.Diagnostic) ParseError!Image {
-        if (std.mem.startsWith(u8, bytes, "\x7fELF")) {
-            var elf = try Elf.parse(gpa, bytes);
+        const executable: ?Elf = if (std.mem.startsWith(u8, bytes, "\x7fELF"))
+            try Elf.parse(gpa, bytes)
+        else if (coff.isCoff(bytes))
+            try coff.parse(gpa, bytes)
+        else
+            null;
+        if (executable) |parsed| {
+            var elf = parsed;
             errdefer elf.deinit(gpa);
             return .{ .name = name, .blocks = try elfBlocks(gpa, &elf), .entry = elf.entry, .elf = elf };
         }
@@ -109,14 +141,15 @@ pub const Image = struct {
     }
 
     /// Address the CPU starts from for `boot`, `flash_entry` being the device's
-    /// flash entry point; `.elf` is the image's own entry point, which an Intel
+    /// flash entry point; `.app` is the image's own entry point, which an Intel
     /// hex file may not have.
     pub fn entryPoint(self: *const Image, boot: Boot, flash_entry: Address) (Error || error{NoEntryPoint})!Address {
         const own_entry = self.entry orelse 0;
         if (self.entry != null and own_entry >= memory.address_space_words) return error.AddressOutOfRange;
         return switch (boot) {
             .flash => flash_entry,
-            .elf => if (self.entry != null) @intCast(own_entry) else error.NoEntryPoint,
+            .address => |addr| addr,
+            .app => if (self.entry != null) @intCast(own_entry) else error.NoEntryPoint,
             .auto => if (self.covers(flash_entry))
                 flash_entry
             else if (self.entry != null)
@@ -349,4 +382,59 @@ test "overlapping images" {
     try testing.expectEqual(Overlap{ .first = 0, .second = 1, .start = 0x108, .end = 0x118 }, overlaps[0]);
     try testing.expectError(error.NoEntryPoint, images[0].entryPoint(.auto, test_flash_entry));
     try testing.expectEqual(test_flash_entry, try images[0].entryPoint(.flash, test_flash_entry));
+}
+
+test "COFF executable loads as an image with symbols" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const bytes = @embedFile("led_blink_coff");
+
+    var image = try Image.parse(gpa, "led_blink.out", bytes, null);
+    defer image.deinit(gpa);
+    const elf = &image.elf.?;
+    try testing.expectEqual(0, image.entry);
+    // RAM image: starts at its entry point.
+    try testing.expectEqual(0, try image.entryPoint(.auto, test_flash_entry));
+    try testing.expectEqual(elf.findSymbol("_main"), elf.findSymbol("main"));
+
+    var mem = try Memory.init(gpa, @import("device/root.zig").f280049.regions);
+    defer mem.deinit(gpa);
+    try image.load(&mem);
+    const text = elf.findSection(".text").?;
+    for (0..text.sizeWords()) |i| {
+        const expected = std.mem.readInt(u16, bytes[text.offset + i * 2 ..][0..2], .little);
+        try testing.expectEqual(expected, try mem.read16(@intCast(text.addr + i)));
+    }
+}
+
+test "image linked for an application slot starts at its own entry" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const slot = 0x88000;
+
+    var elf_image = try Image.parse(gpa, "flash_blink.out", @embedFile("flash_blink_slot_elf"), null);
+    defer elf_image.deinit(gpa);
+    try testing.expectEqual(slot, elf_image.elf.?.findSymbol("code_start").?.value);
+    try testing.expectEqual(slot, try elf_image.entryPoint(.auto, test_flash_entry));
+    try testing.expectEqual(slot, try elf_image.entryPoint(.app, test_flash_entry));
+    try testing.expectEqual(test_flash_entry, try elf_image.entryPoint(.flash, test_flash_entry));
+
+    // hex2000 writes no start address record: the address is given.
+    var hex_image = try Image.parse(gpa, "flash_blink.hex", @embedFile("flash_blink_slot_hex"), null);
+    defer hex_image.deinit(gpa);
+    try testing.expectError(error.NoEntryPoint, hex_image.entryPoint(.app, test_flash_entry));
+    try testing.expectEqual(slot, try hex_image.entryPoint(Boot.parse("0x88000").?, test_flash_entry));
+}
+
+test "Boot.parse" {
+    const testing = std.testing;
+    try testing.expectEqual(Boot.auto, Boot.parse("auto").?);
+    try testing.expectEqual(Boot.flash, Boot.parse("flash").?);
+    try testing.expectEqual(Boot.app, Boot.parse("app").?);
+    try testing.expectEqual(Boot.app, Boot.parse("elf").?);
+    try testing.expectEqual(Boot{ .address = 0x88000 }, Boot.parse("0x88000").?);
+    try testing.expectEqual(Boot{ .address = 1024 }, Boot.parse("1024").?);
+    try testing.expectEqual(null, Boot.parse("address"));
+    try testing.expectEqual(null, Boot.parse("0x400000"));
+    try testing.expectEqual(null, Boot.parse("slot"));
 }

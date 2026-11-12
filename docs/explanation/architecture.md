@@ -31,8 +31,10 @@ flowchart LR
 ## Loading
 
 The loader copies each section of an image to its load address, flash
-included, as a debug probe or a flash programmer would. No boot ROM runs:
-execution starts at the flash entry (0x80000) or at the ELF entry point.
+included, as a debug probe or a flash programmer would. Executables come in
+both TI formats (ELF from EABI builds, COFF from legacy COFF ABI builds) and are
+read into the same view of sections and symbols. No boot ROM runs: execution
+starts at the flash entry (0x80000) or at the image's entry point.
 
 ## CPU and time
 

@@ -6,7 +6,7 @@ A run is configured entirely on the command line:
 c2kemu <program> [options]
 ```
 
-`<program>` is an ELF executable (`.out`) or an Intel hex image. This page
+`<program>` is an executable (`.out`, ELF or COFF) or an Intel hex image. This page
 covers the options used in most runs; the
 [command line reference](../reference/cli.md) lists all of them.
 
@@ -45,8 +45,26 @@ stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
 | Value | Start address | Corresponds to |
 |---|---|---|
 | `flash` | 0x80000 | device reset with the boot pins on *boot to flash* |
-| `elf` | ELF entry point | image loaded by a debugger |
-| `auto` (default) | `flash` when the image programs 0x80000, `elf` otherwise | |
+| `app` (alias `elf`) | entry point of the image | image loaded by a debugger, or started by a bootloader |
+| address, e.g. `0x88000` | that address | as `app`, for an Intel hex image without start address |
+| `auto` (default) | `flash` when the image programs 0x80000, `app` otherwise | |
+
+An application linked for a flash slot behind a bootloader (not at 0x80000)
+runs without the bootloader with `--boot app`, or `--boot <address>` from an
+Intel hex file. The CPU and peripherals then start in their reset state, not in
+the state the boot ROM and bootloader leave:
+
+* the watchdog is enabled and counting from the start. An image that relies on
+  the bootloader to disable or service it must do so itself early enough
+  (C2000Ware's `code_start` disables it), or it is reset;
+* a device reset (watchdog included) restarts at the same start address, where
+  the device would go through the boot ROM and the bootloader;
+* clocks, flash wait states and any other setup done by the bootloader are at
+  their reset values.
+
+```
+zig-out/bin/c2kemu app.hex --boot 0x88000
+```
 
 ## See what the firmware does
 
@@ -71,8 +89,9 @@ zig-out/bin/c2kemu bootloader.hex --load application.out
 
 Ranges written by several images are reported; the last image loaded wins.
 The program gives the start address, and symbols (`--stop_at`, `--vcd_mark`)
-come from the first ELF image. An Intel hex program without start address
-record must program 0x80000, or be run with `--boot flash`.
+come from the first executable (ELF or COFF). An Intel hex program without
+start address record must program 0x80000, or be run with `--boot flash` or
+`--boot <address>`.
 
 ## Add the hardware around the chip
 

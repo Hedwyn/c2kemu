@@ -1,7 +1,7 @@
 # c2kemu
 
 Emulator for Texas Instruments C2000 (C28x) devices. It takes executables built
-for a C2000 target (`.out` ELF files from the TI linker) and runs them with
+for a C2000 target (`.out` ELF or COFF files from the TI linker) and runs them with
 cycle-accurate timing, virtual peripherals and debugger features.
 
 Devices: F28P650DK and F28004x (F280049, F280041), CPU1 only (no CLA)
@@ -18,7 +18,8 @@ images) into the emulated device's CPU1 memory map (F28P65x by default) the way 
 programmer would (sections copied to their load
 addresses, flash included) and executes it on a C28x core model with
 per-instruction cycle counts. Flash images start at 0x80000, as after a device
-reset in "boot to flash" mode; RAM images start at their ELF entry point. The
+reset in "boot to flash" mode; RAM images and applications linked for a flash
+slot behind a bootloader start at their entry point. The
 core covers the instructions the compiler emits for the firmware in `examples/`
 (C28x, FPU32, TMU, FPU64 double conversions); `make -C examples audit` checks an
 image for missing ones. The peripherals `led_blink` and `flash_blink` use
@@ -135,9 +136,12 @@ zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
 ```
 
 The image programs flash at 0x80000, so execution starts there, as after a
-device reset with the boot pins on "boot to flash". `--boot flash|elf` forces
-the start address (default `auto`: 0x80000 when the image programs it, the
-ELF entry point otherwise).
+device reset with the boot pins on "boot to flash". `--boot flash|app|<address>`
+forces the start address (default `auto`: 0x80000 when the image programs it,
+the image's entry point otherwise). An application linked for another flash
+address runs without its bootloader with `--boot app`, from the device's reset
+state: watchdog enabled, clocks at reset values (see
+`docs/how-to/run-control.md`).
 
 ```
 device: F28P65x
@@ -217,8 +221,8 @@ words, little-endian).
 ## Program images
 
 Besides the program, `--load <file>` loads other images after it, in order
-(repeatable), e.g. a bootloader and its application. Images are ELF
-executables or Intel hex files as produced by
+(repeatable), e.g. a bootloader and its application. Images are executables
+(ELF, or COFF from `--abi=coffabi` builds) or Intel hex files as produced by
 `hex2000 --romwidth=16 --memwidth=16 -i` (word addresses, most significant
 byte first); `make` in the flash-linked examples produces one
 (`examples/flash_blink/flash_blink.hex`). Ranges written by several images
@@ -229,9 +233,10 @@ zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --load examples/led_blin
 ```
 
 The program gives the start address (`--boot`): an Intel hex image without
-start address record needs to program 0x80000 or run with `--boot flash`.
-Symbols (`--stop_at`, `--vcd_mark`, Flash API functions) come from the first
-ELF image.
+start address record needs to program 0x80000 or run with `--boot flash` or
+`--boot <address>`. Symbols (`--stop_at`, `--vcd_mark`, Flash API functions)
+come from the first executable; in a COFF one, C names are found without the
+`_` prefix the COFF ABI adds (`--stop_at main` finds `_main`).
 
 ## Board file
 

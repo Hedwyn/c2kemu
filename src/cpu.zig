@@ -270,7 +270,7 @@ const LocClass = enum {
 /// How a block op runs its instruction.
 const BlockKind = enum {
     plain,
-    /// `RPT #imm8` followed in the block by the instruction it repeats: unlike
+    /// `RPT` followed in the block by the instruction it repeats: unlike
     /// `plain`, it does not end the block.
     repeat_prefix,
     /// The instruction after `repeat_prefix`: runs all its repetitions.
@@ -339,7 +339,7 @@ pub const Cpu = struct {
     vcrc: u32 = 0,
 
     /// Remaining repeat count loaded by RPT, applied to the next instruction.
-    rptc: ?u8 = null,
+    rptc: ?u16 = null,
     /// Index of the current execution of a repeated instruction (0 for the
     /// first one). PREAD/PWRITE offset their program address by it.
     rpt_index: u16 = 0,
@@ -989,7 +989,7 @@ pub const Cpu = struct {
     /// instruction: leaves the state the per-step loop would, and returns true.
     /// Returns false, with no effect, when the per-step loop must run them:
     /// unsupported instruction or operand, device or unmapped memory involved.
-    fn repeatKernel(self: *Cpu, instr: *const Instruction, count: u8) Error!bool {
+    fn repeatKernel(self: *Cpu, instr: *const Instruction, count: u16) Error!bool {
         if (!self.rpt_kernels) return false;
         switch (instr.op) {
             .subcul_acc_loc32 => {
@@ -1344,8 +1344,8 @@ pub const Cpu = struct {
     fn endsBlock(comptime opcode: Op) bool {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
-            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret, .itrap0,
-            .itrap1 => true,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret,
+            .itrap0, .itrap1 => true,
             else => false,
         };
     }
@@ -1357,7 +1357,8 @@ pub const Cpu = struct {
         // Chained plain calls would nest without bound.
         if (next_call != .always_tail) return false;
         return switch (opcode) {
-            .rptb_loc16, .rptb_imm16, .rpt_imm8, .estop0, .hook, .intr, .trap, .iret, .itrap0, .itrap1 => false,
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret, .itrap0,
+            .itrap1 => false,
             else => true,
         };
     }
@@ -1406,7 +1407,7 @@ pub const Cpu = struct {
                 const used: LocClass = if (hasLoc(tag)) class else .any;
                 table[@intFromEnum(BlockKind.plain)][@intFromEnum(class)][@intFromEnum(tag)] = handlerOf(tag, .plain, used);
                 table[@intFromEnum(BlockKind.repeat_prefix)][@intFromEnum(class)][@intFromEnum(tag)] =
-                    if (tag == .rpt_imm8) handlerOf(tag, .repeat_prefix, used) else endHandler;
+                    if (tag == .rpt_imm8 or tag == .rpt_loc16) handlerOf(tag, .repeat_prefix, used) else endHandler;
                 table[@intFromEnum(BlockKind.repeated)][@intFromEnum(class)][@intFromEnum(tag)] =
                     if (tag.repeatable()) handlerOf(tag, .repeated, used) else endHandler;
             }
@@ -1509,7 +1510,7 @@ pub const Cpu = struct {
     /// Whether `instr` at `at`, an RPT, is followed in the same page by an
     /// instruction it can repeat, so that both fit in a block.
     fn repeatFollows(self: *Cpu, at: Address, instr: Instruction) bool {
-        if (instr.op != .rpt_imm8) return false;
+        if (instr.op != .rpt_imm8 and instr.op != .rpt_loc16) return false;
         const following = at +% 1;
         if (following % memory.page_words == 0) return false;
         const next = self.decodeAt(following) catch return false;
@@ -2235,6 +2236,11 @@ pub const Cpu = struct {
                 self.rptb = .{ .start = next, .end = next +% @as(Address, @truncate(i.imm & 0x7F)), .count = count };
                 self.attention = true;
                 cyc = if (opcode == .rptb_imm16) 1 else 4;
+            },
+            // Repeat count read from loc16: 4 cycles (SPRU430), against 1 for RPT #8bit.
+            .rpt_loc16 => {
+                self.rptc = try self.readLoc16As(class, i.loc);
+                cyc = 4;
             },
             .hook => return self.callHook(@intCast(i.imm)),
             .estop0 => {

@@ -6,9 +6,14 @@
 # libraries of that device; board support (clock configuration, linker command
 # file) lives in common/<device>/.
 #
+# `make ABI=coffabi` builds with the legacy COFF ABI instead of EABI, as
+# projects linking COFF-only vendor libraries do (F28004x only: C2000Ware ships
+# no COFF driverlib for the F28P65x).
+#
 # Outputs of the default device stay next to the example sources, where the
 # emulator tests and docs expect them; other devices build into
-# <example>/<device>/ so both builds coexist.
+# <example>/<device>/, COFF builds into <example>/<device>/coff/, so all builds
+# coexist.
 #
 # An example Makefile sets NAME and DEVICES (the devices it is ported to) before
 # including this file; building it for another device fails with an error.
@@ -20,6 +25,7 @@ DEFAULT_DEVICE := f28p65x
 KNOWN_DEVICES  := f28p65x f28004x
 
 DEVICE ?= $(DEFAULT_DEVICE)
+ABI    ?= eabi
 
 C2000WARE ?= $(HOME)/ti/C2000Ware_5_05_00_00
 CGT       ?= $(HOME)/ti/ti-cgt-c2000_22.6.1.LTS
@@ -45,6 +51,11 @@ DRIVERLIB    := driverlib_eabi.lib
 RTS_LIB      := rts2800_fpu32_eabi.lib
 FAPI_LIB     := F021_API_F28004x_FPU32_EABI.lib
 RAM_CMD      := 28004x_generic_ram_lnk.cmd
+ifeq ($(ABI),coffabi)
+DRIVERLIB    := driverlib_coff.lib
+RTS_LIB      := rts2800_fpu32.lib
+FAPI_LIB     := F021_API_F28004x_FPU32.lib
+endif
 else
 $(error unknown DEVICE '$(DEVICE)' (known: $(KNOWN_DEVICES)))
 endif
@@ -54,8 +65,17 @@ DRV       := $(C2000WARE)/driverlib/$(DEVICE)/driverlib
 FAPI      := $(C2000WARE)/libraries/flash_api/$(DEVICE)
 CODESTART := $(DEV)/source/$(DEVICE)_codestartbranch.asm
 
-# Output directory: `.` for the default device, <device>/ otherwise.
-OUT := $(if $(filter $(DEFAULT_DEVICE),$(DEVICE)),.,$(DEVICE))
+ifeq ($(ABI),coffabi)
+ifneq ($(DEVICE),f28004x)
+$(error ABI=coffabi is only supported on f28004x)
+endif
+else ifneq ($(ABI),eabi)
+$(error unknown ABI '$(ABI)' (known: eabi coffabi))
+endif
+
+# Output directory: `.` for the default device, <device>/ otherwise, then
+# coff/ below it for COFF builds.
+OUT := $(if $(filter $(DEFAULT_DEVICE),$(DEVICE)),.,$(DEVICE))$(if $(filter coffabi,$(ABI)),/coff)
 
 ifneq ($(NAME),)
 ifeq ($(filter $(DEVICE),$(DEVICES)),)

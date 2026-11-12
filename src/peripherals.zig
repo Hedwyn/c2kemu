@@ -304,6 +304,45 @@ test "led_blink: GPIO12 toggles with cycle timestamps" {
     }
 }
 
+test "led_blink COFF build (F28004x): runs to main by its C name, toggles its LED" {
+    const t = std.testing;
+    const coff = @import("coff.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+    const f28004x = &device.f280049;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try coff.parse(arena, @embedFile("led_blink_coff"));
+    var mem = try memory.Memory.init(arena, f28004x.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &f28004x.peripherals);
+    // LAUNCHXL-F280049C crystal.
+    periph.clocks.xtal_hz = 20_000_000;
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+
+    // As `--stop_at main`: `_main` in the symbol table.
+    const main_fn: memory.Address = @intCast(elf.findSymbol("main").?.value);
+    try t.expectEqual(.none, try cpu.runUntil(main_fn, 1_000_000));
+    try t.expectEqual(main_fn, cpu.pc);
+
+    // LED1 of the LaunchPad: GPIO23.
+    const toggle: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
+    const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
+    const gpadat = f28004x.peripherals.gpio.base + gpio.data_offset + gpio.data_dat;
+    for (0..2) |i| {
+        try t.expectEqual(.none, try cpu.runUntil(toggle, cpu.cycles + 1_000_000));
+        try t.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 1_000));
+        try t.expectEqual(i % 2 == 0, try mem.read32(gpadat) & (1 << 23) != 0);
+        // Shortens the main loop delay (loop count in ACC) to keep the test fast.
+        cpu.acc = 10;
+    }
+    try t.expectEqual(0, mem.ignored_writes);
+}
+
 test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
     const t = std.testing;
     const elf_mod = @import("elf.zig");
@@ -347,6 +386,16 @@ test "led_blink: SysCtl_delay costs 5 cycles per count between GPIO12 toggles" {
 }
 
 test "flash_blink: boots from flash, copies its RAM functions, blinks like led_blink" {
+    try runFlashBlink(@embedFile("flash_blink_elf"), test_device.flash_entry);
+}
+
+test "flash_blink linked for an application slot: runs from its entry point without bootloader" {
+    try runFlashBlink(@embedFile("flash_blink_slot_elf"), 0x88000);
+}
+
+/// Runs `flash_blink` (ELF `.out`) from the start address `--boot auto` picks,
+/// expected to be `entry`, up to its third LED change.
+fn runFlashBlink(bytes: []const u8, entry: memory.Address) !void {
     const t = std.testing;
     const elf_mod = @import("elf.zig");
     const loader = @import("loader.zig");
@@ -355,13 +404,12 @@ test "flash_blink: boots from flash, copies its RAM functions, blinks like led_b
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_blink_elf"));
+    var elf = try elf_mod.Elf.parse(arena, bytes);
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: Peripherals = .{};
     try periph.attach(&mem, arena, &test_device.peripherals);
     _ = try loader.load(&mem, &elf);
-    const entry = try loader.entryPoint(&elf, .auto, test_device.flash_entry);
-    try t.expectEqual(test_device.flash_entry, entry);
+    try t.expectEqual(entry, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
 
     // .TI.ramfunc: loaded in flash, run from RAMD0, copied by _c_int00 (BINIT).
     const ramfunc = for (elf.segments) |segment| {

@@ -4,7 +4,7 @@
 c2kemu <program> [options]
 ```
 
-`<program>`: C28x ELF executable (`.out`) or Intel hex image
+`<program>`: C28x executable (`.out`, ELF or COFF) or Intel hex image
 (`hex2000 --romwidth=16 --memwidth=16 -i`).
 
 `c2kemu --help` prints the same list, with short option names.
@@ -23,8 +23,8 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 
 | Option | Value | Default | Description |
 |---|---|---|---|
-| `--boot` | `auto`, `flash`, `elf` | `auto` | start address: `flash` 0x80000, `elf` ELF entry point, `auto` flash when the image programs 0x80000 |
-| `--load` | file | none | other image loaded after the program, ELF or Intel hex; repeatable |
+| `--boot` | `auto`, `flash`, `app`, address | `auto` | start address: `flash` 0x80000, `app` entry point of the image (`elf` is an alias), an address such as `0x88000`, `auto` flash when the image programs 0x80000, app otherwise |
+| `--load` | file | none | other image loaded after the program, executable (ELF, COFF) or Intel hex; repeatable |
 | `--flash_image` | file | none | flash and OTP content: restored before loading images, saved at the end of the run |
 
 ## Board and host interfaces

@@ -251,6 +251,7 @@ pub const Op = enum {
     rptb_imm16, // RPTB label,#16bit (imm = count << 8 | block size in words)
     banz, // BANZ 16bitOffset,ARn--
     rpt_imm8, // RPT #8bit
+    rpt_loc16, // RPT loc16
     nop, // NOP {*ind}
     estop0, // ESTOP0
 
@@ -407,7 +408,7 @@ pub const Op = enum {
             .bf_cond => "BF",
             .sb_cond => "SB",
             .banz => "BANZ",
-            .rpt_imm8 => "RPT",
+            .rpt_imm8, .rpt_loc16 => "RPT",
             .nop => "NOP",
             .estop0 => "ESTOP0",
             .intr => "INTR",
@@ -841,6 +842,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xF4 => .{ .op = .mov_abs16_loc16, .size = 2, .loc = lo, .imm = w1 },
         0xF5 => .{ .op = .mov_loc16_abs16, .size = 2, .loc = lo, .imm = w1 },
         0xF6 => .{ .op = .rpt_imm8, .imm = lo },
+        0xF7 => .{ .op = .rpt_loc16, .loc = lo },
         0xFE => .{ .op = if (lo & 0x80 == 0) .addb_sp_imm7 else .subb_sp_imm7, .imm = lo & 0x7F },
         0xFF => decodeFF(lo, w1),
         else => null,

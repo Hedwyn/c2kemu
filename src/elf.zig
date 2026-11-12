@@ -8,6 +8,9 @@
 //! Parsed names and data are slices into the input buffer, which must outlive the
 //! `Elf` value.
 //!
+//! `Elf` is also the view `coff.zig` builds from COFF executables, so the
+//! loader and symbol users handle both formats alike.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
@@ -96,6 +99,9 @@ pub const Elf = struct {
     sections: []Section,
     segments: []Segment,
     symbols: []Symbol,
+    /// Prefix the ABI adds to C names in the symbol table: `_` for COFF,
+    /// none for EABI.
+    c_name_prefix: []const u8 = "",
 
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Elf {
         const ehdr = try sub(bytes, 0, 52);
@@ -199,11 +205,20 @@ pub const Elf = struct {
         return null;
     }
 
-    /// Global and weak symbols take precedence over local ones of the same name.
+    /// Symbol named `name` as linked, else the C symbol `name` (`main` is
+    /// `_main` in a COFF executable). Global and weak symbols take precedence
+    /// over local ones of the same name.
     pub fn findSymbol(self: *const Elf, name: []const u8) ?*const Symbol {
+        return self.findLinkedSymbol("", name) orelse
+            if (self.c_name_prefix.len != 0) self.findLinkedSymbol(self.c_name_prefix, name) else null;
+    }
+
+    /// Symbol named `prefix` ++ `name`.
+    fn findLinkedSymbol(self: *const Elf, prefix: []const u8, name: []const u8) ?*const Symbol {
         var local: ?*const Symbol = null;
         for (self.symbols) |*symbol| {
-            if (!std.mem.eql(u8, symbol.name, name)) continue;
+            if (symbol.name.len != prefix.len + name.len or !std.mem.startsWith(u8, symbol.name, prefix) or
+                !std.mem.endsWith(u8, symbol.name, name)) continue;
             if (symbol.binding != .local) return symbol;
             if (local == null) local = symbol;
         }

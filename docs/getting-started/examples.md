@@ -45,6 +45,16 @@ disassembly listing `<name>.dis`. Flash-linked examples also produce
 [Compile flags](../how-to/compile-flags.md#target-device). Run them with a board
 file selecting the device, e.g. `preset = "LAUNCHXL-F280049C"`.
 
+Two build variants exercise other image layouts:
+
+* `make DEVICE=f28004x ABI=coffabi` builds with the legacy COFF ABI into
+  `examples/<name>/f28004x/coff/` (F28004x only: C2000Ware has no COFF
+  driverlib for the F28P65x).
+* `make APP_ORIGIN=0x088000` (flash-linked F28P65x examples) links the image
+  for an application slot at that flash address, as behind a bootloader, into
+  `examples/<name>/slot/`. Run it with `--boot app`, see
+  [Control a run](../how-to/run-control.md#choose-where-execution-starts).
+
 ## Run
 
 ```

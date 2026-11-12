@@ -128,6 +128,20 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("dcan_echo_f28004x_elf", .{
         .root_source_file = b.path("examples/dcan_echo/f28004x/dcan_echo.out"),
     });
+    // COFF ABI builds (`make -C examples/<example> DEVICE=f28004x ABI=coffabi`).
+    test_mod.addAnonymousImport("led_blink_coff", .{
+        .root_source_file = b.path("examples/led_blink/f28004x/coff/led_blink.out"),
+    });
+    test_mod.addAnonymousImport("flash_program_f28004x_coff", .{
+        .root_source_file = b.path("examples/flash_program/f28004x/coff/flash_program.out"),
+    });
+    // Linked for an application slot (`make -C examples/flash_blink APP_ORIGIN=0x088000`).
+    test_mod.addAnonymousImport("flash_blink_slot_elf", .{
+        .root_source_file = b.path("examples/flash_blink/slot/flash_blink.out"),
+    });
+    test_mod.addAnonymousImport("flash_blink_slot_hex", .{
+        .root_source_file = b.path("examples/flash_blink/slot/flash_blink.hex"),
+    });
     const mod_tests = b.addTest(.{ .root_module = test_mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     // Always rerun: `zig build test` reports results instead of "cached".

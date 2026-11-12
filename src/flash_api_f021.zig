@@ -449,3 +449,26 @@ test "flash_program (F28004x build): erases, programs and verifies sector 0 of b
     try testing.expectEqual(0, model.busy_commands);
     try testing.expectEqual(0, mem.ignored_writes);
 }
+
+test "flash_program (F28004x COFF build): hooks install by C name" {
+    const test_device = &device.f280049;
+    const coff = @import("coff.zig");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try coff.parse(arena, @embedFile("flash_program_f28004x_coff"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    var model: Model = .{ .fsm = .init(test_device, &periph.clocks, periph.flashSemaphore()) };
+    var table: hooks.Table = .{};
+    const fapi_specs = model.specs();
+    try table.addSymbols(arena, &elf, &fapi_specs);
+    // All but Fapi_getLibraryInfo, at the address of their `_`-prefixed COFF symbol.
+    try testing.expectEqual(Model.function_count - 1, table.hooks.items.len);
+    for (table.hooks.items) |hook| {
+        try testing.expectEqual('_', elf.findSymbol(hook.name).?.name[0]);
+        try testing.expectEqual(elf.findSymbol(hook.name).?.value, hook.address);
+    }
+}

@@ -16,7 +16,7 @@ zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
 The image programs address 0x80000, so execution starts there, as after a
 device reset with the boot pins on *boot to flash*. The C runtime then copies
 RAM functions and initialized data out of flash before `main`, as on the
-device. `--boot flash|elf` forces the start address when needed.
+device. `--boot flash|app` forces the start address when needed.
 
 The Intel hex image works the same way:
 
@@ -72,8 +72,8 @@ model reproduces:
 The F28004x build of the example (`make -C examples/flash_program
 DEVICE=f28004x`) programs sector 0 of bank 1 and needs the two-bank F280049.
 
-ECC is not modelled. The symbols must be present: the first ELF image of the
-run provides them.
+ECC is not modelled. The symbols must be present: the first executable (ELF or
+COFF) of the run provides them.
 
 ## Keep flash content between runs
 

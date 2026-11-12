@@ -251,7 +251,7 @@ var no_context: u8 = 0;
 
 fn returnAtOnce(_: *anyopaque, _: *Call) anyerror!void {}
 
-/// Hook on a function given by its ELF symbol.
+/// Hook on a function given by its symbol (C name).
 pub const Spec = struct {
     symbol: []const u8,
     handler: Handler,

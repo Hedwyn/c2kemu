@@ -65,7 +65,6 @@ kanban-plugin: board
 - [ ] MCAN: external timestamp counter and its interrupt (MCANSS IE / IRS, PIE channel 9.12 / 11.12) #later
 ## Todo
 
-- [ ] [[M11.1 COFF loader and start address]] #M11
 - [ ] [[M11.2 Integer ISA gaps]] #M11
 - [ ] [[M11.3 FPU32 and TMU gaps]] #M11
 - [ ] [[M11.5 ePWM model]] #M11
@@ -97,6 +96,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.1 COFF loader and start address]] #M11
 - [x] [[M10.9 NMI]] #M10
 - [x] [[M10.8 DCAN interrupts]] #M10
 - [x] [[M10.7 I2C interrupts]] #M10

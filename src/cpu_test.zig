@@ -2007,6 +2007,25 @@ test "RPT || PREAD / PWRITE: XAR7 walks through a shadow copy" {
     try t.expectEqual(0x55, try b.rd(data + 0x10));
 }
 
+test "RPT loc16 || PREAD: count read from AR1, above the 8-bit range" {
+    // RPT @AR1 || PREAD *XAR6++,*XAR7 (COFF RTS .cinit copy)
+    var b = try Bench.init(&.{ 0xF7A1, 0x2486 });
+    defer b.deinit();
+    const count = 299;
+    for (0..count + 1) |k| try b.wr(data + 0x400 + @as(Address, @intCast(k)), @intCast(0x1000 + k));
+    b.cpu.xar[1] = count;
+    b.cpu.xar[6] = data;
+    b.cpu.xar[7] = data + 0x400;
+    try b.exec(4, 1);
+    try t.expectEqual(count, b.cpu.rptc.?);
+    // PREAD: 2 cycles, then 1 per repetition.
+    try b.exec(2 + count, 1);
+    for (0..count + 1) |k| try t.expectEqual(0x1000 + k, try b.rd(data + @as(Address, @intCast(k))));
+    try t.expectEqual(data + count + 1, b.cpu.xar[6]);
+    try t.expectEqual(data + 0x400, b.cpu.xar[7]);
+    try t.expectEqual(null, b.cpu.rptc);
+}
+
 /// Runs `code` (an RPT followed by the repeated instruction) on two benches
 /// prepared by `setup`, one with the RPT kernels and one per-step, and checks
 /// both end in the same state.
