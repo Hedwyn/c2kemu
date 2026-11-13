@@ -438,7 +438,8 @@ const tmu1_mnemonics = [_][]const u8{ "IEXP2F32", "LOG2F32" };
 /// ISA extension of an encoding, from its mnemonic and operands.
 fn extensionOf(w0: u16, form: []const u8) Ext {
     const mnemonic = mnemonicOf(form);
-    if (std.mem.indexOf(u8, form, "CRC") != null) return .vcrc;
+    // VSTATUS holds CRCMSGFLIP on CRC-only units (VCRC), the rest of its bits on VCU2.
+    if (std.mem.indexOf(u8, form, "CRC") != null or std.mem.indexOf(u8, form, "VSTATUS") != null) return .vcrc;
     if (mnemonic[0] == 'V' or std.mem.startsWith(u8, mnemonic, "A_V")) return .vcu;
     if (isOneOf(mnemonic, &tmu0_mnemonics)) return .tmu0;
     if (isOneOf(mnemonic, &tmu1_mnemonics)) return .tmu1;

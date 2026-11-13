@@ -343,8 +343,18 @@ pub const Cpu = struct {
     /// by RESTORE.
     rh_shadow: [8]u32 = @splat(0),
     stf_shadow: Stf = .{},
-    /// VCU CRC result register.
+    /// CRC unit (VCRC) result register, right-justified for polynomials under
+    /// 32 bits.
     vcrc: u32 = 0,
+    /// Polynomial of the configurable CRC instructions (`VCRCL` / `VCRCH`),
+    /// right-justified, without its implicit top bit.
+    vcrcpoly: u32 = 0,
+    /// Data size (DSIZE, bits 2:0) and polynomial size (PSIZE, bits 20:16), both
+    /// minus one, of the configurable CRC instructions.
+    vcrcsize: u32 = 0,
+    /// VSTATUS.CRCMSGFLIP (bit 31, the only VSTATUS bit of the CRC unit): message
+    /// bits taken least significant first.
+    crcmsgflip: bool = false,
 
     /// Remaining repeat count loaded by RPT, applied to the next instruction.
     rptc: ?u16 = null,
@@ -464,6 +474,9 @@ pub const Cpu = struct {
         self.rh_shadow = @splat(0);
         self.stf_shadow = .{};
         self.vcrc = 0;
+        self.vcrcpoly = 0;
+        self.vcrcsize = 0;
+        self.crcmsgflip = false;
         self.rptc = null;
         self.rptb = null;
         self.rb = 0;
@@ -3092,15 +3105,57 @@ pub const Cpu = struct {
             .mov32_mem32_stf => try self.write32(try self.resolveAs(class, i.loc, .w32), @bitCast(self.stf)),
             .mov32_stf_mem32 => self.stf = @bitCast(try self.readLoc32As(class, i.loc)),
 
-            // VCU CRC-32 (polynomial 0x04C11DB7, MSB first, not reflected).
+            // CRC unit (VCRC).
             .vcrcclr => self.vcrc = 0,
-            .vcrc32l_1, .vcrc32h_1 => {
+            .vcrc8l_1, .vcrc8h_1, .vcrc16p1l_1, .vcrc16p1h_1, .vcrc16p2l_1, .vcrc16p2h_1, .vcrc24l_1, .vcrc24h_1, .vcrc32l_1, .vcrc32h_1, .vcrc32p2l_1, .vcrc32p2h_1 => {
+                const crc: FixedCrc = switch (opcode) {
+                    .vcrc8l_1, .vcrc8h_1 => .{ .poly = 0x07, .width = 8 },
+                    .vcrc16p1l_1, .vcrc16p1h_1 => .{ .poly = 0x8005, .width = 16 },
+                    .vcrc16p2l_1, .vcrc16p2h_1 => .{ .poly = 0x1021, .width = 16 },
+                    .vcrc24l_1, .vcrc24h_1 => .{ .poly = 0x5D_6DCB, .width = 24 },
+                    .vcrc32l_1, .vcrc32h_1 => .{ .poly = 0x04C1_1DB7, .width = 32 },
+                    else => .{ .poly = 0x1EDC_6F41, .width = 32 },
+                };
+                const high = switch (opcode) {
+                    .vcrc8h_1, .vcrc16p1h_1, .vcrc16p2h_1, .vcrc24h_1, .vcrc32h_1, .vcrc32p2h_1 => true,
+                    else => false,
+                };
                 const v = try self.readLoc16As(class, i.loc);
-                const byte: u8 = @truncate(if (opcode == .vcrc32l_1) v else v >> 8);
-                self.vcrc = crc32Byte(self.vcrc, byte);
+                var byte: u8 = @truncate(if (high) v >> 8 else v);
+                if (self.crcmsgflip) byte = @bitReverse(byte);
+                self.vcrc = crcMsbFirst(self.vcrc, crc.poly, crc.width, byte, 8);
             },
+            .vcrcl, .vcrch => {
+                const v = try self.readLoc16As(class, i.loc);
+                const data_bits: u4 = @as(u4, @as(u3, @truncate(self.vcrcsize))) + 1;
+                const poly_bits: u6 = @as(u6, @as(u5, @truncate(self.vcrcsize >> 16))) + 1;
+                const field = (if (opcode == .vcrch) v >> 8 else v) & ((@as(u16, 1) << data_bits) - 1);
+                // SPRUHS1 reverses the data field when CRCMSGFLIP is set, as for
+                // the fixed polynomials, but TI's configurable-polynomial library
+                // and its example (C2000Ware vcrc_configpoly) show the opposite
+                // bit order: CRCMSGFLIP = 1 gives the CRC of the field most
+                // significant bit first (compared with table-driven MSB-first
+                // CRCs), CRCMSGFLIP = 0 least significant bit first (bit-reversed
+                // result compared with reflected CRCs).
+                const msb_first = if (self.crcmsgflip) field else @bitReverse(field) >> @intCast(16 - @as(u5, data_bits));
+                self.vcrc = crcMsbFirst(self.vcrc, self.vcrcpoly, poly_bits, msb_first, data_bits);
+            },
+            .vswapcrc => self.vcrc = (self.vcrc & 0xFFFF_0000) | @byteSwap(@as(u16, @truncate(self.vcrc))),
             .vmov32_vcrc_mem32 => self.vcrc = try self.readLoc32As(class, i.loc),
             .vmov32_mem32_vcrc => try self.write32(try self.resolveAs(class, i.loc, .w32), self.vcrc),
+            .vmov32_vcrcpoly_mem32 => self.vcrcpoly = try self.readLoc32As(class, i.loc),
+            .vmov32_mem32_vcrcpoly => try self.write32(try self.resolveAs(class, i.loc, .w32), self.vcrcpoly),
+            .vmov32_vcrcsize_mem32 => self.vcrcsize = try self.readLoc32As(class, i.loc) & vcrcsize_mask,
+            .vmov32_mem32_vcrcsize => try self.write32(try self.resolveAs(class, i.loc, .w32), self.vcrcsize),
+            .vmov32_vstatus_mem32 => self.crcmsgflip = try self.readLoc32As(class, i.loc) & vstatus_crcmsgflip != 0,
+            .vmov32_mem32_vstatus => try self.write32(try self.resolveAs(class, i.loc, .w32), if (self.crcmsgflip) vstatus_crcmsgflip else 0),
+            .vmov16_vcrcdsize_mem16 => self.vcrcsize = (self.vcrcsize & ~@as(u32, 0x7)) | (try self.readLoc16As(class, i.loc) & 0x7),
+            .vmov16_vcrcpsize_mem16 => self.vcrcsize = (self.vcrcsize & ~@as(u32, 0x1F_0000)) | @as(u32, try self.readLoc16As(class, i.loc) & 0x1F) << 16,
+            .vmovzi_vcrcpoly => self.vcrcpoly = i.imm,
+            .vmovix_vcrcpoly => self.vcrcpoly = (self.vcrcpoly & 0xFFFF) | i.imm << 16,
+            .vsetcrcsize => self.vcrcsize = (i.imm >> 8 & 0x7) | (i.imm & 0x1F) << 16,
+            .vsetcrcmsgflip => self.crcmsgflip = true,
+            .vclrcrcmsgflip => self.crcmsgflip = false,
 
             // ACC (C28x core forms).
             .and_acc_imm16_shift, .xor_acc_imm16_shift => {
@@ -3511,10 +3566,26 @@ pub const Cpu = struct {
         return .{ .pc = new_pc, .cycles = @intCast(cyc), .event = event };
     }
 
-    /// CRC-32 (polynomial 0x04C11DB7) of one byte, most significant bit first.
-    fn crc32Byte(crc: u32, byte: u8) u32 {
-        var r = crc ^ @as(u32, byte) << 24;
-        for (0..8) |_| r = if (r & 0x8000_0000 != 0) (r << 1) ^ 0x04C1_1DB7 else r << 1;
+    /// Polynomial of a fixed-polynomial CRC instruction.
+    const FixedCrc = struct { poly: u32, width: u6 };
+    /// Writable bits of VCRCSIZE (DSIZE, PSIZE).
+    const vcrcsize_mask: u32 = 0x001F_0007;
+    const vstatus_crcmsgflip: u32 = 1 << 31;
+
+    /// Non-reflected CRC update with a `width`-bit polynomial (implicit top bit,
+    /// right-justified in `poly`) over the `bits` low bits of `data`, most
+    /// significant first. The result is right-justified, upper bits cleared.
+    fn crcMsbFirst(crc: u32, poly: u32, width: u6, data: u16, bits: u4) u32 {
+        const top: u32 = @as(u32, 1) << @intCast(width - 1);
+        const mask: u32 = top | (top - 1);
+        var r = crc & mask;
+        var k: u4 = bits;
+        while (k > 0) {
+            k -= 1;
+            const feedback = (r & top != 0) != (data >> k & 1 != 0);
+            r = (r << 1) & mask;
+            if (feedback) r ^= poly & mask;
+        }
         return r;
     }
 

@@ -83,6 +83,10 @@ fn apply(cpu: *cpu_mod.Cpu, mem: *memory.Memory, regs: table.Regs) !void {
         cpu.rl[n] = @truncate(v);
     };
     if (regs.stf) |v| cpu.stf = @bitCast(v);
+    if (regs.vcrc) |v| cpu.vcrc = v;
+    if (regs.vcrcpoly) |v| cpu.vcrcpoly = v;
+    if (regs.vcrcsize) |v| cpu.vcrcsize = v;
+    if (regs.crcmsgflip) |v| cpu.crcmsgflip = v;
     for (regs.mem) |word| try mem.program16(@intCast(word.addr), word.value);
 }
 
@@ -116,5 +120,9 @@ fn check(cpu: *cpu_mod.Cpu, mem: *memory.Memory, regs: table.Regs) !void {
     for (regs.rl, 0..) |rl, n| if (rl) |v| try t.expectEqual(v, cpu.rl[n]);
     for (regs.r64, 0..) |r64, n| if (r64) |v| try t.expectEqual(v, @as(u64, cpu.rh[n]) << 32 | cpu.rl[n]);
     if (regs.stf) |v| try t.expectEqual(v, @as(u32, @bitCast(cpu.stf)));
+    if (regs.vcrc) |v| try t.expectEqual(v, cpu.vcrc);
+    if (regs.vcrcpoly) |v| try t.expectEqual(v, cpu.vcrcpoly);
+    if (regs.vcrcsize) |v| try t.expectEqual(v, cpu.vcrcsize);
+    if (regs.crcmsgflip) |v| try t.expectEqual(v, cpu.crcmsgflip);
     for (regs.mem) |word| try t.expectEqual(word.value, try mem.read16(@intCast(word.addr)));
 }

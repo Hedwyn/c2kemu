@@ -3518,7 +3518,7 @@ test "FFC XAR7,22bit / LB *XAR7" {
     try t.expectEqual(code_base + 2, b.cpu.pc);
 }
 
-test "VCU CRC-32: VCRCCLR / VMOV32 / VCRC32L_1 / VCRC32H_1" {
+test "VCRC CRC-32: VCRCCLR / VMOV32 / VCRC32L_1 / VCRC32H_1" {
     // VCRCCLR ; VMOV32 VCRC,*+XAR4[0] ; ADDB XAR4,#2 ;
     // 4 x (VCRC32L_1 *+XAR4[0] ; VCRC32H_1 *XAR4++) ; VCRC32L_1 *+XAR4[0] ; VMOV32 *+XAR4[2],VCRC
     var code: [20]u16 = undefined;
@@ -3536,6 +3536,143 @@ test "VCU CRC-32: VCRCCLR / VMOV32 / VCRC32L_1 / VCRC32H_1" {
     try t.expectEqual(.none, try b.cpu.runUntil(code_base + code.len + 4, 100));
     try t.expectEqual(0x0376_E6E7, b.cpu.vcrc);
     try t.expectEqual(0x0376_E6E7, try b.rd32(data + 8));
+}
+
+/// Runs CRC instructions over the bytes of `msg` (16-bit words, low byte first):
+/// `low` / `high` opcodes alternately, then `tail` (bits of a last partial byte,
+/// configured before by the caller through VCRCSIZE), and returns VCRC.
+/// Opcodes are the first word; the second is the operation selector (w1(15:8)).
+fn runCrc(msg: []const u8, low: [2]u16, high: [2]u16, seed: u32, setup: []const u16, flip: bool) !u32 {
+    var code: [64]u16 = undefined;
+    var n: usize = 0;
+    for (setup) |w| {
+        code[n] = w;
+        n += 1;
+    }
+    // VSETCRCMSGFLIP / VCLRCRCMSGFLIP.
+    code[n] = if (flip) 0xE52C else 0xE52D;
+    n += 1;
+    for (0..msg.len) |k| {
+        // *+XAR4[0] for the low byte, *XAR4++ after the high byte.
+        const op = if (k % 2 == 0) low else high;
+        code[n] = op[0];
+        code[n + 1] = op[1] | @as(u16, if (k % 2 == 0) 0xC4 else 0x84);
+        n += 2;
+    }
+    var b = try Bench.init(code[0..n]);
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    b.cpu.vcrc = seed;
+    var k: usize = 0;
+    while (k < msg.len) : (k += 2) {
+        const hi: u16 = if (k + 1 < msg.len) msg[k + 1] else 0;
+        try b.wr(data + @as(Address, @intCast(k / 2)), hi << 8 | msg[k]);
+    }
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + @as(Address, @intCast(n)), 200));
+    return b.cpu.vcrc;
+}
+
+fn bitReflect(v: u32, width: u6) u32 {
+    return @bitReverse(v) >> @intCast(32 - @as(u7, width));
+}
+
+test "VCRC fixed polynomials: catalogue check values of \"123456789\"" {
+    const msg = "123456789";
+    const Case = struct { low: [2]u16, high: [2]u16, width: u6, seed: u32, msb_first: u32, reflected: u32 };
+    // CRCMSGFLIP = 0: CRC most significant bit first, published check value.
+    // CRCMSGFLIP = 1: bits least significant first; VCRC holds the reflected
+    // CRC bit-reversed, checked against the reflected variant of the same
+    // polynomial seeded with `seed` bit-reversed.
+    const cases = [_]Case{
+        // CRC-8/SMBUS; reflected: host reference.
+        .{ .low = .{ 0xE2CB, 0x0000 }, .high = .{ 0xE2CC, 0x0000 }, .width = 8, .seed = 0, .msb_first = 0xF4, .reflected = 0x20 },
+        // CRC-16/UMTS; CRC-16/ARC.
+        .{ .low = .{ 0xE2CE, 0x0000 }, .high = .{ 0xE2CF, 0x0000 }, .width = 16, .seed = 0, .msb_first = 0xFEE8, .reflected = 0xBB3D },
+        // CRC-16/IBM-3740; reflected: host reference.
+        .{ .low = .{ 0xE2CE, 0x1000 }, .high = .{ 0xE2CF, 0x1000 }, .width = 16, .seed = 0xFFFF, .msb_first = 0x29B1, .reflected = 0x6F91 },
+        // CRC-24/FLEXRAY-A; reflected: host reference.
+        .{ .low = .{ 0xE2CB, 0x0100 }, .high = .{ 0xE2CB, 0x0200 }, .width = 24, .seed = 0xFE_DCBA, .msb_first = 0x79_79BD, .reflected = 0x80_21DC },
+        // CRC-32/MPEG-2; CRC-32/ISO-HDLC before its final XOR.
+        .{ .low = .{ 0xE2C1, 0x0000 }, .high = .{ 0xE2C2, 0x0000 }, .width = 32, .seed = 0xFFFF_FFFF, .msb_first = 0x0376_E6E7, .reflected = ~@as(u32, 0xCBF4_3926) },
+        // Castagnoli polynomial, MSB first: host reference; CRC-32/ISCSI before its final XOR.
+        .{ .low = .{ 0xE2CB, 0x0300 }, .high = .{ 0xE2CB, 0x0400 }, .width = 32, .seed = 0xFFFF_FFFF, .msb_first = 0xFABB_F0EA, .reflected = ~@as(u32, 0xE306_9283) },
+    };
+    for (cases) |c| {
+        try t.expectEqual(c.msb_first, try runCrc(msg, c.low, c.high, c.seed, &.{}, false));
+        const flipped = try runCrc(msg, c.low, c.high, c.seed, &.{}, true);
+        try t.expectEqual(c.reflected, bitReflect(flipped, c.width));
+    }
+}
+
+test "VCRC configurable polynomial: sizes, bit orders, partial bytes" {
+    const msg = "123456789";
+    const vcrcl = [2]u16{ 0xE2CB, 0x0600 };
+    const vcrch = [2]u16{ 0xE2CB, 0x0700 };
+    // VMOVZI / VMOVIX VCRCPOLY, VSETCRCSIZE #psize:#dsize.
+    const Setup = struct {
+        fn of(comptime poly: u32, comptime psize: u5, comptime dsize: u3) [6]u16 {
+            return .{ 0xE754, poly & 0xFFFF, 0xE755, poly >> 16, 0xE756, @as(u16, dsize) << 8 | psize };
+        }
+    };
+    // CRCMSGFLIP = 1 (C2000Ware `CRC_runConfigPoly*Reflected`): MSB-first CRC.
+    // CRC-17/CAN-FD, CRC-15/CAN, CRC-32/MPEG-2.
+    try t.expectEqual(0x0_4F03, try runCrc(msg, vcrcl, vcrch, 0, &Setup.of(0x1_685B, 16, 7), true));
+    try t.expectEqual(0x059E, try runCrc(msg, vcrcl, vcrch, 0, &Setup.of(0x4599, 14, 7), true));
+    try t.expectEqual(0x0376_E6E7, try runCrc(msg, vcrcl, vcrch, 0xFFFF_FFFF, &Setup.of(0x04C1_1DB7, 31, 7), true));
+    // CRCMSGFLIP = 0 (C2000Ware `CRC_runConfigPoly*`): VCRC bit-reversed is the
+    // reflected CRC. CRC-16/MODBUS, CRC-32/ISO-HDLC, CRC-5/USB.
+    try t.expectEqual(0x4B37, bitReflect(try runCrc(msg, vcrcl, vcrch, 0xFFFF, &Setup.of(0x8005, 15, 7), false), 16));
+    try t.expectEqual(0xCBF4_3926, ~bitReflect(try runCrc(msg, vcrcl, vcrch, 0xFFFF_FFFF, &Setup.of(0x04C1_1DB7, 31, 7), false), 32));
+    try t.expectEqual(0x19, bitReflect(try runCrc(msg, vcrcl, vcrch, 0x1F, &Setup.of(0x05, 4, 7), false), 5) ^ 0x1F);
+
+    // 13 bits: "1", then the 5 low bits of "2" (VCRCH with DSIZE = 4), as the
+    // bitwise routine of C2000Ware's VCRC library feeds them. Host reference.
+    // CRCMSGFLIP = 1, 4-bit polynomial 0x3 (EnDat), MSB first.
+    try t.expectEqual(0xD, try partialCrc(0x3, 3, 0, true));
+    // CRCMSGFLIP = 0, 0x8005, LSB first: reflected CRC bit-reversed.
+    try t.expectEqual(0xE535, try partialCrc(0x8005, 15, 0, false));
+}
+
+/// CRC of "1" then the 5 low bits of "2": VCRCL with DSIZE = 7, VMOV16
+/// VCRCDSIZE = 4, VCRCH, as C2000Ware `CRC_runConfigPolyBits` sequences them.
+fn partialCrc(comptime poly: u32, comptime psize: u5, seed: u32, flip: bool) !u32 {
+    var b = try Bench.init(&.{
+        0xE754, poly & 0xFFFF, 0xE755, poly >> 16, 0xE756, 0x0700 | @as(u16, psize), // poly, sizes
+        if (flip) 0xE52C else 0xE52D,
+        0xE2CB, 0x06C4, // VCRCL *+XAR4[0]
+        0xE2CB, 0x05CC, // VMOV16 VCRCDSIZE,*+XAR4[1]
+        0xE2CB, 0x07C4, // VCRCH *+XAR4[0]
+    });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    b.cpu.vcrc = seed;
+    try b.wr(data, 0x3231);
+    try b.wr(data + 1, 4);
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + 13, 20));
+    return b.cpu.vcrc;
+}
+
+test "VCRC registers: VSWAPCRC, VMOV32 VCRCPOLY / VCRCSIZE / VSTATUS, reset" {
+    // VMOV32 VCRCPOLY,*+XAR4[0] ; VMOV32 VCRCSIZE,*+XAR4[2] ; VMOV32 VSTATUS,*+XAR4[4] ;
+    // VSWAPCRC ; VMOV32 *+XAR4[6],VCRCSIZE ; VMOV32 *+XAR4[6],VSTATUS
+    var b = try Bench.init(&.{ 0xE3F2, 0x01C4, 0xE3F2, 0x02D4, 0xE2B0, 0x00E4, 0xE52E, 0xE206, 0x02F4, 0xE20D, 0x00F4 });
+    defer b.deinit();
+    b.cpu.xar[4] = data;
+    try b.wr32(data, 0x1EDC_6F41);
+    try b.wr32(data + 2, 0xFFFF_FFFF);
+    try b.wr32(data + 4, 0x8000_0001);
+    b.cpu.vcrc = 0xAABB_CCDD;
+    try t.expectEqual(.none, try b.cpu.runUntil(code_base + 11, 20));
+    try t.expectEqual(0x1EDC_6F41, b.cpu.vcrcpoly);
+    try t.expectEqual(0x001F_0007, b.cpu.vcrcsize);
+    try t.expect(b.cpu.crcmsgflip);
+    try t.expectEqual(0xAABB_DDCC, b.cpu.vcrc);
+    // VSTATUS reads CRCMSGFLIP only.
+    try t.expectEqual(0x8000_0000, try b.rd32(data + 6));
+    b.cpu.reset(.por);
+    try t.expectEqual(0, b.cpu.vcrcpoly);
+    try t.expectEqual(0, b.cpu.vcrcsize);
+    try t.expect(!b.cpu.crcmsgflip);
 }
 
 test "MOV32 mem32,STF / MOV32 STF,mem32" {

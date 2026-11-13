@@ -8,8 +8,9 @@
 //! Coverage: the C28x integer instruction set, including the instructions kept
 //! for C2xLP source compatibility (MAC/XMAC family, program and I/O space moves,
 //! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); the FPU32, FPU64, TMU (types 0 and 1)
-//! and fast integer division (IDIV) extensions; of the VCU, the CRC-32
-//! instructions used by production bootloader firmware. Decoded as in C28x
+//! and fast integer division (IDIV) extensions, and the CRC unit (VCRC: fixed
+//! and configurable polynomials); the rest of the VCU (VCU0 / VCU2) is on none
+//! of the supported devices. Decoded as in C28x
 //! object mode (OBJMODE = 1). Extensions a device lacks are decoded all the
 //! same; the CPU turns them into illegal instructions (`Op.extension`).
 //! `zig build isa-sweep` measures the coverage against the whole encoding space,
@@ -578,12 +579,38 @@ pub const Op = enum {
     mov32_mem32_stf, // MOV32 mem32,STF
     mov32_stf_mem32, // MOV32 STF,mem32
 
-    // VCU CRC (CRC-32 subset).
+    // CRC unit (VCRC).
     vcrcclr, // VCRCCLR
+    vcrc8l_1, // VCRC8L_1 mem16
+    vcrc8h_1, // VCRC8H_1 mem16
+    vcrc16p1l_1, // VCRC16P1L_1 mem16
+    vcrc16p1h_1, // VCRC16P1H_1 mem16
+    vcrc16p2l_1, // VCRC16P2L_1 mem16
+    vcrc16p2h_1, // VCRC16P2H_1 mem16
+    vcrc24l_1, // VCRC24L_1 mem16
+    vcrc24h_1, // VCRC24H_1 mem16
     vcrc32l_1, // VCRC32L_1 mem16
     vcrc32h_1, // VCRC32H_1 mem16
+    vcrc32p2l_1, // VCRC32P2L_1 mem16
+    vcrc32p2h_1, // VCRC32P2H_1 mem16
+    vcrcl, // VCRCL mem16 (polynomial VCRCPOLY)
+    vcrch, // VCRCH mem16
     vmov32_vcrc_mem32, // VMOV32 VCRC,mem32
     vmov32_mem32_vcrc, // VMOV32 mem32,VCRC
+    vmov32_vcrcpoly_mem32, // VMOV32 VCRCPOLY,mem32
+    vmov32_mem32_vcrcpoly, // VMOV32 mem32,VCRCPOLY
+    vmov32_vcrcsize_mem32, // VMOV32 VCRCSIZE,mem32
+    vmov32_mem32_vcrcsize, // VMOV32 mem32,VCRCSIZE
+    vmov32_vstatus_mem32, // VMOV32 VSTATUS,mem32
+    vmov32_mem32_vstatus, // VMOV32 mem32,VSTATUS
+    vmov16_vcrcdsize_mem16, // VMOV16 VCRCDSIZE,mem16
+    vmov16_vcrcpsize_mem16, // VMOV16 VCRCPSIZE,mem16
+    vmovzi_vcrcpoly, // VMOVZI VCRCPOLY,#16bit
+    vmovix_vcrcpoly, // VMOVIX VCRCPOLY,#16bit
+    vsetcrcsize, // VSETCRCSIZE #psize:#dsize (imm: dsize in bits 10:8, psize in bits 4:0)
+    vsetcrcmsgflip, // VSETCRCMSGFLIP
+    vclrcrcmsgflip, // VCLRCRCMSGFLIP
+    vswapcrc, // VSWAPCRC
 
     /// TI mnemonic, as printed by `dis2000`.
     pub fn mnemonic(op: Op) []const u8 {
@@ -846,9 +873,36 @@ pub const Op = enum {
             .lb_xar7 => "LB",
             .mov32_mem32_stf, .mov32_stf_mem32 => "MOV32",
             .vcrcclr => "VCRCCLR",
+            .vcrc8l_1 => "VCRC8L_1",
+            .vcrc8h_1 => "VCRC8H_1",
+            .vcrc16p1l_1 => "VCRC16P1L_1",
+            .vcrc16p1h_1 => "VCRC16P1H_1",
+            .vcrc16p2l_1 => "VCRC16P2L_1",
+            .vcrc16p2h_1 => "VCRC16P2H_1",
+            .vcrc24l_1 => "VCRC24L_1",
+            .vcrc24h_1 => "VCRC24H_1",
             .vcrc32l_1 => "VCRC32L_1",
             .vcrc32h_1 => "VCRC32H_1",
-            .vmov32_vcrc_mem32, .vmov32_mem32_vcrc => "VMOV32",
+            .vcrc32p2l_1 => "VCRC32P2L_1",
+            .vcrc32p2h_1 => "VCRC32P2H_1",
+            .vcrcl => "VCRCL",
+            .vcrch => "VCRCH",
+            .vmov32_vcrc_mem32,
+            .vmov32_mem32_vcrc,
+            .vmov32_vcrcpoly_mem32,
+            .vmov32_mem32_vcrcpoly,
+            .vmov32_vcrcsize_mem32,
+            .vmov32_mem32_vcrcsize,
+            .vmov32_vstatus_mem32,
+            .vmov32_mem32_vstatus,
+            => "VMOV32",
+            .vmov16_vcrcdsize_mem16, .vmov16_vcrcpsize_mem16 => "VMOV16",
+            .vmovzi_vcrcpoly => "VMOVZI",
+            .vmovix_vcrcpoly => "VMOVIX",
+            .vsetcrcsize => "VSETCRCSIZE",
+            .vsetcrcmsgflip => "VSETCRCMSGFLIP",
+            .vclrcrcmsgflip => "VCLRCRCMSGFLIP",
+            .vswapcrc => "VSWAPCRC",
             .and_acc_imm16_shift => "AND",
             .xor_acc_imm16_shift => "XOR",
             .add_acc_loc16_t => "ADD",
@@ -1284,15 +1338,37 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xE0, 0xE3 => switch (lo) {
             0x00...0x3F, 0xC0...0xCF => parallelF32(hi, lo, w1),
             0x40...0xBF, 0xD0...0xEF => parallelF64(hi, lo, w1),
-            0xF2 => if (hi == 0xE3) .{ .op = .vmov32_vcrc_mem32, .size = 2, .loc = @truncate(w1) } else null,
+            // VCRC register selected by w1(15:8).
+            0xF2 => if (hi == 0xE3) vcrcMove(.{ .vmov32_vcrc_mem32, .vmov32_vcrcpoly_mem32, .vmov32_vcrcsize_mem32 }, w1) else null,
             else => null,
         },
         0xE2 => switch (lo) {
             0x00 => .{ .op = .mov32_mem32_stf, .size = 2, .loc = @truncate(w1) },
-            0x06 => .{ .op = .vmov32_mem32_vcrc, .size = 2, .loc = @truncate(w1) },
+            0x06 => vcrcMove(.{ .vmov32_mem32_vcrc, .vmov32_mem32_vcrcpoly, .vmov32_mem32_vcrcsize }, w1),
+            0x0D => if (w1 >> 8 == 0) .{ .op = .vmov32_mem32_vstatus, .size = 2, .loc = @truncate(w1) } else null,
+            0xB0 => if (w1 >> 8 == 0) .{ .op = .vmov32_vstatus_mem32, .size = 2, .loc = @truncate(w1) } else null,
             0x80 => .{ .op = .mov32_stf_mem32, .size = 2, .loc = @truncate(w1) },
             0xC1 => .{ .op = .vcrc32l_1, .size = 2, .loc = @truncate(w1) },
             0xC2 => .{ .op = .vcrc32h_1, .size = 2, .loc = @truncate(w1) },
+            // CRC operation selected by w1(15:8).
+            0xCB => switch (w1 >> 8) {
+                0x00 => .{ .op = .vcrc8l_1, .size = 2, .loc = @truncate(w1) },
+                0x01 => .{ .op = .vcrc24l_1, .size = 2, .loc = @truncate(w1) },
+                0x02 => .{ .op = .vcrc24h_1, .size = 2, .loc = @truncate(w1) },
+                0x03 => .{ .op = .vcrc32p2l_1, .size = 2, .loc = @truncate(w1) },
+                0x04 => .{ .op = .vcrc32p2h_1, .size = 2, .loc = @truncate(w1) },
+                0x05 => .{ .op = .vmov16_vcrcdsize_mem16, .size = 2, .loc = @truncate(w1) },
+                0x06 => .{ .op = .vcrcl, .size = 2, .loc = @truncate(w1) },
+                0x07 => .{ .op = .vcrch, .size = 2, .loc = @truncate(w1) },
+                0x08 => .{ .op = .vmov16_vcrcpsize_mem16, .size = 2, .loc = @truncate(w1) },
+                else => null,
+            },
+            0xCC => if (w1 >> 8 == 0) .{ .op = .vcrc8h_1, .size = 2, .loc = @truncate(w1) } else null,
+            0xCE, 0xCF => switch (w1 >> 8) {
+                0x00 => .{ .op = if (lo == 0xCE) .vcrc16p1l_1 else .vcrc16p1h_1, .size = 2, .loc = @truncate(w1) },
+                0x10 => .{ .op = if (lo == 0xCE) .vcrc16p2l_1 else .vcrc16p2h_1, .size = 2, .loc = @truncate(w1) },
+                else => null,
+            },
             0x02 => .{ .op = .mov32_mem32_ral, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x03 => .{ .op = .mov32_mem32_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x13 => .{ .op = .mov16_mem16_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
@@ -1330,6 +1406,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         },
         0xE5 => switch (lo) {
             0x24 => .{ .op = .vcrcclr },
+            0x2C => .{ .op = .vsetcrcmsgflip },
+            0x2D => .{ .op = .vclrcrcmsgflip },
+            0x2E => .{ .op = .vswapcrc },
             0x62 => .{ .op = .restore },
             0x63 => .{ .op = .zeroa },
             0x64 => .{ .op = .subc4ui32 },
@@ -1423,6 +1502,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             // dis2000 reads w0(3:2) as don't care.
             0xC0...0xCF => parallelMpyF32(.mpyf64_addf64, lo, w1),
             0xD0...0xDF => parallelMpyF32(.mpyf64_subf64, lo, w1),
+            0x54 => .{ .op = .vmovzi_vcrcpoly, .size = 2, .imm = w1 },
+            0x55 => .{ .op = .vmovix_vcrcpoly, .size = 2, .imm = w1 },
+            0x56 => .{ .op = .vsetcrcsize, .size = 2, .imm = w1 & 0x071F },
             else => null,
         },
         0xE9 => switch (lo) {
@@ -1643,6 +1725,14 @@ fn imm22(lo: u8, w1: u16) u32 {
 }
 
 /// Three-register FPU operations: RcH in w1(8:6), RbH in w1(5:3), RaH in w1(2:0).
+/// `VMOV32` between memory and the VCRC register `w1(15:8)` selects (0: VCRC,
+/// 1: VCRCPOLY, 2: VCRCSIZE).
+fn vcrcMove(ops: [3]Op, w1: u16) ?Instruction {
+    const sel = w1 >> 8;
+    if (sel >= ops.len) return null;
+    return .{ .op = ops[sel], .size = 2, .loc = @truncate(w1) };
+}
+
 fn fpuRegs(op: Op, w1: u16) Instruction {
     return .{ .op = op, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .reg3 = @truncate(w1 >> 6) };
 }

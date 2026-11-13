@@ -66,6 +66,7 @@ kanban-plugin: board
 - [ ] C2xLP flow: check on hardware `XB pma,COND` not taken (SPRU430: PC(21:16) forced to 0x3F, modelled: falls through) and `MACF32 RaH,RbH,mem32,*XAR7++` with registers other than R7H,R3H (modelled: RbH/R(b-1)H then RaH/R(a-1)H) #later
 - [ ] TMU1 / IDIV: check on hardware the modelled cases: `IEXP2F32` = 2^-|x| and `LOG2F32` = log2(|x|) (from TI's `math.h` and DCL usage), flags (log2(0): -inf with LVF, `IEXP2F32` underflow: +0 with LUF), STF flags left by the `ABSI*` forms (ZI untouched), division by zero; dump `int_math` on the F28P65x LaunchPad #later
 - [ ] Device extensions: FPU64 (and VCU / VCRC) instructions still execute on F28004x; gate them through the device descriptor's `cpu_extensions` as TMU1 / IDIV are #later
+- [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
 - [ ] [[M11.5 ePWM model]] #M11
@@ -76,7 +77,6 @@ kanban-plugin: board
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.8 FSI and SPI controller stubs]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
-- [ ] [[M11.4.7 VCRC]] #M11
 - [ ] [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
@@ -101,6 +101,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.4.7 VCRC]] #M11
 - [x] [[M11.4.6 IDIV and TMU1]] #M11
 - [x] [[M11.4.5 FPU32 rest and FPU64]] #M11
 - [x] [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M11

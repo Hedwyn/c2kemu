@@ -56,6 +56,11 @@ pub const Regs = struct {
     r64: [8]?u64 = @splat(null),
     /// FPU status register.
     stf: ?u32 = null,
+    // CRC unit.
+    vcrc: ?u32 = null,
+    vcrcpoly: ?u32 = null,
+    vcrcsize: ?u32 = null,
+    crcmsgflip: ?bool = null,
     mem: []const Word = &.{},
 };
 
@@ -78,6 +83,9 @@ pub const Entry = struct {
 
 /// Data word at `@0x0` with DP = 4.
 const data = 0x100;
+
+/// CRC unit entries: data word 0x3231 at `@0x0`.
+const crc_word: []const Word = &.{.{ .addr = data, .value = 0x3231 }};
 
 /// 32-bit value at `@0x0` with DP = 4, low word first.
 fn data32(comptime v: u32) []const Word {
@@ -1772,5 +1780,252 @@ pub const entries = [_]Entry{
         .words = &.{0xE5BC},
         .init = .{ .stf = ni | tf, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 0 }, .{ 4, 1 }, .{ 3, 0 }, .{ 5, 2 } }) },
         .expect = .{ .rh = regs8(.{ .{ 1, hi64(-4) }, .{ 0, lo64(-4) }, .{ 2, 0 }, .{ 4, 1 } }) },
+    },
+    // CRC unit. Data word 0x3231 ("1" low byte, "2" high byte); expected values
+    // from a host bitwise CRC (`cpu_test.zig` checks whole messages).
+    .{
+        .form = "VCRC8L_1 loc",
+        .words = &.{ 0xE2CB, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0x1234_5600, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x97 },
+        .cycles = 1,
+    },
+    // CRCMSGFLIP: byte taken least significant bit first.
+    .{
+        .form = "VCRC8L_1 loc",
+        .words = &.{ 0xE2CB, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0xAD },
+    },
+    .{
+        .form = "VCRC8H_1 loc",
+        .words = &.{ 0xE2CC, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x9E },
+    },
+    .{
+        .form = "VCRC16P1L_1 loc",
+        .words = &.{ 0xE2CE, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xABCD_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x7DA7 },
+    },
+    .{
+        .form = "VCRC16P1L_1 loc",
+        .words = &.{ 0xE2CE, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0x7E29 },
+    },
+    .{
+        .form = "VCRC16P1H_1 loc",
+        .words = &.{ 0xE2CF, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x7DAD },
+    },
+    .{
+        .form = "VCRC16P2L_1 loc",
+        .words = &.{ 0xE2CE, 0x1000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0xC782 },
+    },
+    .{
+        .form = "VCRC16P2L_1 loc",
+        .words = &.{ 0xE2CE, 0x1000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0xB1F4 },
+    },
+    .{
+        .form = "VCRC16P2H_1 loc",
+        .words = &.{ 0xE2CF, 0x1000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0xF7E1 },
+    },
+    .{
+        .form = "VCRC24L_1 loc",
+        .words = &.{ 0xE2CB, 0x0100 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xABFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x65_D595 },
+    },
+    .{
+        .form = "VCRC24L_1 loc",
+        .words = &.{ 0xE2CB, 0x0100 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFF_FFFF, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0x97_EDD4 },
+    },
+    .{
+        .form = "VCRC24H_1 loc",
+        .words = &.{ 0xE2CB, 0x0200 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x82_63C8 },
+    },
+    .{
+        .form = "VCRC32L_1 loc",
+        .words = &.{ 0xE2C1, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x9EFB_CF93 },
+    },
+    .{
+        .form = "VCRC32L_1 loc",
+        .words = &.{ 0xE2C1, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0x1208_C43E },
+    },
+    .{
+        .form = "VCRC32H_1 loc",
+        .words = &.{ 0xE2C2, 0x0000 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x93B8_E94A },
+    },
+    .{
+        .form = "VCRC32P2L_1 loc",
+        .words = &.{ 0xE2CB, 0x0300 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x601A_EC46 },
+    },
+    .{
+        .form = "VCRC32P2L_1 loc",
+        .words = &.{ 0xE2CB, 0x0300 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0x3866_50F6 },
+    },
+    .{
+        .form = "VCRC32P2H_1 loc",
+        .words = &.{ 0xE2CB, 0x0400 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x437E_5D85 },
+    },
+    // Configurable polynomial, CRCMSGFLIP = 1: CRC-16 0x1021 of the byte, most
+    // significant bit first (as VCRC16P2L_1 without CRCMSGFLIP).
+    .{
+        .form = "VCRCL loc",
+        .words = &.{ 0xE2CB, 0x0600 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .vcrcpoly = 0x1021, .vcrcsize = 0x000F_0007, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0xC782 },
+        .cycles = 1,
+    },
+    // CRCMSGFLIP = 0: least significant bit first (as VCRC16P1L_1 with CRCMSGFLIP).
+    .{
+        .form = "VCRCL loc",
+        .words = &.{ 0xE2CB, 0x0600 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF, .vcrcpoly = 0x8005, .vcrcsize = 0x000F_0007, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0x7E29 },
+    },
+    // 3 data bits (0b001), 32-bit polynomial, least significant bit first.
+    .{
+        .form = "VCRCL loc",
+        .words = &.{ 0xE2CB, 0x0600 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFFF_FFFF, .vcrcpoly = 0x1EDC_6F41, .vcrcsize = 0x001F_0002, .crcmsgflip = false },
+        .expect = .{ .vcrc = 0xDC9B_4E3B },
+    },
+    // 5 data bits of the high byte (0b10010), 4-bit polynomial 0x3, most
+    // significant bit first.
+    .{
+        .form = "VCRCH loc",
+        .words = &.{ 0xE2CB, 0x0700 },
+        .init = .{ .dp = 4, .mem = crc_word, .vcrc = 0xFFF5, .vcrcpoly = 0x3, .vcrcsize = 0x0003_0004, .crcmsgflip = true },
+        .expect = .{ .vcrc = 0xE },
+    },
+    .{
+        .form = "VCRCCLR",
+        .words = &.{0xE524},
+        .init = .{ .vcrc = 0x1234_5678 },
+        .expect = .{ .vcrc = 0 },
+    },
+    .{
+        .form = "VSWAPCRC",
+        .words = &.{0xE52E},
+        .init = .{ .vcrc = 0x1234_5678 },
+        .expect = .{ .vcrc = 0x1234_7856 },
+    },
+    .{
+        .form = "VSETCRCMSGFLIP",
+        .words = &.{0xE52C},
+        .init = .{ .crcmsgflip = false },
+        .expect = .{ .crcmsgflip = true },
+    },
+    .{
+        .form = "VCLRCRCMSGFLIP",
+        .words = &.{0xE52D},
+        .init = .{ .crcmsgflip = true },
+        .expect = .{ .crcmsgflip = false },
+    },
+    // VSETCRCSIZE #31:#7.
+    .{
+        .form = "VSETCRCSIZE #imm",
+        .words = &.{ 0xE756, 0x071F },
+        .init = .{ .vcrcsize = 0 },
+        .expect = .{ .vcrcsize = 0x001F_0007 },
+    },
+    .{
+        .form = "VMOVZI VCRCPOLY,#imm",
+        .words = &.{ 0xE754, 0x1DB7 },
+        .init = .{ .vcrcpoly = 0xFFFF_FFFF },
+        .expect = .{ .vcrcpoly = 0x1DB7 },
+    },
+    .{
+        .form = "VMOVIX VCRCPOLY,#imm",
+        .words = &.{ 0xE755, 0x04C1 },
+        .init = .{ .vcrcpoly = 0x1DB7 },
+        .expect = .{ .vcrcpoly = 0x04C1_1DB7 },
+    },
+    .{
+        .form = "VMOV16 VCRCDSIZE,loc",
+        .words = &.{ 0xE2CB, 0x0500 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 3 }}, .vcrcsize = 0x001F_0007 },
+        .expect = .{ .vcrcsize = 0x001F_0003 },
+    },
+    .{
+        .form = "VMOV16 VCRCPSIZE,loc",
+        .words = &.{ 0xE2CB, 0x0800 },
+        .init = .{ .dp = 4, .mem = &.{.{ .addr = data, .value = 0x10 }}, .vcrcsize = 0x001F_0007 },
+        .expect = .{ .vcrcsize = 0x0010_0007 },
+    },
+    .{
+        .form = "VMOV32 VCRC,loc",
+        .words = &.{ 0xE3F2, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x1234_5678) },
+        .expect = .{ .vcrc = 0x1234_5678 },
+    },
+    .{
+        .form = "VMOV32 loc,VCRC",
+        .words = &.{ 0xE206, 0x0000 },
+        .init = .{ .dp = 4, .vcrc = 0x1234_5678 },
+        .expect = .{ .mem = data32(0x1234_5678) },
+    },
+    .{
+        .form = "VMOV32 VCRCPOLY,loc",
+        .words = &.{ 0xE3F2, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(0x04C1_1DB7), .vcrc = 0 },
+        .expect = .{ .vcrcpoly = 0x04C1_1DB7, .vcrc = 0 },
+    },
+    .{
+        .form = "VMOV32 loc,VCRCPOLY",
+        .words = &.{ 0xE206, 0x0100 },
+        .init = .{ .dp = 4, .vcrcpoly = 0x1EDC_6F41 },
+        .expect = .{ .mem = data32(0x1EDC_6F41) },
+    },
+    // Reserved bits read as zero.
+    .{
+        .form = "VMOV32 VCRCSIZE,loc",
+        .words = &.{ 0xE3F2, 0x0200 },
+        .init = .{ .dp = 4, .mem = data32(0xFFFF_FFFF) },
+        .expect = .{ .vcrcsize = 0x001F_0007 },
+    },
+    .{
+        .form = "VMOV32 loc,VCRCSIZE",
+        .words = &.{ 0xE206, 0x0200 },
+        .init = .{ .dp = 4, .vcrcsize = 0x0010_0003 },
+        .expect = .{ .mem = data32(0x0010_0003) },
+    },
+    .{
+        .form = "VMOV32 VSTATUS,loc",
+        .words = &.{ 0xE2B0, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0x8000_0000), .crcmsgflip = false },
+        .expect = .{ .crcmsgflip = true },
+    },
+    .{
+        .form = "VMOV32 loc,VSTATUS",
+        .words = &.{ 0xE20D, 0x0000 },
+        .init = .{ .dp = 4, .mem = data32(0xFFFF), .crcmsgflip = true },
+        .expect = .{ .mem = data32(0x8000_0000) },
     },
 };
