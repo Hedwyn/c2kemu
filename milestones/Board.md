@@ -78,7 +78,6 @@ kanban-plugin: board
 - [ ] [[M13.6 Debug run control]] #M13
 - [ ] [[M13.5 COFF debug information]] #M13
 - [ ] [[M13.4 Types, variables and locations]] #M13
-- [ ] [[M13.3 Call frame information and unwinder]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
@@ -121,6 +120,7 @@ kanban-plugin: board
 **Complete**
 
 - [x] [[M13.2 Symbols and function lookup]] #M13
+- [x] [[M13.3 Call frame information and unwinder]] #M13
 - [x] [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [x] [[M11.4.7 VCRC]] #M11
 - [x] [[M11.4.6 IDIV and TMU1]] #M11
