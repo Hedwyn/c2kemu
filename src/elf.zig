@@ -44,6 +44,9 @@ pub const Section = struct {
     offset: u32,
     size_bytes: u32,
     link: u32,
+    /// Section contents, a slice of the input buffer. Empty for NOBITS sections
+    /// and for COFF sections, which the COFF reader does not fill.
+    data: []const u8 = &.{},
 
     pub fn sizeWords(self: Section) u32 {
         return self.size_bytes / 2;
@@ -142,6 +145,7 @@ pub const Elf = struct {
                 section.name = try string(shstrtab, name_offset);
             }
         }
+        for (sections) |*section| section.data = try sectionData(bytes, section.*);
 
         const segments = try gpa.alloc(Segment, phnum);
         errdefer gpa.free(segments);

@@ -70,6 +70,18 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] [[M13.11 Neovim integration and docs]] #M13
+- [ ] [[M13.10 DAP variables and expressions]] #M13
+- [ ] [[M13.9 DAP source-level debugging]] #M13
+- [ ] [[M13.8 DAP instruction-level debugging]] #M13
+- [ ] [[M13.7 DAP transport and session]] #M13
+- [ ] [[M13.6 Debug run control]] #M13
+- [ ] [[M13.5 COFF debug information]] #M13
+- [ ] [[M13.4 Types, variables and locations]] #M13
+- [ ] [[M13.3 Call frame information and unwinder]] #M13
+- [ ] [[M13.2 Symbols and function lookup]] #M13
+- [ ] [[M13.1 DWARF sections and line table]] #M13
+- [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12.6 Windows test and CI]] #M12
 - [ ] [[M12.5 CLI, files and tooling portability]] #M12
