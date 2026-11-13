@@ -147,6 +147,28 @@ const rndf32 = 0x200;
 const rndf64 = 0x400;
 const shdws = 0x8000_0000;
 
+/// 32-bit two's complement bits of `v`.
+fn i32bits(comptime v: i32) u32 {
+    return @bitCast(v);
+}
+
+/// High and low halves of the 64-bit two's complement bits of `v`.
+fn hi64(comptime v: i64) u32 {
+    return @truncate(@as(u64, @bitCast(v)) >> 32);
+}
+
+fn lo64(comptime v: i64) u32 {
+    return @truncate(@as(u64, @bitCast(v)));
+}
+
+/// Truncated 32-bit signed division as `cl2000 --idiv_support=idiv0` emits it:
+/// ABSI32DIV32, 8 times SUBC4UI32, NEGI32DIV32.
+const idiv_i32 = [_]u16{0xE568} ++ @as([8]u16, @splat(0xE564)) ++ [_]u16{0xE56A};
+
+/// Truncated 64-bit signed division: ABSI64DIV64, 32 times SUBC2UI64,
+/// NEGI64DIV64.
+const idiv_i64 = [_]u16{0xE5B8} ++ @as([32]u16, @splat(0xE565)) ++ [_]u16{0xE5BA};
+
 /// Words of PREDIVF64 R0H,R2,R1,R3, 19 times SUBC3F64 R2,R1,R3 and POSTDIVF64
 /// R1,R0H (`__c28xabi_divd`).
 const division = [_]u16{0xE5BE} ++ @as([19]u16, @splat(0xE566)) ++ [_]u16{0xE5BF};
@@ -1571,5 +1593,184 @@ pub const entries = [_]Entry{
         .words = &.{ 0xE692, 0x8011 },
         .init = .{ .r64 = regs64(.{.{ 2, dbl(4.0) }}) },
         .expect = .{ .r64 = regs64(.{.{ 1, dbl(0.5) }}), .stf = 0 },
+    },
+    // TMU type 1.
+    .{
+        .form = "IEXP2F32 RnH,RnH",
+        .words = &.{ 0xE273, 0x0011 },
+        .init = .{ .stf = 0, .rh = regs8(.{.{ 2, flt(-3.0) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, flt(0.125) }}), .stf = 0 },
+    },
+    // Below the smallest normal float: +0, LUF.
+    .{
+        .form = "IEXP2F32 RnH,RnH",
+        .words = &.{ 0xE273, 0x0011 },
+        .init = .{ .stf = 0, .rh = regs8(.{.{ 2, flt(200.0) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0 }}), .stf = luf },
+    },
+    .{
+        .form = "LOG2F32 RnH,RnH",
+        .words = &.{ 0xE272, 0x0011 },
+        .init = .{ .stf = 0, .rh = regs8(.{.{ 2, flt(-8.0) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, flt(3.0) }}), .stf = 0 },
+    },
+    // log2(0): -inf, LVF.
+    .{
+        .form = "LOG2F32 RnH,RnH",
+        .words = &.{ 0xE272, 0x0011 },
+        .init = .{ .stf = 0, .rh = regs8(.{.{ 2, 0 }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0xFF80_0000 }}), .stf = lvf },
+    },
+
+    // Fast integer division.
+    .{
+        .form = "ABSI32DIV32 RnH,RnH,RnH",
+        .words = &.{0xE568},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, i32bits(-7) }, .{ 2, 0x1234 }, .{ 3, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 7 }, .{ 2, 0 }, .{ 3, 2 } }), .stf = ni | tf },
+    },
+    // Unsigned denominator: left as is, TF = NI.
+    .{
+        .form = "ABSI32DIV32U RnH,RnH",
+        .words = &.{0xE569},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, i32bits(-7) }, .{ 2, 0x1234 }, .{ 3, 0xFFFF_FFFE } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 7 }, .{ 2, 0 }, .{ 3, 0xFFFF_FFFE } }), .stf = ni | tf },
+    },
+    .{
+        .form = "ABSI64DIV32 RnH,RnH:RnH,RnH",
+        .words = &.{0xE5A8},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, hi64(-10) }, .{ 0, lo64(-10) }, .{ 2, 0x1234 }, .{ 3, i32bits(-3) } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 10 }, .{ 2, 0 }, .{ 3, 3 } }), .stf = ni },
+    },
+    .{
+        .form = "ABSI64DIV32U RnH,RnH:RnH",
+        .words = &.{0xE5A9},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 10 }, .{ 2, 0x1234 }, .{ 3, 0x8000_0000 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 10 }, .{ 2, 0 }, .{ 3, 0x8000_0000 } }), .stf = 0 },
+    },
+    .{
+        .form = "ABSI64DIV64 RnH:RnH,RnH:RnH,RnH:RnH",
+        .words = &.{0xE5B8},
+        .init = .{
+            .stf = 0,
+            .rh = regs8(.{ .{ 1, 0 }, .{ 0, 7 }, .{ 3, hi64(-2) }, .{ 5, lo64(-2) }, .{ 2, 1 }, .{ 4, 1 } }),
+        },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 7 }, .{ 3, 0 }, .{ 5, 2 }, .{ 2, 0 }, .{ 4, 0 } }), .stf = tf },
+    },
+    .{
+        .form = "ABSI64DIV64U RnH:RnH,RnH:RnH",
+        .words = &.{0xE5B9},
+        .init = .{
+            .stf = 0,
+            .rh = regs8(.{ .{ 1, hi64(-1) }, .{ 0, lo64(-1) }, .{ 3, hi64(-2) }, .{ 5, lo64(-2) }, .{ 2, 1 }, .{ 4, 1 } }),
+        },
+        .expect = .{
+            .rh = regs8(.{ .{ 1, 0 }, .{ 0, 1 }, .{ 3, hi64(-2) }, .{ 5, lo64(-2) }, .{ 2, 0 }, .{ 4, 0 } }),
+            .stf = ni | tf,
+        },
+    },
+    // Numerator bits 1111: quotient bits 0101 (by 3), remainder 0 (ZI).
+    .{
+        .form = "SUBC4UI32 RnH,RnH,RnH",
+        .words = &.{0xE564},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, 0xF000_0000 }, .{ 2, 0 }, .{ 3, 3 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 5 }, .{ 2, 0 }, .{ 3, 3 } }), .stf = zi },
+    },
+    // Full unsigned division by a denominator above 2^31 (33-bit remainder
+    // comparisons): 0xFFFFFFFF / 0x80000001.
+    .{
+        .form = "SUBC4UI32 RnH,RnH,RnH",
+        .words = &@as([8]u16, @splat(0xE564)),
+        .init = .{ .stf = zi, .rh = regs8(.{ .{ 1, 0xFFFF_FFFF }, .{ 2, 0 }, .{ 3, 0x8000_0001 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 1 }, .{ 2, 0x7FFF_FFFE } }), .stf = 0 },
+        .steps = 8,
+    },
+    .{
+        .form = "SUBC2UI64 RnH:RnH,RnH:RnH,RnH:RnH",
+        .words = &.{0xE565},
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, 0xC000_0000 }, .{ 0, 0 }, .{ 2, 0 }, .{ 4, 0 }, .{ 3, 0 }, .{ 5, 3 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 1 }, .{ 2, 0 }, .{ 4, 0 } }), .stf = zi },
+    },
+    // -1000000000007 / 1000: -1000000000, remainder -7.
+    .{
+        .form = "SUBC2UI64 RnH:RnH,RnH:RnH,RnH:RnH",
+        .words = &idiv_i64,
+        .init = .{
+            .stf = 0,
+            .rh = regs8(.{ .{ 1, hi64(-1000000000007) }, .{ 0, lo64(-1000000000007) }, .{ 3, 0 }, .{ 5, 1000 } }),
+        },
+        .expect = .{
+            .rh = regs8(.{ .{ 1, hi64(-1000000000) }, .{ 0, lo64(-1000000000) }, .{ 2, hi64(-7) }, .{ 4, lo64(-7) } }),
+            .stf = ni | tf,
+        },
+        .steps = idiv_i64.len,
+    },
+    // -100 / 7: -14, remainder -2.
+    .{
+        .form = "NEGI32DIV32 RnH,RnH",
+        .words = &idiv_i32,
+        .init = .{ .stf = 0, .rh = regs8(.{ .{ 1, i32bits(-100) }, .{ 3, 7 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, i32bits(-14) }, .{ 2, i32bits(-2) }, .{ 3, 7 } }), .stf = ni | tf },
+        .steps = idiv_i32.len,
+    },
+    .{
+        .form = "NEGI32DIV32 RnH,RnH",
+        .words = &.{0xE56A},
+        .init = .{ .stf = ni | tf, .rh = regs8(.{ .{ 1, 3 }, .{ 2, 1 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, i32bits(-3) }, .{ 2, i32bits(-1) } }), .stf = ni | tf },
+    },
+    // Euclidean -7 / 2 from 7 / 2 (3, remainder 1): -4, remainder 1.
+    .{
+        .form = "ENEGI32DIV32 RnH,RnH,RnH",
+        .words = &.{0xE56B},
+        .init = .{ .stf = ni | tf, .rh = regs8(.{ .{ 1, 3 }, .{ 2, 1 }, .{ 3, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, i32bits(-4) }, .{ 2, 1 } }), .stf = ni | tf },
+    },
+    // Floored 7 / -2 from 7 / 2: -4, remainder -1.
+    .{
+        .form = "MNEGI32DIV32 RnH,RnH,RnH",
+        .words = &.{0xE56C},
+        .init = .{ .stf = tf, .rh = regs8(.{ .{ 1, 3 }, .{ 2, 1 }, .{ 3, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, i32bits(-4) }, .{ 2, i32bits(-1) } }), .stf = tf },
+    },
+    .{
+        .form = "NEGI64DIV32 RnH:RnH,RnH",
+        .words = &.{0xE5AA},
+        .init = .{ .stf = tf, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 1 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, hi64(-3) }, .{ 0, lo64(-3) }, .{ 2, 1 } }) },
+    },
+    // Euclidean -7 / -2: 4, remainder 1.
+    .{
+        .form = "ENEGI64DIV32 RnH:RnH,RnH,RnH",
+        .words = &.{0xE5AB},
+        .init = .{ .stf = ni, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 1 }, .{ 3, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 4 }, .{ 2, 1 } }) },
+    },
+    // Floored -6 / 2, no remainder (ZI): -3, remainder 0.
+    .{
+        .form = "MNEGI64DIV32 RnH:RnH,RnH,RnH",
+        .words = &.{0xE5AC},
+        .init = .{ .stf = ni | tf | zi, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 0 }, .{ 3, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, hi64(-3) }, .{ 0, lo64(-3) }, .{ 2, 0 } }) },
+    },
+    .{
+        .form = "NEGI64DIV64 RnH:RnH,RnH:RnH",
+        .words = &.{0xE5BA},
+        .init = .{ .stf = ni, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 5 }, .{ 2, 0 }, .{ 4, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, 0 }, .{ 0, 5 }, .{ 2, hi64(-2) }, .{ 4, lo64(-2) } }) },
+    },
+    // Euclidean -7 / 2: -4, remainder 1.
+    .{
+        .form = "ENEGI64DIV64 RnH:RnH,RnH:RnH,RnH:RnH",
+        .words = &.{0xE5BB},
+        .init = .{ .stf = ni | tf, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 0 }, .{ 4, 1 }, .{ 3, 0 }, .{ 5, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, hi64(-4) }, .{ 0, lo64(-4) }, .{ 2, 0 }, .{ 4, 1 } }) },
+    },
+    // Floored -7 / 2: -4, remainder 1.
+    .{
+        .form = "MNEGI64DIV64 RnH:RnH,RnH:RnH,RnH:RnH",
+        .words = &.{0xE5BC},
+        .init = .{ .stf = ni | tf, .rh = regs8(.{ .{ 1, 0 }, .{ 0, 3 }, .{ 2, 0 }, .{ 4, 1 }, .{ 3, 0 }, .{ 5, 2 } }) },
+        .expect = .{ .rh = regs8(.{ .{ 1, hi64(-4) }, .{ 0, lo64(-4) }, .{ 2, 0 }, .{ 4, 1 } }) },
     },
 };

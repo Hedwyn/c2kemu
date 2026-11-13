@@ -15,7 +15,7 @@ a starting point for your own firmware.
 | [`watchdog_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_isr) | Watchdog in interrupt mode, serviced from its ISR (F28P65x, F28004x) | watchdog interrupt |
 | [`nmi_watchdog`](https://github.com/Hedwyn/c2kemu/tree/master/examples/nmi_watchdog) | Forced NMI handled, then left set until the NMI watchdog resets the device (F28P65x, F28004x) | NMI, NMI watchdog reset |
 | [`rts_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/rts_math) | Floating-point, TMU, 64-bit integer and memory routines | instruction coverage |
-| [`int_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/int_math) | 16/32-bit integer arithmetic, multiplies, conditional moves (C at -O4 plus an assembly kernel) | instruction coverage, flags |
+| [`int_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/int_math) | 16/32-bit integer arithmetic, multiplies, conditional moves, 16/32/64-bit divisions (fast integer division instructions on F28P65x; C at -O4 plus an assembly kernel) | instruction coverage, flags |
 | [`float_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/float_math) | 16-bit float conversions, multiply-accumulate, clamps, TMU per-unit conversions, double-precision arithmetic and conversions, FPU32 / FPU64 special values (C at -O4 plus an assembly kernel) | instruction coverage, FPU flags |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
 | [`i2c_eeprom_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom_isr) | Same test, data moved by I2C FIFO interrupts (F28P65x, F28004x) | I2C interrupts |

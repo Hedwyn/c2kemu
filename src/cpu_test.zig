@@ -324,10 +324,33 @@ fn expectRtsMathResults(image: []const u8, device: *const @import("device/root.z
     try t.expectEqual(0, failures);
 }
 
-/// Host computation of the `int_math` results block (layout in its `main.c`):
-/// `value[10]` (32-bit), `forms[64]` (16-bit words written by `forms.asm`),
-/// checksum, done.
-fn intMathExpected() [86]u16 {
+/// Number of 32-bit `value[]` slots and of 16-bit words of the `int_math`
+/// results block (layout in its `main.c`): `value[]`, `forms[64]` (written by
+/// `forms.asm`), checksum, done.
+const int_math_values = 63;
+const int_math_words = 2 * int_math_values + 64 + 4;
+
+/// Quotient and remainder of a truncated, Euclidean (remainder >= 0) or floored
+/// (remainder of the denominator's sign) division.
+fn hostDivision(comptime kind: enum { truncated, euclidean, floored }, n: i128, d: i128) [2]i128 {
+    var q = @divTrunc(n, d);
+    var r = @rem(n, d);
+    switch (kind) {
+        .truncated => {},
+        .euclidean => if (r < 0) {
+            q += if (d > 0) -1 else 1;
+            r += if (d > 0) d else -d;
+        },
+        .floored => if (r != 0 and (r < 0) != (d < 0)) {
+            q -= 1;
+            r += d;
+        },
+    }
+    return .{ q, r };
+}
+
+/// Host computation of the `int_math` results block.
+fn intMathExpected() [int_math_words]u16 {
     const in = [8]i16{ -3000, 7, -32767, 1234, 0x7FFF, 3, 0xFF, 200 };
     const x = [6]i32{ 120, -45, 3001, -32768, 77, 9 };
     const c = [6]i32{ -7, 300, 12, 2, -1000, 32767 };
@@ -342,7 +365,43 @@ fn intMathExpected() [86]u16 {
 
     var mac: i32 = 0;
     for (x, c) |xi, ci| mac += xi * ci;
-    const values = [10]u32{
+    const lo = struct {
+        fn of(value: i128) u32 {
+            return @truncate(@as(u128, @bitCast(value)));
+        }
+    }.of;
+    const hi = struct {
+        fn of(value: i128) u32 {
+            return @truncate(@as(u128, @bitCast(value)) >> 32);
+        }
+    }.of;
+    // Division inputs (`div_*`).
+    const da = -1000003;
+    const db = 37;
+    const dc = 1000003;
+    const dbn = -37;
+    const dua: u32 = 4000000000;
+    const dub: u32 = 0x8000_0001;
+    const duc = 1000;
+    const lla = -1000000000007;
+    const llb = 1000;
+    const llc = 123456789012345;
+    const llbn = -9876;
+    const ulla: u64 = 0xFFFF_FFFF_FFFF_FFF1;
+    const ullb: u64 = 0x1_0000_0003;
+    const s64 = hostDivision(.truncated, lla, llb);
+    const s64n = hostDivision(.truncated, llc, llbn);
+    const e32 = hostDivision(.euclidean, da, db);
+    const f32_ = hostDivision(.floored, dc, dbn);
+    const t6432 = hostDivision(.truncated, lla, db);
+    const e6432 = hostDivision(.euclidean, lla, db);
+    const f6432 = hostDivision(.floored, llc, dbn);
+    const e64 = hostDivision(.euclidean, lla, llb);
+    const f64_ = hostDivision(.floored, llc, llbn);
+    const t32u = hostDivision(.truncated, da, duc);
+    const t64u32 = hostDivision(.truncated, lla, duc);
+    const t64u64 = hostDivision(.truncated, lla, ullb);
+    const values = [int_math_values]u32{
         l -% 7,
         w32(@as(i64, x[2]) * 100),
         w32(@as(i64, x[1]) * u),
@@ -353,6 +412,59 @@ fn intMathExpected() [86]u16 {
         v -% u,
         @intCast(@abs(x[1] - x[2])),
         0x7FFF, // 32767 + 120 saturated
+        lo(@divTrunc(da, db)),
+        lo(@rem(da, db)),
+        lo(@divTrunc(dc, dbn)),
+        lo(@rem(dc, dbn)),
+        dua / dub,
+        dua % dub,
+        @as(u16, @bitCast(@as(i16, @divTrunc(-30001, 7)))),
+        @as(u16, @bitCast(@as(i16, @rem(-30001, 7)))),
+        65000 / 13,
+        65000 % 13,
+        lo(s64[0]),
+        hi(s64[0]),
+        lo(s64[1]),
+        hi(s64[1]),
+        lo(s64n[0]),
+        hi(s64n[0]),
+        lo(s64n[1]),
+        hi(s64n[1]),
+        lo(ulla / ullb),
+        hi(ulla / ullb),
+        lo(ulla % ullb),
+        hi(ulla % ullb),
+        lo(e32[0]),
+        lo(e32[1]),
+        lo(f32_[0]),
+        lo(f32_[1]),
+        lo(t6432[0]),
+        hi(t6432[0]),
+        lo(t6432[1]),
+        lo(e6432[0]),
+        hi(e6432[0]),
+        lo(e6432[1]),
+        lo(f6432[0]),
+        hi(f6432[0]),
+        lo(f6432[1]),
+        lo(e64[0]),
+        hi(e64[0]),
+        lo(e64[1]),
+        hi(e64[1]),
+        lo(f64_[0]),
+        hi(f64_[0]),
+        lo(f64_[1]),
+        hi(f64_[1]),
+        lo(t32u[0]),
+        lo(t32u[1]),
+        lo(t64u32[0]),
+        hi(t64u32[0]),
+        lo(t64u32[1]),
+        hi(t64u32[1]),
+        lo(t64u64[0]),
+        hi(t64u64[0]),
+        lo(t64u64[1]),
+        hi(t64u64[1]),
     };
 
     const a: i64 = in[0];
@@ -426,7 +538,7 @@ fn intMathExpected() [86]u16 {
     forms[62] = @bitCast(in[1]);
     forms[63] = @bitCast(in[1]);
 
-    var block: [86]u16 = undefined;
+    var block: [int_math_words]u16 = undefined;
     var sum: u32 = 0;
     for (values, 0..) |value, k| {
         block[2 * k] = @truncate(value);
@@ -434,11 +546,13 @@ fn intMathExpected() [86]u16 {
         sum = std.math.rotl(u32, sum, 5) ^ value;
     }
     for (forms, 0..) |word, k| {
-        block[20 + k] = word;
+        block[2 * int_math_values + k] = word;
         sum = std.math.rotl(u32, sum, 5) ^ word;
     }
-    block[84] = @truncate(sum);
-    block[85] = @truncate(sum >> 16);
+    block[int_math_words - 4] = @truncate(sum);
+    block[int_math_words - 3] = @truncate(sum >> 16);
+    block[int_math_words - 2] = 1;
+    block[int_math_words - 1] = 0;
     return block;
 }
 
@@ -465,7 +579,8 @@ fn expectIntMathResults(image: []const u8, device: *const @import("device/root.z
     const fir_start: Address = @intCast(elf.findSymbol("forms_fir_start").?.value);
     const fir_end: Address = @intCast(elf.findSymbol("forms_fir_end").?.value);
     var fir_start_cycles: ?u64 = null;
-    while (try mem.read32(results + 86) != 1) {
+    cpu.extensions = device.cpu_extensions;
+    while (try mem.read32(results + int_math_words - 2) != 1) {
         try t.expect(cpu.cycles < 20_000_000);
         if (cpu.pc == fir_start) fir_start_cycles = cpu.cycles;
         if (cpu.pc == fir_end) {
@@ -3949,6 +4064,31 @@ test "ITRAP1 without a usable vector 19 stops on an illegal instruction" {
     b.cpu.vector_fault = null;
     try t.expectError(error.IllegalInstruction, b.cpu.run(100));
     try t.expectEqual(0x8000, b.cpu.pc);
+}
+
+test "extension instructions are illegal on a device without the extension" {
+    // IEXP2F32 R0H,R0H (TMU1) ; SUBC4UI32 (IDIV) ; NOP, ISR: IRET
+    var b = try Bench.init(&.{ 0xE273, 0x0000, 0xE564, 0x7700 });
+    defer b.deinit();
+    b.cpu.extensions = .initOne(.idiv);
+    b.cpu.st1.vmap = false;
+    try b.wr(isr_base, 0x7602);
+    try b.wr32(2 * cpu_mod.illegal_vector, isr_base);
+    b.cpu.rh[0] = f32Bits(1.0);
+    try stepTo(b, isr_base, 8);
+    try t.expectEqual(cpu_mod.illegal_vector, b.cpu.int_vector);
+    try t.expectEqual(f32Bits(1.0), b.cpu.rh[0]);
+    // Return address after both words; IDIV runs on this device.
+    try stepTo(b, 0x8002, 8);
+    b.cpu.rh[1] = 0xF000_0000;
+    b.cpu.rh[3] = 3;
+    _ = try b.cpu.step();
+    try t.expectEqual(5, b.cpu.rh[1]);
+    // The device descriptors say which extensions are there.
+    const devices = @import("device/root.zig");
+    try t.expect(devices.f28p65x.cpu_extensions.contains(.idiv));
+    try t.expect(devices.f28p65x.cpu_extensions.contains(.tmu1));
+    try t.expectEqual(0, devices.f280049.cpu_extensions.count());
 }
 
 test "ABORTI" {

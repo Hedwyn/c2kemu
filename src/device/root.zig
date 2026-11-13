@@ -1,7 +1,7 @@
-//! Emulated devices: what differs from one C2000 part to another outside the
-//! CPU core, gathered in one descriptor per device (memory map, flash geometry
-//! and timings, flash entry point, peripheral instances and model variants,
-//! Flash API library, default board preset).
+//! Emulated devices: what differs from one C2000 part to another, gathered in
+//! one descriptor per device (optional CPU instruction set extensions, memory
+//! map, flash geometry and timings, flash entry point, peripheral instances and
+//! model variants, Flash API library, default board preset).
 //!
 //! The device is selected once at start (board file `device` key) and its
 //! descriptor handed to the parts built from it: memory, loader, peripherals,
@@ -20,6 +20,7 @@ const dcc = @import("../dcc.zig");
 const flash = @import("../flash.zig");
 const gpio = @import("../gpio.zig");
 const pie = @import("../pie.zig");
+const decode = @import("../decode.zig");
 
 const Address = memory.Address;
 
@@ -189,6 +190,9 @@ pub const InstanceList = struct {
 pub const Device = struct {
     /// Name used in board files (`device = "F28P65x"`) and reports.
     name: []const u8,
+    /// Optional instruction set extensions of the CPU; instructions of the
+    /// others trap as illegal instructions.
+    cpu_extensions: decode.Extensions,
     /// Memory map of the emulated CPU, sorted by address.
     regions: []const memory.Region,
     flash: FlashGeometry,

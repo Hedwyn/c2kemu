@@ -19,8 +19,9 @@
 //! same way whatever INTM. Interrupt state is only looked at when it may have changed (an
 //! IFR, IER or INTM write, a device that ran or was accessed), through the
 //! same `attention` path as repeat blocks and resets. Illegal opcodes 0x0000
-//! and 0xFFFF, and register operands of the C2xLP data moves (`DMOV`, `MOVAD`,
-//! `MOVDL`, `XMACD`), trap through vector 19. IDLE waits for an enabled interrupt by
+//! and 0xFFFF, register operands of the C2xLP data moves (`DMOV`, `MOVAD`,
+//! `MOVDL`, `XMACD`) and instructions of extensions the device lacks
+//! (`extensions`), trap through vector 19. IDLE waits for an enabled interrupt by
 //! moving emulated time from one device state change to the next
 //! (`executeIdle`).
 //!
@@ -366,6 +367,9 @@ pub const Cpu = struct {
     /// Run RPT-repeated instructions through native kernels when possible.
     /// Cleared by tests to get the per-step reference behaviour.
     rpt_kernels: bool = true,
+    /// Optional instruction set extensions of the device; instructions of the
+    /// others are illegal instructions.
+    extensions: decode_mod.Extensions = .full,
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
@@ -425,6 +429,7 @@ pub const Cpu = struct {
             .hooks = self.hooks,
             .pie = self.pie,
             .lpmcr = self.lpmcr,
+            .extensions = self.extensions,
             .cycle_limit = self.cycle_limit,
             .pc = self.entry,
             .cycles = self.cycles,
@@ -1043,12 +1048,18 @@ pub const Cpu = struct {
         };
     }
 
-    /// The instruction at `pc`: a `.hook` one at a hooked address.
+    /// The instruction at `pc`: a `.hook` one at a hooked address, an illegal
+    /// instruction trap (ITRAP0 of the same size) for an extension the device
+    /// lacks.
     fn decodeAt(self: *Cpu, pc: Address) Error!Instruction {
         const words = try self.mem.fetch(pc);
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
-        return decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse error.UnknownOpcode;
+        const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return error.UnknownOpcode;
+        if (instr.op.extension()) |ext| {
+            if (!self.extensions.contains(ext)) return .{ .op = .itrap0, .size = instr.size };
+        }
+        return instr;
     }
 
     /// Whether resolving the loc16/loc32 addressing-mode byte leaves the
@@ -2582,6 +2593,21 @@ pub const Cpu = struct {
                 const v = std.math.atan(@as(f64, fpuOperand(self.rh[i.reg2]))) / (2.0 * std.math.pi);
                 self.rh[i.reg] = self.finishTmu(@floatCast(v), v);
             },
+            // TMU type 1. IEXP2F32 is 2^-|x| (the compiler's exp2f is 1 / IEXP2F32,
+            // its powf takes the reciprocal for negative exponents), LOG2F32 is
+            // log2(|x|) (TI's nonlinear PID takes the log of signed values).
+            .iexp2f32 => {
+                const b: f64 = @abs(fpuOperand(self.rh[i.reg2]));
+                const v = @exp2(-b);
+                self.rh[i.reg] = self.finishTmu(@floatCast(v), v);
+            },
+            .log2f32 => {
+                const b: f64 = @abs(fpuOperand(self.rh[i.reg2]));
+                // log2(0): -inf, LVF.
+                if (b == 0) self.stf.lvf = true;
+                const v = @log2(b);
+                self.rh[i.reg] = self.finishTmu(@floatCast(v), v);
+            },
             .quadf32 => {
                 // RcH = Y, RdH = X. RaH gets the quadrant offset (per unit) and RbH
                 // a ratio in [-1, 1] such that atan2PU(Y, X) = RaH + atanPU(RbH).
@@ -2750,6 +2776,73 @@ pub const Cpu = struct {
             .predivf64 => self.startDivision(),
             .subc3f64 => for (0..3) |_| self.divisionStep(),
             .postdivf64 => self.setR64(1, self.finishDivision()),
+
+            // Fast integer division (see `Op.absi32div32`).
+            .absi32div32, .absi32div32u, .absi64div32, .absi64div32u, .absi64div64, .absi64div64u => {
+                const wide_num = opcode != .absi32div32 and opcode != .absi32div32u;
+                const wide_den = opcode == .absi64div64 or opcode == .absi64div64u;
+                const unsigned_den = opcode == .absi32div32u or opcode == .absi64div32u or opcode == .absi64div64u;
+                const num = self.idivNumerator(wide_num);
+                const den = self.idivDenominator(wide_den);
+                const num_negative = num.negative(wide_num);
+                self.stf.ni = num_negative;
+                self.stf.tf = num_negative != (!unsigned_den and den.negative(wide_den));
+                self.setIdivNumerator(wide_num, num.magnitude(wide_num));
+                if (!unsigned_den) self.setIdivDenominator(wide_den, den.magnitude(wide_den));
+                self.setIdivRemainder(wide_den, 0);
+            },
+            .subc4ui32 => {
+                var num = self.rh[1];
+                var rem = self.rh[2];
+                for (0..4) |_| idivStep(u32, &rem, &num, self.rh[3]);
+                self.rh[1] = num;
+                self.rh[2] = rem;
+                self.stf.zi = rem == 0;
+            },
+            .subc2ui64 => {
+                var num = self.idivNumerator(true).bits;
+                var rem = self.idivRemainder(true).bits;
+                for (0..2) |_| idivStep(u64, &rem, &num, self.idivDenominator(true).bits);
+                self.setIdivNumerator(true, num);
+                self.setIdivRemainder(true, rem);
+                self.stf.zi = rem == 0;
+            },
+            .negi32div32, .enegi32div32, .mnegi32div32, .negi64div32, .enegi64div32, .mnegi64div32, .negi64div64,
+            .enegi64div64, .mnegi64div64,
+            => {
+                const wide_quo = opcode != .negi32div32 and opcode != .enegi32div32 and opcode != .mnegi32div32;
+                const wide_rem = opcode == .negi64div64 or opcode == .enegi64div64 or opcode == .mnegi64div64;
+                var quo = self.idivNumerator(wide_quo).bits;
+                var rem = self.idivRemainder(wide_rem).bits;
+                const den = self.idivDenominator(wide_rem).bits;
+                const mask: u64 = if (wide_rem) std.math.maxInt(u64) else std.math.maxInt(u32);
+                const negate_rem = switch (opcode) {
+                    // Truncated: remainder of the numerator's sign.
+                    .negi32div32, .negi64div32, .negi64div64 => self.stf.ni,
+                    // Euclidean: remainder >= 0; a negative numerator with a
+                    // remainder takes the next quotient.
+                    .enegi32div32, .enegi64div32, .enegi64div64 => blk: {
+                        if (self.stf.ni and !self.stf.zi) {
+                            quo +%= 1;
+                            rem = (den -% rem) & mask;
+                        }
+                        break :blk false;
+                    },
+                    // Floored: remainder of the denominator's sign; operands of
+                    // opposite signs with a remainder take the next quotient.
+                    else => blk: {
+                        if (self.stf.tf and !self.stf.zi) {
+                            quo +%= 1;
+                            rem = (den -% rem) & mask;
+                        }
+                        break :blk self.stf.ni != self.stf.tf;
+                    },
+                };
+                if (self.stf.tf) quo = 0 -% quo;
+                if (negate_rem) rem = (0 -% rem) & mask;
+                self.setIdivNumerator(wide_quo, quo);
+                self.setIdivRemainder(wide_rem, rem);
+            },
 
             // ACC (production firmware set).
             .add_acc_loc16_shift => {
@@ -3685,6 +3778,43 @@ pub const Cpu = struct {
         self.rh[0] = @bitCast(state);
     }
 
+    /// IDIV operand: RxH, or the pair RxH:RyH (high half first) of the 64-bit
+    /// forms.
+    fn idivPair(self: *const Cpu, wide: bool, high: u3, low: u3) IdivOperand {
+        return .{ .bits = if (wide) @as(u64, self.rh[high]) << 32 | self.rh[low] else self.rh[high] };
+    }
+
+    fn setIdivPair(self: *Cpu, wide: bool, high: u3, low: u3, v: u64) void {
+        if (wide) {
+            self.rh[high] = @truncate(v >> 32);
+            self.rh[low] = @truncate(v);
+        } else self.rh[high] = @truncate(v);
+    }
+
+    fn idivNumerator(self: *const Cpu, wide: bool) IdivOperand {
+        return self.idivPair(wide, 1, 0);
+    }
+
+    fn idivDenominator(self: *const Cpu, wide: bool) IdivOperand {
+        return self.idivPair(wide, 3, 5);
+    }
+
+    fn idivRemainder(self: *const Cpu, wide: bool) IdivOperand {
+        return self.idivPair(wide, 2, 4);
+    }
+
+    fn setIdivNumerator(self: *Cpu, wide: bool, v: u64) void {
+        self.setIdivPair(wide, 1, 0, v);
+    }
+
+    fn setIdivDenominator(self: *Cpu, wide: bool, v: u64) void {
+        self.setIdivPair(wide, 3, 5, v);
+    }
+
+    fn setIdivRemainder(self: *Cpu, wide: bool, v: u64) void {
+        self.setIdivPair(wide, 2, 4, v);
+    }
+
     fn divisionStep(self: *Cpu) void {
         var remainder = self.r64(2);
         const bit = remainder >= self.r64(3);
@@ -3857,6 +3987,33 @@ fn i16ToF32(v: u16) u32 {
 
 /// Floating-point operand as the FPU reads it: a denormal is a zero, a NaN an
 /// infinity (sign kept).
+/// 32- or 64-bit two's complement IDIV operand.
+const IdivOperand = struct {
+    bits: u64,
+
+    fn negative(self: IdivOperand, wide: bool) bool {
+        const sign_bit: u6 = if (wide) 63 else 31;
+        return (self.bits >> sign_bit) & 1 != 0;
+    }
+
+    /// Absolute value, as an unsigned number (the most negative value stays).
+    fn magnitude(self: IdivOperand, wide: bool) u64 {
+        if (!self.negative(wide)) return self.bits;
+        return if (wide) 0 -% self.bits else (0 -% self.bits) & std.math.maxInt(u32);
+    }
+};
+
+/// One restoring division step of SUBC4UI32 / SUBC2UI64: the next numerator
+/// bit (MSB of `num`) shifted into the remainder, which is reduced by `den`
+/// when it reaches it; the quotient bit shifted into `num`.
+fn idivStep(comptime T: type, rem: *T, num: *T, den: T) void {
+    const Wide = @Int(.unsigned, @bitSizeOf(T) + 1);
+    const shifted = @as(Wide, rem.*) << 1 | num.* >> (@bitSizeOf(T) - 1);
+    const bit = shifted >= den;
+    rem.* = @truncate(if (bit) shifted - den else shifted);
+    num.* = num.* << 1 | @intFromBool(bit);
+}
+
 fn fpuOperand(bits: u32) f32 {
     const exponent = bits & 0x7F80_0000;
     const v = if (exponent == 0)

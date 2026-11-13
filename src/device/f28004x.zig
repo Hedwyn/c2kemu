@@ -30,6 +30,8 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
         .flash_entry = 0x080000,
         // In TI OTP.
         .device_cal = 0x070282,
+        // TMU type 0 only, no fast integer division.
+        .cpu_extensions = .empty,
         .peripherals = .{
             .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
             .dccs = &.{0x05E700},

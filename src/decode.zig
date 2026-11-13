@@ -7,10 +7,11 @@
 //!
 //! Coverage: the C28x integer instruction set, including the instructions kept
 //! for C2xLP source compatibility (MAC/XMAC family, program and I/O space moves,
-//! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); the FPU32 and FPU64 extensions; of the
-//! other extensions, the subset emitted by the compiler for the firmware in
-//! `examples/` and for production bootloader firmware (TMU, the VCU CRC-32
-//! instructions). Decoded as in C28x object mode (OBJMODE = 1).
+//! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); the FPU32, FPU64, TMU (types 0 and 1)
+//! and fast integer division (IDIV) extensions; of the VCU, the CRC-32
+//! instructions used by production bootloader firmware. Decoded as in C28x
+//! object mode (OBJMODE = 1). Extensions a device lacks are decoded all the
+//! same; the CPU turns them into illegal instructions (`Op.extension`).
 //! `zig build isa-sweep` measures the coverage against the whole encoding space,
 //! `tools/isa_audit.zig` reports what is missing for a given image. Encodings come from the C28x instruction set
 //! reference (SPRU430); FPU, TMU and RPTB encodings, which are not in that
@@ -33,6 +34,16 @@ pub const st1_objmode: u16 = 1 << 9;
 pub const st1_cnf: u16 = 1 << 10;
 pub const st1_m0m1map: u16 = 1 << 11;
 pub const st1_xf: u16 = 1 << 12;
+
+/// Optional instruction set extensions, absent from some devices.
+pub const Extension = enum {
+    /// TMU type 1: IEXP2F32, LOG2F32.
+    tmu1,
+    /// Fast integer division (FINTDIV).
+    idiv,
+};
+
+pub const Extensions = std.EnumSet(Extension);
 
 /// Pointer update of `NORM ACC,*ind` (the `imm` of `Op.norm_acc_arp`).
 pub const NormStep = enum(u3) {
@@ -457,6 +468,9 @@ pub const Op = enum {
     quadf32, // QUADF32 RaH,RbH,RcH,RdH
     mpy2pif32, // MPY2PIF32 RaH,RbH
     div2pif32, // DIV2PIF32 RaH,RbH
+    // TMU type 1.
+    iexp2f32, // IEXP2F32 RaH,RbH: RaH = 2^-|RbH|
+    log2f32, // LOG2F32 RaH,RbH: RaH = log2(|RbH|)
 
     // FPU64: low halves (RaL) and double-precision conversions.
     mov32_ral_mem32, // MOV32 RaL,mem32{,CNDF}
@@ -535,6 +549,30 @@ pub const Op = enum {
     predivf64,
     subc3f64,
     postdivf64,
+
+    // Fast integer division (IDIV), fixed registers. A division is ABSI* (absolute
+    // values, signs in TF / NI, remainder cleared), SUBC4UI32 / SUBC2UI64 steps
+    // (4 / 2 quotient bits each) and a sign fix-up: NEGI* (truncated), ENEGI*
+    // (Euclidean) or MNEGI* (floored). Numerator then quotient in R1H (64-bit:
+    // R1H:R0H), denominator in R3H (R3H:R5H), remainder in R2H (R2H:R4H), high
+    // half first. The U forms take an unsigned denominator.
+    absi32div32, // ABSI32DIV32 R2H,R1H,R3H
+    absi32div32u, // ABSI32DIV32U R2H,R1H
+    negi32div32, // NEGI32DIV32 R1H,R2H
+    enegi32div32, // ENEGI32DIV32 R1H,R2H,R3H
+    mnegi32div32, // MNEGI32DIV32 R1H,R2H,R3H
+    absi64div32, // ABSI64DIV32 R2H,R1H:R0H,R3H
+    absi64div32u, // ABSI64DIV32U R2H,R1H:R0H
+    negi64div32, // NEGI64DIV32 R1H:R0H,R2H
+    enegi64div32, // ENEGI64DIV32 R1H:R0H,R2H,R3H
+    mnegi64div32, // MNEGI64DIV32 R1H:R0H,R2H,R3H
+    absi64div64, // ABSI64DIV64 R2H:R4H,R1H:R0H,R3H:R5H
+    absi64div64u, // ABSI64DIV64U R2H:R4H,R1H:R0H
+    negi64div64, // NEGI64DIV64 R1H:R0H,R2H:R4H
+    enegi64div64, // ENEGI64DIV64 R1H:R0H,R2H:R4H,R3H:R5H
+    mnegi64div64, // MNEGI64DIV64 R1H:R0H,R2H:R4H,R3H:R5H
+    subc4ui32, // SUBC4UI32 R2H,R1H,R3H
+    subc2ui64, // SUBC2UI64 R2H:R4H,R1H:R0H,R3H:R5H
 
     // FPU status moves.
     mov32_mem32_stf, // MOV32 mem32,STF
@@ -716,6 +754,8 @@ pub const Op = enum {
             .macf32_r3_mov32_load, .macf32_r7_mov32_load, .macf32_mem32_xar7 => "MACF32",
             .mpy2pif32 => "MPY2PIF32",
             .div2pif32 => "DIV2PIF32",
+            .iexp2f32 => "IEXP2F32",
+            .log2f32 => "LOG2F32",
             .divf32 => "DIVF32",
             .sqrtf32 => "SQRTF32",
             .sinpuf32 => "SINPUF32",
@@ -762,6 +802,23 @@ pub const Op = enum {
             .predivf64 => "PREDIVF64",
             .subc3f64 => "SUBC3F64",
             .postdivf64 => "POSTDIVF64",
+            .absi32div32 => "ABSI32DIV32",
+            .absi32div32u => "ABSI32DIV32U",
+            .negi32div32 => "NEGI32DIV32",
+            .enegi32div32 => "ENEGI32DIV32",
+            .mnegi32div32 => "MNEGI32DIV32",
+            .absi64div32 => "ABSI64DIV32",
+            .absi64div32u => "ABSI64DIV32U",
+            .negi64div32 => "NEGI64DIV32",
+            .enegi64div32 => "ENEGI64DIV32",
+            .mnegi64div32 => "MNEGI64DIV32",
+            .absi64div64 => "ABSI64DIV64",
+            .absi64div64u => "ABSI64DIV64U",
+            .negi64div64 => "NEGI64DIV64",
+            .enegi64div64 => "ENEGI64DIV64",
+            .mnegi64div64 => "MNEGI64DIV64",
+            .subc4ui32 => "SUBC4UI32",
+            .subc2ui64 => "SUBC2UI64",
             .add_acc_loc16_shift => "ADD",
             .and_acc_loc16, .and_ier_imm16, .and_ifr_imm16 => "AND",
             .or_ier_imm16, .or_ifr_imm16 => "OR",
@@ -865,6 +922,19 @@ pub const Op = enum {
             .xcall_al, .xcall_pma_arpn, .xcall_pma_cond => "XCALL",
             .xretc_cond => "XRETC",
             .xbanz, .xbanz_arpn => "XBANZ",
+        };
+    }
+
+    /// Instruction set extension the operation belongs to, null for those every
+    /// supported device has. Devices list the optional extensions they have.
+    pub fn extension(op: Op) ?Extension {
+        return switch (op) {
+            .iexp2f32, .log2f32 => .tmu1,
+            .absi32div32, .absi32div32u, .negi32div32, .enegi32div32, .mnegi32div32, .absi64div32, .absi64div32u,
+            .negi64div32, .enegi64div32, .mnegi64div32, .absi64div64, .absi64div64u, .negi64div64, .enegi64div64,
+            .mnegi64div64, .subc4ui32, .subc2ui64,
+            => .idiv,
+            else => null,
         };
     }
 
@@ -1237,6 +1307,8 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x50 => .{ .op = .macf32_mem32_xar7, .size = 2, .reg = @truncate(w1 >> 8), .reg2 = @truncate(w1 >> 11), .loc = @truncate(w1) },
             0x70 => fpuRegs(.mpy2pif32, w1),
             0x71 => fpuRegs(.div2pif32, w1),
+            0x72 => fpuRegs(.log2f32, w1),
+            0x73 => fpuRegs(.iexp2f32, w1),
             0x74 => fpuRegs(.divf32, w1),
             0x77 => fpuRegs(.sqrtf32, w1),
             0x78 => fpuRegs(.sinpuf32, w1),
@@ -1260,7 +1332,24 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x24 => .{ .op = .vcrcclr },
             0x62 => .{ .op = .restore },
             0x63 => .{ .op = .zeroa },
+            0x64 => .{ .op = .subc4ui32 },
+            0x65 => .{ .op = .subc2ui64 },
             0x66 => .{ .op = .subc3f64 },
+            0x68 => .{ .op = .absi32div32 },
+            0x69 => .{ .op = .absi32div32u },
+            0x6A => .{ .op = .negi32div32 },
+            0x6B => .{ .op = .enegi32div32 },
+            0x6C => .{ .op = .mnegi32div32 },
+            0xA8 => .{ .op = .absi64div32 },
+            0xA9 => .{ .op = .absi64div32u },
+            0xAA => .{ .op = .negi64div32 },
+            0xAB => .{ .op = .enegi64div32 },
+            0xAC => .{ .op = .mnegi64div32 },
+            0xB8 => .{ .op = .absi64div64 },
+            0xB9 => .{ .op = .absi64div64u },
+            0xBA => .{ .op = .negi64div64 },
+            0xBB => .{ .op = .enegi64div64 },
+            0xBC => .{ .op = .mnegi64div64 },
             0x80...0x8F => .{ .op = .testtf, .cond = @truncate(lo) },
             // dis2000 reads bit 3 as don't care.
             0x90...0x9F => .{ .op = .zero_rah, .reg = @truncate(lo) },

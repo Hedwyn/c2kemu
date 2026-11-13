@@ -388,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
     cpu.reset_controller = &periph.reset_controller;
     cpu.pie = &periph.pie;
     cpu.lpmcr = device.peripherals.lpmcr;
+    cpu.extensions = device.cpu_extensions;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
     for (bridges.items) |bridge| bridge.bus.time_base = &time;

@@ -26,6 +26,9 @@ pub const device: Device = .{
     .flash_entry = 0x080000,
     // In boot ROM.
     .device_cal = 0x3FAAE3,
+    // TMU type 1 (TI project settings: --tmu_support=tmu1) and FINTDIV
+    // (datasheet feature list).
+    .cpu_extensions = .initMany(&.{ .tmu1, .idiv }),
     .peripherals = .{
         .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
         .dccs = &.{ 0x05E700, 0x05E740, 0x05E780 },
