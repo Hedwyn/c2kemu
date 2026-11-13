@@ -50,6 +50,12 @@ pub const Regs = struct {
     loop: ?bool = null,
     /// FPU registers RnH.
     rh: [8]?u32 = @splat(null),
+    /// FPU64 registers RnL.
+    rl: [8]?u32 = @splat(null),
+    /// FPU64 registers Rn = RnH:RnL.
+    r64: [8]?u64 = @splat(null),
+    /// FPU status register.
+    stf: ?u32 = null,
     mem: []const Word = &.{},
 };
 
@@ -108,6 +114,42 @@ fn regs8(comptime pairs: anytype) [8]?u32 {
     for (pairs) |pair| regs[pair[0]] = pair[1];
     return regs;
 }
+
+fn regs64(comptime pairs: anytype) [8]?u64 {
+    var regs: [8]?u64 = @splat(null);
+    for (pairs) |pair| regs[pair[0]] = pair[1];
+    return regs;
+}
+
+/// IEEE-754 bits of a double / float.
+fn dbl(comptime x: f64) u64 {
+    return @bitCast(x);
+}
+
+fn flt(comptime x: f32) u32 {
+    return @bitCast(x);
+}
+
+/// 64-bit value at `@0x0` with DP = 4, low word first.
+fn data64(comptime v: u64) []const Word {
+    return words32(data, &.{ @truncate(v), @truncate(v >> 32) });
+}
+
+// STF bits.
+const lvf = 0x1;
+const luf = 0x2;
+const nf = 0x4;
+const zf = 0x8;
+const ni = 0x10;
+const zi = 0x20;
+const tf = 0x40;
+const rndf32 = 0x200;
+const rndf64 = 0x400;
+const shdws = 0x8000_0000;
+
+/// Words of PREDIVF64 R0H,R2,R1,R3, 19 times SUBC3F64 R2,R1,R3 and POSTDIVF64
+/// R1,R0H (`__c28xabi_divd`).
+const division = [_]u16{0xE5BE} ++ @as([19]u16, @splat(0xE566)) ++ [_]u16{0xE5BF};
 
 pub const entries = [_]Entry{
     .{
@@ -983,5 +1025,551 @@ pub const entries = [_]Entry{
         .expect = .{ .xar = xars(4, data + 3), .mem = &.{ .{ .addr = data, .value = 1 }, .{ .addr = data + 1, .value = 2 }, .{ .addr = data + 2, .value = 3 } } },
         .cycles = 1 + 4,
         .steps = 2,
+    },
+
+    // FPU32 forms beyond the compiler subset.
+    // EINVF32 R1H,R2H: 1/3 truncated to 8 mantissa bits.
+    .{
+        .form = "EINVF32 RnH,RnH",
+        .words = &.{ 0xE693, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, flt(3.0) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0x3EAA_8000 }}), .stf = 0 },
+    },
+    .{
+        .form = "EINVF32 RnH,RnH",
+        .words = &.{ 0xE693, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, 0 }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0x7F80_0000 }}), .stf = lvf },
+    },
+    .{
+        .form = "FRACF32 RnH,RnH",
+        .words = &.{ 0xE6F1, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, flt(-19.625) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, flt(-0.625) }}) },
+    },
+    // MOVD32 R1H,@0x0: [@0x2] = [@0x0].
+    .{
+        .form = "MOVD32 RnH,loc",
+        .words = &.{ 0xE223, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(0xC110_0000) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0xC110_0000 }}), .stf = nf | ni, .mem = words32(data + 2, &.{0xC110_0000}) },
+    },
+    // MOVDD32 R1H,@0x0: [@0x4] = [@0x0].
+    .{
+        .form = "MOVDD32 RnH,loc",
+        .words = &.{ 0xE243, 0x0100 },
+        .init = .{ .dp = 4, .stf = nf, .mem = data32(0) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0 }}), .stf = zf | zi, .mem = words32(data + 4, &.{0}) },
+    },
+    .{
+        .form = "SAVE",
+        .words = &.{ 0xE640, 0x0000 },
+        .init = .{ .stf = rndf32 | nf },
+        .expect = .{ .stf = shdws | rndf32 | nf },
+    },
+    // SAVE RNDF32=1, ZEROA, RESTORE: the registers and STF as before SAVE
+    // changed RNDF32, SHDWS cleared.
+    .{
+        .form = "SAVE flags",
+        .words = &.{ 0xE650, 0x0200, 0xE563, 0xE562 },
+        .init = .{ .stf = nf, .rh = regs8(.{ .{ 1, flt(1.5) }, .{ 7, flt(-2.0) } }) },
+        .expect = .{ .stf = nf, .rh = regs8(.{ .{ 1, flt(1.5) }, .{ 7, flt(-2.0) } }) },
+        .steps = 3,
+    },
+    .{
+        .form = "SAVE flags",
+        .words = &.{ 0xE650, 0x0200 },
+        .init = .{ .stf = nf },
+        .expect = .{ .stf = shdws | rndf32 | nf },
+    },
+    .{
+        .form = "RESTORE",
+        .words = &.{ 0xE640, 0x0000, 0xE563, 0xE562 },
+        .init = .{ .stf = zf, .rh = regs8(.{.{ 3, flt(3.0) }}) },
+        .expect = .{ .stf = zf, .rh = regs8(.{.{ 3, flt(3.0) }}) },
+        .steps = 3,
+    },
+    // Reserved condition: never true.
+    .{
+        .form = "TESTTF",
+        .words = &.{0xE586},
+        .init = .{ .stf = tf },
+        .expect = .{ .stf = 0 },
+    },
+    .{
+        .form = "TESTTF COND",
+        .words = &.{0xE581},
+        .init = .{ .stf = zf },
+        .expect = .{ .stf = zf | tf },
+    },
+    .{
+        .form = "ZEROA",
+        .words = &.{0xE563},
+        .init = .{ .r64 = regs64(.{ .{ 0, dbl(1.0) }, .{ 7, dbl(-1.0) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 0, 0 }, .{ 7, 0 } }) },
+    },
+
+    // FPU64.
+    .{
+        .form = "ZERO Rn",
+        .words = &.{0xE599},
+        .init = .{ .r64 = regs64(.{.{ 1, dbl(1.5) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0 }}) },
+    },
+    .{
+        .form = "MOV32 RnH,RnL",
+        .words = &.{ 0xE6F4, 0x0011 },
+        .init = .{ .rl = regs8(.{.{ 2, 0x1234_5678 }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0x1234_5678 }}) },
+    },
+    .{
+        .form = "MOV32 RnL,RnH",
+        .words = &.{ 0xE6F5, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, 0x1234_5678 }}) },
+        .expect = .{ .rl = regs8(.{.{ 1, 0x1234_5678 }}) },
+    },
+    .{
+        .form = "MOVIX RnL,#imm",
+        .words = &.{ 0xE900, 0x91A1 },
+        .init = .{ .rl = regs8(.{.{ 1, 0x0000_5678 }}) },
+        .expect = .{ .rl = regs8(.{.{ 1, 0x1234_5678 }}) },
+    },
+    .{
+        .form = "MOVXI RnL,#imm",
+        .words = &.{ 0xE90C, 0xD5E1 },
+        .init = .{ .rl = regs8(.{.{ 1, 0x1234_0000 }}) },
+        .expect = .{ .rl = regs8(.{.{ 1, 0x1234_9ABC }}) },
+    },
+    // MOV32 R1L,@0x0,UNCF: NF / ZF from R1, ZI cleared by a non-zero R1L.
+    .{
+        .form = "MOV32 RnL,loc,COND",
+        .words = &.{ 0xE29F, 0x0100 },
+        .init = .{ .dp = 4, .stf = zi | nf, .rh = regs8(.{.{ 1, 0 }}), .mem = data32(0x1234) },
+        .expect = .{ .rl = regs8(.{.{ 1, 0x1234 }}), .stf = zf },
+    },
+    // MOVDD32 R1L,@0x0: [@0x4] = [@0x0].
+    .{
+        .form = "MOVDD32 RnL,loc",
+        .words = &.{ 0xE242, 0x0100 },
+        .init = .{ .dp = 4, .stf = zi, .rh = regs8(.{.{ 1, flt(-2.0) }}), .mem = data32(0x1234_5678) },
+        .expect = .{ .rl = regs8(.{.{ 1, 0x1234_5678 }}), .stf = nf, .mem = words32(data + 4, &.{0x1234_5678}) },
+    },
+    .{
+        .form = "MOV64 Rn,Rn,COND",
+        .words = &.{ 0xE6DF, 0x0011 },
+        .init = .{ .stf = zi, .r64 = regs64(.{.{ 2, dbl(-2.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-2.0) }}), .stf = nf | ni },
+    },
+    // Reserved condition: no move.
+    .{
+        .form = "MOV64 Rn,Rn,loc",
+        .words = &.{ 0xE6D6, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(1.0) }}) },
+    },
+    .{
+        .form = "NEGF64 Rn,Rn,COND",
+        .words = &.{ 0xE6BF, 0x0011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(2.5) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-2.5) }}), .stf = nf },
+    },
+    // Reserved condition: R1 = R2.
+    .{
+        .form = "NEGF64 Rn,Rn,loc",
+        .words = &.{ 0xE6B6, 0x0011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(2.5) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(2.5) }}), .stf = 0 },
+    },
+    .{
+        .form = "SWAPF Rn,Rn,COND",
+        .words = &.{ 0xE6E2, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(2.0) }, .{ 2, dbl(1.0) } }) },
+    },
+    .{
+        .form = "SWAPF Rn,Rn,loc",
+        .words = &.{ 0xE6E6, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+    },
+    .{
+        .form = "ABSF64 Rn,Rn",
+        .words = &.{ 0xE699, 0x0011 },
+        .init = .{ .stf = nf, .r64 = regs64(.{.{ 2, dbl(-3.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(3.0) }}), .stf = 0 },
+    },
+    .{
+        .form = "CMPF64 Rn,Rn",
+        .words = &.{ 0xE698, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .stf = nf },
+    },
+    .{
+        .form = "CMPF64 Rn,#imm",
+        .words = &.{ 0xE912, 0x0001 },
+        .init = .{ .r64 = regs64(.{.{ 1, dbl(2.0) }}) },
+        .expect = .{ .stf = zf },
+    },
+    // CMPF64 R1,#0.0: -0 compares equal.
+    .{
+        .form = "CMPF64 Rn,#imm",
+        .words = &.{0xE5B1},
+        .init = .{ .r64 = regs64(.{.{ 1, dbl(-0.0) }}) },
+        .expect = .{ .stf = zf },
+    },
+    .{
+        .form = "MAXF64 Rn,Rn",
+        .words = &.{ 0xE69A, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(2.0) }}), .stf = nf },
+    },
+    .{
+        .form = "MINF64 Rn,Rn",
+        .words = &.{ 0xE69B, 0x0011 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(1.0) }}), .stf = nf },
+    },
+    .{
+        .form = "MAXF64 Rn,#imm",
+        .words = &.{ 0xE922, 0x0001 },
+        .init = .{ .r64 = regs64(.{.{ 1, dbl(1.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(2.0) }}), .stf = nf },
+    },
+    .{
+        .form = "MINF64 Rn,#imm",
+        .words = &.{ 0xE932, 0x0001 },
+        .init = .{ .r64 = regs64(.{.{ 1, dbl(3.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(2.0) }}), .stf = 0 },
+    },
+    // MAXF64 R1,R2 || MOV64 R3,R4: the move only when R1 takes R2.
+    .{
+        .form = "MAXF64 Rn,Rn || MOV64 Rn,Rn",
+        .words = &.{ 0xE69E, 0x08D1 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) }, .{ 3, 0 }, .{ 4, dbl(5.0) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(2.0) }, .{ 3, dbl(5.0) } }) },
+    },
+    .{
+        .form = "MINF64 Rn,Rn || MOV64 Rn,Rn",
+        .words = &.{ 0xE69F, 0x08D1 },
+        .init = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 2, dbl(2.0) }, .{ 3, 0 }, .{ 4, dbl(5.0) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(1.0) }, .{ 3, 0 } }) },
+    },
+    .{
+        .form = "MPYF64 Rn,Rn,Rn",
+        .words = &.{ 0xE780, 0x00D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(1.5) }, .{ 3, dbl(-4.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-6.0) }}), .stf = rndf64 },
+    },
+    // Overflow: infinity, LVF.
+    .{
+        .form = "MPYF64 Rn,Rn,Rn",
+        .words = &.{ 0xE780, 0x00D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(1e300) }, .{ 3, dbl(-1e300) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0xFFF0_0000_0000_0000 }}), .stf = rndf64 | lvf },
+    },
+    // Underflow: +0, LUF.
+    .{
+        .form = "MPYF64 Rn,Rn,Rn",
+        .words = &.{ 0xE780, 0x00D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(1e-300) }, .{ 3, dbl(-1e-300) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0 }}), .stf = rndf64 | luf },
+    },
+    .{
+        .form = "ADDF64 Rn,Rn,Rn",
+        .words = &.{ 0xE790, 0x00D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(0.1) }, .{ 3, dbl(0.2) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(@as(f64, 0.1) + @as(f64, 0.2)) }}) },
+    },
+    // RNDF64 = 0: rounded toward zero, one below the nearest value here.
+    .{
+        .form = "ADDF64 Rn,Rn,Rn",
+        .words = &.{ 0xE790, 0x00D1 },
+        .init = .{ .stf = 0, .r64 = regs64(.{ .{ 2, dbl(0.1) }, .{ 3, dbl(0.2) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(@as(f64, 0.1) + @as(f64, 0.2)) - 1 }}) },
+    },
+    .{
+        .form = "SUBF64 Rn,Rn,Rn",
+        .words = &.{ 0xE7A0, 0x00D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(1.0) }, .{ 3, dbl(0.25) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(0.75) }}) },
+    },
+    // MPYF64 R1,#0.5,R2: the immediate is the upper half of a double.
+    .{
+        .form = "MPYF64 Rn,#imm,Rn",
+        .words = &.{ 0xE94F, 0xF811 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{.{ 2, dbl(2.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(1.0) }}) },
+    },
+    .{
+        .form = "ADDF64 Rn,#imm,Rn",
+        .words = &.{ 0xE98F, 0xF811 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{.{ 2, dbl(2.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(2.5) }}) },
+    },
+    // SUBF64 R1,#0.5,R2: 0.5 - R2.
+    .{
+        .form = "SUBF64 Rn,#imm,Rn",
+        .words = &.{ 0xE9CF, 0xF811 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{.{ 2, dbl(2.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.5) }}) },
+    },
+    // MPYF64 R1,R2,R3 || ADDF64 R4,R5,R6.
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || ADDF64 Rn,Rn,Rn",
+        .words = &.{ 0xE7C3, 0x58D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) }, .{ 5, dbl(1.5) }, .{ 6, dbl(0.25) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(6.0) }, .{ 4, dbl(1.75) } }) },
+    },
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || SUBF64 Rn,Rn,Rn",
+        .words = &.{ 0xE7D3, 0x58D1 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) }, .{ 5, dbl(1.5) }, .{ 6, dbl(0.25) } }) },
+        .expect = .{ .r64 = regs64(.{ .{ 1, dbl(6.0) }, .{ 4, dbl(1.25) } }) },
+    },
+    // MPYF64 R1,R2,R3 || MOV32 R4H,@0x0.
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || MOV32 RnH,loc",
+        .words = &.{ 0xE346, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(6.0) }}), .rh = regs8(.{.{ 4, 0xC000_0000 }}), .stf = rndf64 | nf | ni },
+    },
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || MOV32 RnL,loc",
+        .words = &.{ 0xE386, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64 | zi, .rh = regs8(.{.{ 4, 0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0x1234) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(6.0) }}), .rl = regs8(.{.{ 4, 0x1234 }}), .stf = rndf64 | zf },
+    },
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || MOV32 loc,RnH",
+        .words = &.{ 0xE046, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rh = regs8(.{.{ 4, 0x1234_5678 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(6.0) }}), .mem = data32(0x1234_5678) },
+    },
+    .{
+        .form = "MPYF64 Rn,Rn,Rn || MOV32 loc,RnL",
+        .words = &.{ 0xE086, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rl = regs8(.{.{ 4, 0x9ABC_DEF0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(6.0) }}), .mem = data32(0x9ABC_DEF0) },
+    },
+    // ADDF64 R1,R2,R3 || MOV32 R4H,@0x0.
+    .{
+        .form = "ADDF64 Rn,Rn,Rn || MOV32 RnH,loc",
+        .words = &.{ 0xE356, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(5.0) }}), .rh = regs8(.{.{ 4, 0xC000_0000 }}), .stf = rndf64 | nf | ni },
+    },
+    .{
+        .form = "ADDF64 Rn,Rn,Rn || MOV32 RnL,loc",
+        .words = &.{ 0xE396, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64 | zi, .rh = regs8(.{.{ 4, 0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0x1234) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(5.0) }}), .rl = regs8(.{.{ 4, 0x1234 }}), .stf = rndf64 | zf },
+    },
+    .{
+        .form = "ADDF64 Rn,Rn,Rn || MOV32 loc,RnH",
+        .words = &.{ 0xE056, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rh = regs8(.{.{ 4, 0x1234_5678 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(5.0) }}), .mem = data32(0x1234_5678) },
+    },
+    .{
+        .form = "ADDF64 Rn,Rn,Rn || MOV32 loc,RnL",
+        .words = &.{ 0xE096, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rl = regs8(.{.{ 4, 0x9ABC_DEF0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(5.0) }}), .mem = data32(0x9ABC_DEF0) },
+    },
+    // SUBF64 R1,R2,R3 || MOV32 R4H,@0x0.
+    .{
+        .form = "SUBF64 Rn,Rn,Rn || MOV32 RnH,loc",
+        .words = &.{ 0xE366, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.0) }}), .rh = regs8(.{.{ 4, 0xC000_0000 }}), .stf = rndf64 | nf | ni },
+    },
+    .{
+        .form = "SUBF64 Rn,Rn,Rn || MOV32 RnL,loc",
+        .words = &.{ 0xE3A6, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64 | zi, .rh = regs8(.{.{ 4, 0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }), .mem = data32(0x1234) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.0) }}), .rl = regs8(.{.{ 4, 0x1234 }}), .stf = rndf64 | zf },
+    },
+    .{
+        .form = "SUBF64 Rn,Rn,Rn || MOV32 loc,RnH",
+        .words = &.{ 0xE066, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rh = regs8(.{.{ 4, 0x1234_5678 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.0) }}), .mem = data32(0x1234_5678) },
+    },
+    .{
+        .form = "SUBF64 Rn,Rn,Rn || MOV32 loc,RnL",
+        .words = &.{ 0xE0A6, 0x8C00 },
+        .init = .{ .dp = 4, .stf = rndf64, .rl = regs8(.{.{ 4, 0x9ABC_DEF0 }}), .r64 = regs64(.{ .{ 2, dbl(2.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.0) }}), .mem = data32(0x9ABC_DEF0) },
+    },
+    // MACF64 R3,R2,R0,R1,R5 || MOV32 R4H,@0x0.
+    .{
+        .form = "MACF64 Rn,Rn,Rn,Rn,Rn || MOV32 RnH,loc",
+        .words = &.{ 0xE37A, 0x4400 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 3, dbl(1.0) }, .{ 2, dbl(0.5) }, .{ 1, dbl(1.5) }, .{ 5, dbl(0.25) }, .{ 4, 0 } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{ .{ 3, dbl(1.5) }, .{ 0, dbl(0.375) } }), .rh = regs8(.{.{ 4, 0xC000_0000 }}) },
+    },
+    // MACF64 R3,R2,R0,R1,R5 || MOV32 R4L,@0x0.
+    .{
+        .form = "MACF64 Rn,Rn,Rn,Rn,Rn || MOV32 RnL,loc",
+        .words = &.{ 0xE3BA, 0x4400 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 3, dbl(1.0) }, .{ 2, dbl(0.5) }, .{ 1, dbl(1.5) }, .{ 5, dbl(0.25) }, .{ 4, 0 } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{ .{ 3, dbl(1.5) }, .{ 0, dbl(0.375) } }), .rl = regs8(.{.{ 4, 0xC000_0000 }}) },
+    },
+    // MACF64 R7,R6,R0,R1,R5 || MOV32 R4H,@0x0.
+    .{
+        .form = "MACF64 Rn,Rn,Rn,Rn,Rn || MOV32 RnH,loc",
+        .words = &.{ 0xE3DA, 0x4400 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 7, dbl(1.0) }, .{ 6, dbl(0.5) }, .{ 1, dbl(1.5) }, .{ 5, dbl(0.25) }, .{ 4, 0 } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{ .{ 7, dbl(1.5) }, .{ 0, dbl(0.375) } }), .rh = regs8(.{.{ 4, 0xC000_0000 }}) },
+    },
+    // MACF64 R7,R6,R0,R1,R5 || MOV32 R4L,@0x0.
+    .{
+        .form = "MACF64 Rn,Rn,Rn,Rn,Rn || MOV32 RnL,loc",
+        .words = &.{ 0xE3EA, 0x4400 },
+        .init = .{ .dp = 4, .stf = rndf64, .r64 = regs64(.{ .{ 7, dbl(1.0) }, .{ 6, dbl(0.5) }, .{ 1, dbl(1.5) }, .{ 5, dbl(0.25) }, .{ 4, 0 } }), .mem = data32(0xC000_0000) },
+        .expect = .{ .r64 = regs64(.{ .{ 7, dbl(1.5) }, .{ 0, dbl(0.375) } }), .rl = regs8(.{.{ 4, 0xC000_0000 }}) },
+    },
+    // Division: 1/3 to nearest.
+    .{
+        .form = "PREDIVF64 RnH,Rn,Rn,Rn",
+        .words = &division,
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(1.0) }, .{ 3, dbl(3.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(@as(f64, 1.0) / @as(f64, 3.0)) }}), .stf = rndf64 },
+        .steps = division.len,
+    },
+    // -1/10 toward zero (RNDF64 = 0): one below the nearest value in magnitude.
+    .{
+        .form = "SUBC3F64 Rn,Rn,Rn",
+        .words = &division,
+        .init = .{ .stf = 0, .r64 = regs64(.{ .{ 2, dbl(-1.0) }, .{ 3, dbl(10.0) } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-0.1) - 1 }}), .stf = 0 },
+        .steps = division.len,
+    },
+    // x/0: infinity, LVF.
+    .{
+        .form = "POSTDIVF64 Rn,RnH",
+        .words = &division,
+        .init = .{ .stf = rndf64, .r64 = regs64(.{ .{ 2, dbl(-1.0) }, .{ 3, 0 } }) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0xFFF0_0000_0000_0000 }}), .stf = rndf64 | lvf },
+        .steps = division.len,
+    },
+    .{
+        .form = "F32TOF64 Rn,RnH",
+        .words = &.{ 0xE691, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, flt(-1.5) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-1.5) }}), .stf = nf },
+    },
+    .{
+        .form = "F32TOF64 Rn,loc",
+        .words = &.{ 0xE28C, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(flt(1.5)) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(1.5) }}), .stf = 0 },
+    },
+    // F32DTOF64 R1,@0x0: [@0x2] = [@0x0].
+    .{
+        .form = "F32DTOF64 Rn,loc",
+        .words = &.{ 0xE221, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(0) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0 }}), .stf = zf, .mem = words32(data + 2, &.{0}) },
+    },
+    .{
+        .form = "F64TOF32 RnH,Rn",
+        .words = &.{ 0xE690, 0x0011 },
+        .init = .{ .stf = rndf32, .r64 = regs64(.{.{ 2, dbl(0.1) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, flt(0.1) }}), .stf = rndf32 },
+    },
+    // Out of the float range: infinity, no flag.
+    .{
+        .form = "F64TOF32 RnH,Rn",
+        .words = &.{ 0xE690, 0x0011 },
+        .init = .{ .stf = rndf32, .r64 = regs64(.{.{ 2, dbl(1e300) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0x7F80_0000 }}), .stf = rndf32 },
+    },
+    .{
+        .form = "F64TOI32 RnH,Rn",
+        .words = &.{ 0xE684, 0x0011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(-7.9) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0xFFFF_FFF9 }}) },
+    },
+    .{
+        .form = "F64TOUI32 RnH,Rn",
+        .words = &.{ 0xE686, 0x0011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(5e9) }}) },
+        .expect = .{ .rh = regs8(.{.{ 1, 0xFFFF_FFFF }}) },
+    },
+    .{
+        .form = "F64TOI64 Rn,Rn",
+        .words = &.{ 0xE684, 0x8011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(-1e10) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, @as(u64, @bitCast(@as(i64, -10_000_000_000))) }}) },
+    },
+    .{
+        .form = "F64TOUI64 Rn,Rn",
+        .words = &.{ 0xE686, 0x8011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(1.8e19) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 18_000_000_000_000_000_000 }}) },
+    },
+    .{
+        .form = "I32TOF64 Rn,RnH",
+        .words = &.{ 0xE685, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, 0xFFFF_FFFB }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-5.0) }}) },
+    },
+    .{
+        .form = "I32TOF64 Rn,loc",
+        .words = &.{ 0xE289, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(0xFFFF_FFF9) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-7.0) }}) },
+    },
+    .{
+        .form = "UI32TOF64 Rn,RnH",
+        .words = &.{ 0xE687, 0x0011 },
+        .init = .{ .rh = regs8(.{.{ 2, 0xFFFF_FFFF }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(4294967295.0) }}) },
+    },
+    .{
+        .form = "UI32TOF64 Rn,loc",
+        .words = &.{ 0xE285, 0x0100 },
+        .init = .{ .dp = 4, .mem = data32(0xFFFF_FFF9) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(4294967289.0) }}) },
+    },
+    // 2^63 - 1 to nearest: 2^63.
+    .{
+        .form = "I64TOF64 Rn,Rn",
+        .words = &.{ 0xE685, 0x8011 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{.{ 2, 0x7FFF_FFFF_FFFF_FFFF }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(0x1p63) }}) },
+    },
+    // Toward zero (RNDF64 = 0): the double below 2^63.
+    .{
+        .form = "I64TOF64 Rn,Rn",
+        .words = &.{ 0xE685, 0x8011 },
+        .init = .{ .stf = 0, .r64 = regs64(.{.{ 2, 0x7FFF_FFFF_FFFF_FFFF }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(0x1p63) - 1 }}) },
+    },
+    .{
+        .form = "UI64TOF64 Rn,Rn",
+        .words = &.{ 0xE687, 0x8011 },
+        .init = .{ .stf = rndf64, .r64 = regs64(.{.{ 2, 0xFFFF_FFFF_FFFF_FFFF }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(0x1p64) }}) },
+    },
+    .{
+        .form = "FRACF64 Rn,Rn",
+        .words = &.{ 0xE6F1, 0x8011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(-19.625) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(-0.625) }}) },
+    },
+    // 1/3 truncated to 8 mantissa bits.
+    .{
+        .form = "EINVF64 Rn,Rn",
+        .words = &.{ 0xE693, 0x8011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(3.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, 0x3FD5_5000_0000_0000 }}), .stf = 0 },
+    },
+    .{
+        .form = "EISQRTF64 Rn,Rn",
+        .words = &.{ 0xE692, 0x8011 },
+        .init = .{ .r64 = regs64(.{.{ 2, dbl(4.0) }}) },
+        .expect = .{ .r64 = regs64(.{.{ 1, dbl(0.5) }}), .stf = 0 },
     },
 };

@@ -7,10 +7,10 @@
 //!
 //! Coverage: the C28x integer instruction set, including the instructions kept
 //! for C2xLP source compatibility (MAC/XMAC family, program and I/O space moves,
-//! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); of the extensions, the subset emitted by the
-//! compiler for the firmware in `examples/` and for production bootloader
-//! firmware (FPU32, TMU, the FPU64 moves and conversions of doubles, the VCU
-//! CRC-32 instructions). Decoded as in C28x object mode (OBJMODE = 1).
+//! LOOPZ/LOOPNZ, XB/XCALL/XRETC/XBANZ); the FPU32 and FPU64 extensions; of the
+//! other extensions, the subset emitted by the compiler for the firmware in
+//! `examples/` and for production bootloader firmware (TMU, the VCU CRC-32
+//! instructions). Decoded as in C28x object mode (OBJMODE = 1).
 //! `zig build isa-sweep` measures the coverage against the whole encoding space,
 //! `tools/isa_audit.zig` reports what is missing for a given image. Encodings come from the C28x instruction set
 //! reference (SPRU430); FPU, TMU and RPTB encodings, which are not in that
@@ -468,6 +468,74 @@ pub const Op = enum {
     f64toi64, // F64TOI64 Ra,Rb
     i64tof64, // I64TOF64 Ra,Rb
 
+    // FPU32 forms beyond the compiler subset.
+    movd32_rah_mem32, // MOVD32 RaH,mem32
+    testtf, // TESTTF CNDF
+    swapf, // SWAPF Ra,Rb{,CNDF}
+    fracf32, // FRACF32 RaH,RbH
+    einvf32, // EINVF32 RaH,RbH
+    save, // SAVE FLAG,VALUE (imm as SETFLG)
+    restore, // RESTORE
+    zeroa, // ZEROA
+
+    // FPU64.
+    movdd32_rah_mem32, // MOVDD32 RaH,mem32
+    movdd32_ral_mem32, // MOVDD32 RaL,mem32
+    movix_ral, // MOVIX RaL,#16I
+    movxi_ral, // MOVXI RaL,#16I
+    mov32_rah_rbl, // MOV32 RaH,RbL
+    mov32_ral_rbh, // MOV32 RaL,RbH
+    mov64, // MOV64 Ra,Rb{,CNDF}
+    f32tof64_mem32, // F32TOF64 Ra,mem32
+    f32dtof64_mem32, // F32DTOF64 Ra,mem32
+    i32tof64_mem32, // I32TOF64 Ra,mem32
+    ui32tof64_mem32, // UI32TOF64 Ra,mem32
+    i32tof64, // I32TOF64 Ra,RbH
+    ui32tof64, // UI32TOF64 Ra,RbH
+    ui64tof64, // UI64TOF64 Ra,Rb
+    f64toi32, // F64TOI32 RaH,Rb
+    f64toui32, // F64TOUI32 RaH,Rb
+    f64toui64, // F64TOUI64 Ra,Rb
+    fracf64, // FRACF64 Ra,Rb
+    einvf64, // EINVF64 Ra,Rb
+    eisqrtf64, // EISQRTF64 Ra,Rb
+    absf64, // ABSF64 Ra,Rb
+    negf64, // NEGF64 Ra,Rb{,CNDF}
+    cmpf64, // CMPF64 Ra,Rb
+    cmpf64_imm, // CMPF64 Ra,#16F
+    cmpf64_zero, // CMPF64 Ra,#0.0
+    maxf64, // MAXF64 Ra,Rb
+    minf64, // MINF64 Ra,Rb
+    maxf64_imm, // MAXF64 Ra,#16F
+    minf64_imm, // MINF64 Ra,#16F
+    maxf64_mov64, // MAXF64 Ra,Rb || MOV64 Rc,Rd
+    minf64_mov64, // MINF64 Ra,Rb || MOV64 Rc,Rd
+    mpyf64, // MPYF64 Ra,Rb,Rc
+    addf64, // ADDF64 Ra,Rb,Rc
+    subf64, // SUBF64 Ra,Rb,Rc
+    mpyf64_imm, // MPYF64 Ra,#16F,Rb
+    addf64_imm, // ADDF64 Ra,#16F,Rb
+    subf64_imm, // SUBF64 Ra,#16F,Rb
+    mpyf64_addf64, // MPYF64 Ra,Rb,Rc || ADDF64 Rd,Re,Rf (imm = Re | Rf << 3)
+    mpyf64_subf64, // MPYF64 Ra,Rb,Rc || SUBF64 Rd,Re,Rf (imm = Re | Rf << 3)
+    // Rd = Re op Rf || MOV32 RaH/RaL,mem32 (load) or mem32,RaH/RaL (store);
+    // `imm` is a `ParallelMove64`.
+    mpyf64_mov32_load,
+    addf64_mov32_load,
+    subf64_mov32_load,
+    mpyf64_mov32_store,
+    addf64_mov32_store,
+    subf64_mov32_store,
+    // MACF64 R3,R2,Rd,Re,Rf || MOV32 RaH/RaL,mem32: R3 += R2 (R7 += R6 with
+    // `ParallelMove64.r7`), Rd = Re * Rf.
+    macf64_mov32_load,
+    // Division support: PREDIVF64 R0H,R2,R1,R3 sets up, each SUBC3F64 R2,R1,R3
+    // computes 3 quotient bits, POSTDIVF64 R1,R0H rounds the quotient (fixed
+    // registers).
+    predivf64,
+    subc3f64,
+    postdivf64,
+
     // FPU status moves.
     mov32_mem32_stf, // MOV32 mem32,STF
     mov32_stf_mem32, // MOV32 STF,mem32
@@ -658,6 +726,42 @@ pub const Op = enum {
             .f64tof32 => "F64TOF32",
             .f64toi64 => "F64TOI64",
             .i64tof64 => "I64TOF64",
+            .movd32_rah_mem32 => "MOVD32",
+            .testtf => "TESTTF",
+            .swapf => "SWAPF",
+            .fracf32 => "FRACF32",
+            .einvf32 => "EINVF32",
+            .save => "SAVE",
+            .restore => "RESTORE",
+            .zeroa => "ZEROA",
+            .movdd32_rah_mem32, .movdd32_ral_mem32 => "MOVDD32",
+            .movix_ral => "MOVIX",
+            .movxi_ral => "MOVXI",
+            .mov32_rah_rbl, .mov32_ral_rbh => "MOV32",
+            .mov64 => "MOV64",
+            .f32tof64_mem32 => "F32TOF64",
+            .f32dtof64_mem32 => "F32DTOF64",
+            .i32tof64_mem32, .i32tof64 => "I32TOF64",
+            .ui32tof64_mem32, .ui32tof64 => "UI32TOF64",
+            .ui64tof64 => "UI64TOF64",
+            .f64toi32 => "F64TOI32",
+            .f64toui32 => "F64TOUI32",
+            .f64toui64 => "F64TOUI64",
+            .fracf64 => "FRACF64",
+            .einvf64 => "EINVF64",
+            .eisqrtf64 => "EISQRTF64",
+            .absf64 => "ABSF64",
+            .negf64 => "NEGF64",
+            .cmpf64, .cmpf64_imm, .cmpf64_zero => "CMPF64",
+            .maxf64, .maxf64_imm, .maxf64_mov64 => "MAXF64",
+            .minf64, .minf64_imm, .minf64_mov64 => "MINF64",
+            .mpyf64, .mpyf64_imm, .mpyf64_addf64, .mpyf64_subf64, .mpyf64_mov32_load, .mpyf64_mov32_store => "MPYF64",
+            .addf64, .addf64_imm, .addf64_mov32_load, .addf64_mov32_store => "ADDF64",
+            .subf64, .subf64_imm, .subf64_mov32_load, .subf64_mov32_store => "SUBF64",
+            .macf64_mov32_load => "MACF64",
+            .predivf64 => "PREDIVF64",
+            .subc3f64 => "SUBC3F64",
+            .postdivf64 => "POSTDIVF64",
             .add_acc_loc16_shift => "ADD",
             .and_acc_loc16, .and_ier_imm16, .and_ifr_imm16 => "AND",
             .or_ier_imm16, .or_ifr_imm16 => "OR",
@@ -827,6 +931,15 @@ pub const Op = enum {
             else => false,
         };
     }
+};
+
+/// `imm` of the FPU64 arithmetic || MOV32 forms.
+pub const ParallelMove64 = packed struct(u32) {
+    /// The MOV32 moves RaL instead of RaH.
+    low: bool,
+    /// MACF64 accumulates R7 += R6 instead of R3 += R2.
+    r7: bool = false,
+    _reserved: u30 = 0,
 };
 
 pub const Instruction = struct {
@@ -1100,6 +1213,7 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xF2, 0xF3 => .{ .op = .xor_loc16_ax, .reg = a, .loc = lo },
         0xE0, 0xE3 => switch (lo) {
             0x00...0x3F, 0xC0...0xCF => parallelF32(hi, lo, w1),
+            0x40...0xBF, 0xD0...0xEF => parallelF64(hi, lo, w1),
             0xF2 => if (hi == 0xE3) .{ .op = .vmov32_vcrc_mem32, .size = 2, .loc = @truncate(w1) } else null,
             else => null,
         },
@@ -1112,6 +1226,13 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x02 => .{ .op = .mov32_mem32_ral, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x03 => .{ .op = .mov32_mem32_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x13 => .{ .op = .mov16_mem16_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x21 => .{ .op = .f32dtof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x23 => .{ .op = .movd32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x42 => .{ .op = .movdd32_ral_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x43 => .{ .op = .movdd32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x85 => .{ .op = .ui32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x89 => .{ .op = .i32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x8C => .{ .op = .f32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             // Second word xxbb baaa LLLL LLLL.
             0x50 => .{ .op = .macf32_mem32_xar7, .size = 2, .reg = @truncate(w1 >> 8), .reg2 = @truncate(w1 >> 11), .loc = @truncate(w1) },
             0x70 => fpuRegs(.mpy2pif32, w1),
@@ -1137,16 +1258,27 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         },
         0xE5 => switch (lo) {
             0x24 => .{ .op = .vcrcclr },
-            0x90...0x97 => .{ .op = .zero_rah, .reg = @truncate(lo) },
+            0x62 => .{ .op = .restore },
+            0x63 => .{ .op = .zeroa },
+            0x66 => .{ .op = .subc3f64 },
+            0x80...0x8F => .{ .op = .testtf, .cond = @truncate(lo) },
+            // dis2000 reads bit 3 as don't care.
+            0x90...0x9F => .{ .op = .zero_rah, .reg = @truncate(lo) },
             0xA0...0xA7 => .{ .op = .cmpf32_zero, .reg = @truncate(lo) },
+            0xB0...0xB7 => .{ .op = .cmpf64_zero, .reg = @truncate(lo) },
+            0xBE => .{ .op = .predivf64 },
+            0xBF => .{ .op = .postdivf64 },
             else => null,
         },
         0xE6 => switch (lo) {
             // Mask bits 10:5 in w0, mask bits 4:0 in w1(15:11), values in w1(10:0).
             0x00...0x3F => .{ .op = .setflg, .size = 2, .imm = (@as(u32, lo) << 5 | w1 >> 11) << 16 | (w1 & 0x7FF) },
-            // Bit 15 of the second word selects the 64-bit integer variant.
-            0x84 => if (w1 & 0x8000 != 0) fpuRegs(.f64toi64, w1) else null,
-            0x85 => if (w1 & 0x8000 != 0) fpuRegs(.i64tof64, w1) else null,
+            0x40...0x7F => .{ .op = .save, .size = 2, .imm = (@as(u32, lo & 0x3F) << 5 | w1 >> 11) << 16 | (w1 & 0x7FF) },
+            // Bit 15 of the second word selects the 64-bit variant.
+            0x84 => fpuRegs(if (w1 & 0x8000 != 0) .f64toi64 else .f64toi32, w1),
+            0x85 => fpuRegs(if (w1 & 0x8000 != 0) .i64tof64 else .i32tof64, w1),
+            0x86 => fpuRegs(if (w1 & 0x8000 != 0) .f64toui64 else .f64toui32, w1),
+            0x87 => fpuRegs(if (w1 & 0x8000 != 0) .ui64tof64 else .ui32tof64, w1),
             0x88 => fpuRegs(.f32toi32, w1),
             0x89 => fpuRegs(.i32tof32, w1),
             0x8A => fpuRegs(.f32toui32, w1),
@@ -1158,19 +1290,36 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x8F => fpuRegs(.ui16tof32, w1),
             0x90 => fpuRegs(.f64tof32, w1),
             0x91 => fpuRegs(.f32tof64, w1),
-            0x92 => fpuRegs(.eisqrtf32, w1),
+            0x92 => fpuRegs(if (w1 & 0x8000 != 0) .eisqrtf64 else .eisqrtf32, w1),
+            0x93 => fpuRegs(if (w1 & 0x8000 != 0) .einvf64 else .einvf32, w1),
             0x94 => fpuRegs(.cmpf32, w1),
             0x95 => fpuRegs(.absf32, w1),
             0x96 => fpuRegs(.maxf32, w1),
             0x97 => fpuRegs(.minf32, w1),
+            0x98 => fpuRegs(.cmpf64, w1),
+            0x99 => fpuRegs(.absf64, w1),
+            0x9A => fpuRegs(.maxf64, w1),
+            0x9B => fpuRegs(.minf64, w1),
             // RcH in w1(8:6), RdH in w1(11:9).
-            0x9C, 0x9D => blk: {
-                var instr = fpuRegs(if (lo == 0x9C) .maxf32_mov32 else .minf32_mov32, w1);
+            0x9C, 0x9D, 0x9E, 0x9F => blk: {
+                const op: Op = switch (lo) {
+                    0x9C => .maxf32_mov32,
+                    0x9D => .minf32_mov32,
+                    0x9E => .maxf64_mov64,
+                    else => .minf64_mov64,
+                };
+                var instr = fpuRegs(op, w1);
                 instr.reg4 = @truncate(w1 >> 9);
                 break :blk instr;
             },
             0xA0...0xAF => condFpuRegs(.negf32, lo, w1),
+            0xB0...0xBF => condFpuRegs(.negf64, lo, w1),
             0xC0...0xCF => condFpuRegs(.mov32_rah_rbh, lo, w1),
+            0xD0...0xDF => condFpuRegs(.mov64, lo, w1),
+            0xE0...0xEF => condFpuRegs(.swapf, lo, w1),
+            0xF1 => fpuRegs(if (w1 & 0x8000 != 0) .fracf64 else .fracf32, w1),
+            0xF4 => fpuRegs(.mov32_rah_rbl, w1),
+            0xF5 => fpuRegs(.mov32_ral_rbh, w1),
             else => null,
         },
         0xE7 => switch (lo) {
@@ -1179,6 +1328,25 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x20 => fpuRegs(.subf32, w1),
             0x40...0x43 => parallelMpyF32(.mpyf32_addf32, lo, w1),
             0x50...0x53 => parallelMpyF32(.mpyf32_subf32, lo, w1),
+            0x80 => fpuRegs(.mpyf64, w1),
+            0x90 => fpuRegs(.addf64, w1),
+            0xA0 => fpuRegs(.subf64, w1),
+            // dis2000 reads w0(3:2) as don't care.
+            0xC0...0xCF => parallelMpyF32(.mpyf64_addf64, lo, w1),
+            0xD0...0xDF => parallelMpyF32(.mpyf64_subf64, lo, w1),
+            else => null,
+        },
+        0xE9 => switch (lo) {
+            // 16-bit immediate split as w0(2:0):w1(15:3), register in w1(2:0).
+            0x00...0x07 => .{ .op = .movix_ral, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x08...0x0F => .{ .op = .movxi_ral, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x10...0x17 => .{ .op = .cmpf64_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x20...0x27 => .{ .op = .maxf64_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            0x30...0x37 => .{ .op = .minf64_imm, .size = 2, .reg = @truncate(w1), .imm = (@as(u32, lo & 7) << 13) | (w1 >> 3) },
+            // 16-bit float immediate split as w0(5:0):w1(15:6), Rb in w1(5:3), Ra in w1(2:0).
+            0x40...0x7F => .{ .op = .mpyf64_imm, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .imm = (@as(u32, lo & 0x3F) << 10) | (w1 >> 6) },
+            0x80...0xBF => .{ .op = .addf64_imm, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .imm = (@as(u32, lo & 0x3F) << 10) | (w1 >> 6) },
+            0xC0...0xFF => .{ .op = .subf64_imm, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .imm = (@as(u32, lo & 0x3F) << 10) | (w1 >> 6) },
             else => null,
         },
         0xE8 => switch (lo) {
@@ -1432,6 +1600,38 @@ fn parallelF32(hi: u8, lo: u8, w1: u16) ?Instruction {
     };
 }
 
+/// MPYF64/ADDF64/SUBF64/MACF64 Rd,Re,Rf || MOV32 (load for 0xE3, store for
+/// 0xE0), operand fields as `parallelF32`: operation and moved half in
+/// w0(7:4), Rf in w0(3:1), Re in w0(0):w1(15:14), Rd in w1(13:11), Ra in
+/// w1(10:8), mem32 addressing mode in w1(7:0).
+fn parallelF64(hi: u8, lo: u8, w1: u16) ?Instruction {
+    const load = hi == 0xE3;
+    const Kind = enum { mpy, add, sub, mac };
+    const kind: Kind, const move: ParallelMove64 = switch (lo >> 4) {
+        0x4 => .{ .mpy, .{ .low = false } },
+        0x5 => .{ .add, .{ .low = false } },
+        0x6 => .{ .sub, .{ .low = false } },
+        0x7 => .{ .mac, .{ .low = false } },
+        0x8 => .{ .mpy, .{ .low = true } },
+        0x9 => .{ .add, .{ .low = true } },
+        0xA => .{ .sub, .{ .low = true } },
+        0xB => .{ .mac, .{ .low = true } },
+        0xD => .{ .mac, .{ .low = false, .r7 = true } },
+        0xE => .{ .mac, .{ .low = true, .r7 = true } },
+        else => return null,
+    };
+    const op: Op = switch (kind) {
+        .mpy => if (load) .mpyf64_mov32_load else .mpyf64_mov32_store,
+        .add => if (load) .addf64_mov32_load else .addf64_mov32_store,
+        .sub => if (load) .subf64_mov32_load else .subf64_mov32_store,
+        .mac => if (load) .macf64_mov32_load else return null,
+    };
+    var instr = parallelF32(0xE3, lo & 0x0F, w1).?;
+    instr.op = op;
+    instr.imm = @bitCast(move);
+    return instr;
+}
+
 /// XARn selected by the opcode byte of MOVL XARn,loc32.
 fn movlLoadReg(hi: u8) u3 {
     return switch (hi) {
@@ -1527,6 +1727,26 @@ test "decode fields" {
     try t.expectEqual(Op.movl_abs16_loc32, decode(0xBDA4, 0x7F02).?.op);
     // SBF 3,NEQ
     try t.expectEqual(0x0, decode(0xED03, 0).?.cond);
+    // FPU64: ADDF64 R2,R2,R0 || MOV32 R2H,@0x34; MACF64 R7,R6,R0,R1,R5 || MOV32 R4L,@0x0
+    try t.expectEqual(
+        Instruction{ .op = .addf64_mov32_load, .size = 2, .loc = 0x34, .reg = 2, .reg2 = 2, .reg3 = 0, .reg4 = 2, .imm = @bitCast(ParallelMove64{ .low = false }) },
+        decode(0xE350, 0x9234).?,
+    );
+    try t.expectEqual(
+        Instruction{ .op = .macf64_mov32_load, .size = 2, .loc = 0, .reg = 0, .reg2 = 1, .reg3 = 5, .reg4 = 4, .imm = @bitCast(ParallelMove64{ .low = true, .r7 = true }) },
+        decode(0xE3EA, 0x4400).?,
+    );
+    try t.expectEqual(null, decode(0xE0EA, 0x4400));
+    // MPYF64 R1,#0x3FE0,R2; MOVXI R1L,#0x9ABC; SAVE RNDF32=1
+    try t.expectEqual(Instruction{ .op = .mpyf64_imm, .size = 2, .reg = 1, .reg2 = 2, .imm = 0x3FE0 }, decode(0xE94F, 0xF811).?);
+    try t.expectEqual(Instruction{ .op = .movxi_ral, .size = 2, .reg = 1, .imm = 0x9ABC }, decode(0xE90C, 0xD5E1).?);
+    try t.expectEqual(Instruction{ .op = .save, .size = 2, .imm = 0x0200_0200 }, decode(0xE650, 0x0200).?);
+    // Bit 15 of the second word selects the FPU64 variant.
+    try t.expectEqual(Op.einvf32, decode(0xE693, 0x0011).?.op);
+    try t.expectEqual(Op.einvf64, decode(0xE693, 0x8011).?.op);
+    try t.expectEqual(Op.f64toui32, decode(0xE686, 0x0011).?.op);
+    try t.expectEqual(Op.f64toui64, decode(0xE686, 0x8011).?.op);
+    try t.expectEqual(Instruction{ .op = .swapf, .size = 2, .reg = 1, .reg2 = 2, .cond = 2 }, decode(0xE6E2, 0x0011).?);
     // INTR INT1, INTR RTOSINT, INTR NMI, TRAP #31, IRET
     try t.expectEqual(Instruction{ .op = .intr, .imm = 1 }, decode(0x0010, 0).?);
     try t.expectEqual(Instruction{ .op = .intr, .imm = 16 }, decode(0x001F, 0).?);

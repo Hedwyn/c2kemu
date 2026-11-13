@@ -1,13 +1,17 @@
 ; SPDX-License-Identifier: MIT
 ;
-; FPU32 / TMU instruction forms that cl2000 emits in optimised code but rarely
-; for a short C function, and the special cases of the FPU number handling:
-; 16-bit conversions on registers, MOV16, the MAXF32 / MINF32 forms on NaN,
-; -0 and denormals, the register-only parallel pairs, MACF32 || MOV32,
-; overflow / underflow flags, RNDF32 = 0 truncation and the TMU boundary cases.
-; Each result, and STF after the flag-sensitive steps, is written to the output
-; block, checked word for word against the host computation in the emulator
-; tests.
+; FPU32 / FPU64 / TMU instruction forms that cl2000 emits in optimised code but
+; rarely for a short C function, the forms it never emits, and the special cases
+; of the FPU number handling: 16-bit conversions on registers, MOV16, the
+; MAXF32 / MINF32 forms on NaN, -0 and denormals, the register-only parallel
+; pairs, MACF32 || MOV32, overflow / underflow flags, RNDF32 = 0 truncation, the
+; TMU boundary cases, EINVF32, FRACF32, SWAPF, TESTTF, MOVD32, ZEROA, SAVE /
+; RESTORE, MOV32 to and from P; on FPU64 devices, RNDF64 = 0 truncation, double
+; overflow / underflow, the FPU64 parallel forms, conditional moves, 64-bit
+; integer conversions, EINVF64, FRACF64 and the delay-line moves (the FPU64 slots
+; stay 0 on FPU32 devices). Each result, and STF after the flag-sensitive steps,
+; is written to the output block, checked word for word against the host
+; computation in the emulator tests.
 ;
 ; void forms_run(uint32_t *out);
 ;   out: FORMS_WORDS 32-bit words, zeroed by the caller, XAR4.
@@ -49,6 +53,23 @@ LDF     .macro  reg, hi, lo
         MOVIZ   reg, #hi
         MOVXI   reg, #lo
         .endm
+
+        .if .TMS320C2800_FPU64
+; Ra = 64-bit constant w3:w2:w1:w0.
+LDD     .macro  regh, regl, w3, w2, w1, w0
+        MOVIZ   regh, #w3
+        MOVXI   regh, #w2
+        MOVIX   regl, #w1
+        MOVXI   regl, #w0
+        .endm
+
+; Ra to *XAR4++, low word first.
+PUTD    .macro  regl, regh
+        WAIT
+        MOV32   *XAR4++, regl
+        MOV32   *XAR4++, regh
+        .endm
+        .endif
 
 _forms_run:
         ADDB    SP, #4
@@ -250,6 +271,195 @@ _forms_run:
         SQRTF32 R3H, R1H
         PUT     R3H
         SNAPF
+
+; EINVF32 seed, then two Newton-Raphson steps: 1/3.             out[57..58]
+        LDF     R1H, 0x4040, 0x0000     ; 3.0
+        WAIT
+        EINVF32 R2H, R1H
+        PUT     R2H                     ; seed, 8 mantissa bits
+        MPYF32  R3H, R2H, R1H
+        NOP
+        SUBF32  R3H, #2.0, R3H
+        NOP
+        MPYF32  R2H, R2H, R3H
+        NOP
+        MPYF32  R3H, R2H, R1H
+        NOP
+        SUBF32  R3H, #2.0, R3H
+        NOP
+        MPYF32  R2H, R2H, R3H
+        PUT     R2H
+
+; FRACF32.                                                       out[59]
+        LDF     R1H, 0xC19D, 0x0000     ; -19.625
+        WAIT
+        FRACF32 R2H, R1H
+        PUT     R2H                     ; -0.625
+
+; SWAPF on a condition, TESTTF.                                  out[60..62]
+        LDF     R1H, 0x3F80, 0x0000     ; 1.0
+        LDF     R2H, 0x4000, 0x0000     ; 2.0
+        WAIT
+        CMPF32  R2H, R1H                ; GT
+        SWAPF   R1H, R2H, GT
+        TESTTF  GT                      ; TF = 1
+        MOV32   *XAR4++, R1H            ; 2.0
+        MOV32   *XAR4++, R2H            ; 1.0
+        SNAPF                           ; TF, ZI
+
+; MOVD32 delay-line copy, ZEROA, MOV32 RaH,P / P,RaH.             out[63..67]
+        LDF     R0H, 0x3FC0, 0x0000     ; 1.5
+        MOVL    XAR5, XAR4
+        WAIT
+        MOV32   *XAR4++, R0H            ; out[63] = 1.5
+        MOVD32  R3H, *XAR5              ; out[64] = [out[63]]
+        ADDB    XAR4, #2
+        ZEROA
+        MOV     PH, #0x1234
+        MOV     PL, #0x5678
+        MOV32   R5H, @P
+        WAIT
+        MOV32   *XAR4++, R5H            ; 0x12345678
+        MOV32   *XAR4++, R3H            ; 0 (ZEROA)
+        LDF     R6H, 0xCAFE, 0xBABE
+        WAIT
+        MOV32   @P, R6H
+        MOVL    *XAR4++, P              ; 0xCAFEBABE
+
+; SAVE / RESTORE: STF saved before SAVE changes it.              out[68..70]
+        LDF     R1H, 0x4110, 0x0000     ; 9.0
+        WAIT
+        SAVE    RNDF32=0, TF=1
+        LDF     R1H, 0x4120, 0x0000     ; 10.0
+        WAIT
+        MOV32   *XAR4++, STF            ; SHDWS, TF
+        RESTORE
+        WAIT
+        MOV32   *XAR4++, R1H            ; 9.0
+        SNAPF                           ; RNDF32, TF
+
+        .if .TMS320C2800_FPU64
+        SETFLG  TF=0, ZI=0, NI=0, ZF=0, NF=0
+
+; RNDF64 = 0: 0.1 + 0.2 toward zero.                             out[71..74]
+        LDD     R0H, R0L, 0x3FB9, 0x9999, 0x9999, 0x999A
+        LDD     R1H, R1L, 0x3FC9, 0x9999, 0x9999, 0x999A
+        WAIT
+        ADDF64  R2, R0, R1
+        PUTD    R2L, R2H                ; to nearest
+        SETFLG  RNDF64=0
+        WAIT
+        ADDF64  R2, R0, R1
+        PUTD    R2L, R2H                ; toward zero
+        SETFLG  RNDF64=1
+
+; Overflow and underflow.                                        out[75..80]
+        LDD     R0H, R0L, 0x7E70, 0x0000, 0x0000, 0x0000 ; 2^1000
+        LDD     R1H, R1L, 0x0170, 0x0000, 0x0000, 0x0000 ; 2^-1000
+        WAIT
+        MPYF64  R2, R0, R0
+        PUTD    R2L, R2H                ; +inf
+        SNAPF                           ; LVF
+        MPYF64  R2, R1, R1
+        PUTD    R2L, R2H                ; +0
+        SNAPF                           ; LUF
+
+; MPYF64 || MOV32 RaL: flags from the double Ra.                 out[81..85]
+        LDD     R4H, R4L, 0x4008, 0x0000, 0x0000, 0x0000 ; 3.0
+        LDD     R5H, R5L, 0x3FE0, 0x0000, 0x0000, 0x0000 ; 0.5
+        LDD     R6H, R6L, 0xC000, 0x0000, 0x1111, 0x1111
+        WAIT
+        MPYF64  R7, R4, R5              ; 1.5
+||      MOV32   R6L, *-SP[4]            ; 0: NF from R6H
+        PUTD    R7L, R7H
+        PUTD    R6L, R6H
+        SNAPF                           ; NF
+
+; MACF64 || MOV32 RaH: R3 += R2, R0 = R4 * R5.                    out[86..90]
+        LDD     R3H, R3L, 0x3FF0, 0x0000, 0x0000, 0x0000 ; 1.0
+        LDD     R2H, R2L, 0x3FE0, 0x0000, 0x0000, 0x0000 ; 0.5
+        WAIT
+        MACF64  R3, R2, R0, R4, R5
+||      MOV32   R1H, *-SP[4]            ; 0: ZF, ZI
+        PUTD    R3L, R3H                ; 1.5
+        PUTD    R0L, R0H                ; 1.5
+        SNAPF                           ; ZF, ZI
+
+; MAXF64 || MOV64, SWAPF, TESTTF, NEGF64 / MOV64 conditions.      out[91..97]
+        LDD     R0H, R0L, 0x3FF0, 0x0000, 0x0000, 0x0000 ; 1.0
+        LDD     R1H, R1L, 0x4000, 0x0000, 0x0000, 0x0001 ; 2.0 + 1 ulp
+        LDD     R2H, R2L, 0x1111, 0x2222, 0x3333, 0x4444
+        ZERO    R3
+        WAIT
+        MAXF64  R0, R1                  ; taken (NF): R3 = R2
+||      MOV64   R3, R2
+        WAIT
+        SWAPF   R0, R3, LT
+        TESTTF  LT                      ; TF = 1
+        WAIT
+        NEGF64  R4, R0, GEQ             ; false: R4 = R0
+        MOV64   R5, R1, UNCF            ; NF, ZF, NI, ZI from R1
+        PUTD    R0L, R0H                ; 0x11112222_33334444
+        PUTD    R3L, R3H                ; 2.0 + 1 ulp
+        PUTD    R4L, R4H                ; 0x11112222_33334444
+        SNAPF                           ; TF
+
+; FRACF64, F64TOUI64, I64TOF64 toward zero, UI64TOF64.          out[98..105]
+        LDD     R0H, R0L, 0xC033, 0xA000, 0x0000, 0x0000 ; -19.625
+        WAIT
+        FRACF64 R1, R0
+        PUTD    R1L, R1H                ; -0.625
+        LDD     R0H, R0L, 0x43E8, 0x0000, 0x0000, 0x0000 ; 2^63 + 2^62
+        WAIT
+        F64TOUI64 R1, R0
+        PUTD    R1L, R1H                ; 0xC0000000_00000000
+        LDD     R2H, R2L, 0x7FFF, 0xFFFF, 0xFFFF, 0xFFFF
+        SETFLG  RNDF64=0
+        WAIT
+        I64TOF64 R3, R2
+        PUTD    R3L, R3H                ; below 2^63
+        SETFLG  RNDF64=1
+        LDD     R2H, R2L, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF
+        WAIT
+        UI64TOF64 R3, R2
+        PUTD    R3L, R3H                ; 2^64
+
+; EINVF64 seed, then two Newton-Raphson steps: 1/3.             out[106..109]
+        LDD     R1H, R1L, 0x4008, 0x0000, 0x0000, 0x0000 ; 3.0
+        WAIT
+        EINVF64 R2, R1
+        PUTD    R2L, R2H                ; seed, 8 mantissa bits
+        MPYF64  R3, R2, R1
+        WAIT
+        SUBF64  R3, #2.0, R3
+        WAIT
+        MPYF64  R2, R2, R3
+        WAIT
+        MPYF64  R3, R2, R1
+        WAIT
+        SUBF64  R3, #2.0, R3
+        WAIT
+        MPYF64  R2, R2, R3
+        PUTD    R2L, R2H
+
+; F32DTOF64 / MOVDD32 delay lines, CMPF64 / MINF64 #16F.          out[110..120]
+        LDF     R0H, 0x3FC0, 0x0000     ; 1.5
+        MOVL    XAR5, XAR4
+        WAIT
+        MOV32   *XAR4++, R0H            ; out[110] = 1.5f
+        F32DTOF64 R1, *XAR5             ; out[111] = [out[110]]
+        ADDB    XAR4, #2
+        PUTD    R1L, R1H                ; 1.5
+        MOVL    XAR5, XAR4
+        MOV32   *XAR4++, R1H            ; out[114] = R1H
+        MOVDD32 R6H, *XAR5              ; out[116] = [out[114]]
+        ADDB    XAR4, #4
+        CMPF64  R1, #1.5
+        SNAPF                           ; ZF, TF
+        MINF64  R1, #1.0
+        PUTD    R1L, R1H                ; 1.0
+        SNAPF                           ; TF
+        .endif
 
         SUBB    SP, #4
         LRETR

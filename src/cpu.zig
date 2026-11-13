@@ -7,11 +7,9 @@
 //! (FPU instructions count 1 cycle each).
 //!
 //! Scope is the instruction subset of `decode.zig`. TMU results are the
-//! correctly rounded value of the function, not the hardware algorithm, and
-//! FPU64 support is limited to the moves and conversions compilers emit for
-//! doubles. Not modelled yet: C2xLP addressing (AMODE = 1, PAGE0 = 1), C27x
-//! object mode (OBJMODE = 0, always decoded as C28x), EALLOW protection, FPU64
-//! arithmetic.
+//! correctly rounded value of the function, not the hardware algorithm. Not
+//! modelled yet: C2xLP addressing (AMODE = 1, PAGE0 = 1), C27x object mode
+//! (OBJMODE = 0, always decoded as C28x), EALLOW protection.
 //!
 //! Maskable interrupts (IFR & IER with INTM clear) are taken between
 //! instructions, never between RPT and the instruction it repeats: requests of
@@ -340,6 +338,10 @@ pub const Cpu = struct {
     /// FPU64 low halves R0L..R7L: Ra = RaH:RaL holds a double or a 64-bit integer.
     rl: [8]u32 = @splat(0),
     stf: Stf = .{},
+    /// Shadow register set of R0H..R7H and STF, written by SAVE and read back
+    /// by RESTORE.
+    rh_shadow: [8]u32 = @splat(0),
+    stf_shadow: Stf = .{},
     /// VCU CRC result register.
     vcrc: u32 = 0,
 
@@ -454,6 +456,8 @@ pub const Cpu = struct {
         self.rh = @splat(0);
         self.rl = @splat(0);
         self.stf = .{};
+        self.rh_shadow = @splat(0);
+        self.stf_shadow = .{};
         self.vcrc = 0;
         self.rptc = null;
         self.rptb = null;
@@ -2388,12 +2392,7 @@ pub const Cpu = struct {
                 if (mask & 0x08 != 0) self.st0.n = f.ni;
                 if (mask & 0x03 != 0 and (f.lvf or f.luf)) self.st0.v = true;
             },
-            .setflg => {
-                const mask: u32 = i.imm >> 16;
-                const value: u32 = i.imm & 0xFFFF;
-                const stf: u32 = @bitCast(self.stf);
-                self.stf = @bitCast((stf & ~mask) | (value & mask));
-            },
+            .setflg => self.setStfFlags(i.imm),
             .mov32_rah_rbh => if (self.fpuCondition(i.cond)) {
                 const v = self.rh[i.reg2];
                 self.rh[i.reg] = v;
@@ -2439,7 +2438,8 @@ pub const Cpu = struct {
                 self.rh[i.reg] = fpuResult(self.rh[i.reg]);
             },
             .cmpf32_zero => self.compareF32(fpuOperand(self.rh[i.reg]), 0),
-            .zero_rah => self.rh[i.reg] = 0,
+            // Clears the whole Ra: compilers return a double 0.0 with ZERO R0.
+            .zero_rah => self.setR64(i.reg, 0),
             // 16-bit results: RaH(31:16) is the sign extension (signed) or 0.
             .f32toi16, .f32toi16r => {
                 const f = fpuOperand(self.rh[i.reg2]);
@@ -2469,7 +2469,37 @@ pub const Cpu = struct {
                 const v = self.rh[i.reg2];
                 self.rh[i.reg] = self.finishF32(@floatFromInt(v), @floatFromInt(v));
             },
-            .eisqrtf32 => self.rh[i.reg] = self.estimateInvSqrt(fpuOperand(self.rh[i.reg2])),
+            .eisqrtf32 => self.rh[i.reg] = self.estimate(f32, .inv_sqrt, fpuOperand(self.rh[i.reg2])),
+            .einvf32 => self.rh[i.reg] = self.estimate(f32, .inverse, fpuOperand(self.rh[i.reg2])),
+            .fracf32 => self.rh[i.reg] = @bitCast(fraction(fpuOperand(self.rh[i.reg2]))),
+            .movd32_rah_mem32 => {
+                const v = try self.readAndCopyUp32(class, i.loc, 2);
+                self.rh[i.reg] = v;
+                self.setFpuMoveFlags(v);
+            },
+            .testtf => self.stf.tf = self.fpuCondition(i.cond),
+            // Swaps the whole registers (RaH and RaL with RbH and RbL).
+            .swapf => if (self.fpuCondition(i.cond)) {
+                const a = self.r64(i.reg);
+                self.setR64(i.reg, self.r64(i.reg2));
+                self.setR64(i.reg2, a);
+            },
+            // STF is saved before the SETFLG part changes it.
+            .save => {
+                self.rh_shadow = self.rh;
+                self.stf_shadow = self.stf;
+                self.setStfFlags(i.imm);
+                self.stf.shdws = true;
+            },
+            .restore => {
+                self.rh = self.rh_shadow;
+                self.stf = self.stf_shadow;
+                self.stf.shdws = false;
+            },
+            .zeroa => {
+                self.rh = @splat(0);
+                self.rl = @splat(0);
+            },
 
             // Parallel arithmetic: both halves read their sources before either
             // writes, so the MOV32 sees RdH (store) or memory (load) unaffected
@@ -2575,25 +2605,151 @@ pub const Cpu = struct {
                 const v = try self.readLoc32As(class, i.loc);
                 if (self.fpuCondition(i.cond)) {
                     self.rl[i.reg] = v;
-                    if (i.cond == 0xF) self.setFpuMoveFlags(v);
+                    if (i.cond == 0xF) self.setLowMoveFlags(i.reg);
                 }
             },
             .mov32_mem32_ral => try self.write32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
             .mov32_ral_reg => self.rl[i.reg] = try self.readLoc32As(class, i.loc),
             .mov32_reg_ral => try self.store32(try self.resolveAs(class, i.loc, .w32), self.rl[i.reg]),
-            .f32tof64 => self.setR64(i.reg, @bitCast(@as(f64, fpuOperand(self.rh[i.reg2])))),
+            // Delay-line loads of a double half: the 32-bit word is also copied
+            // to the same half of the next double.
+            .movdd32_rah_mem32 => {
+                const v = try self.readAndCopyUp32(class, i.loc, 4);
+                self.rh[i.reg] = v;
+                self.setFpuMoveFlags(v);
+            },
+            .movdd32_ral_mem32 => {
+                self.rl[i.reg] = try self.readAndCopyUp32(class, i.loc, 4);
+                self.setLowMoveFlags(i.reg);
+            },
+            .movix_ral => self.rl[i.reg] = (self.rl[i.reg] & 0xFFFF) | i.imm << 16,
+            .movxi_ral => self.rl[i.reg] = (self.rl[i.reg] & 0xFFFF_0000) | (i.imm & 0xFFFF),
+            .mov32_rah_rbl => self.rh[i.reg] = self.rl[i.reg2],
+            .mov32_ral_rbh => self.rl[i.reg] = self.rh[i.reg2],
+            .mov64 => if (self.fpuCondition(i.cond)) {
+                const v = self.r64(i.reg2);
+                self.setR64(i.reg, v);
+                if (i.cond == 0xF) {
+                    self.setF64Flags(v);
+                    self.stf.ni = v >> 63 != 0;
+                    self.stf.zi = v == 0;
+                }
+            },
+            .f32tof64 => self.convertF32ToF64(i.reg, self.rh[i.reg2]),
+            .f32tof64_mem32 => self.convertF32ToF64(i.reg, try self.readLoc32As(class, i.loc)),
+            .f32dtof64_mem32 => self.convertF32ToF64(i.reg, try self.readAndCopyUp32(class, i.loc, 2)),
+            // F64TOF32 rounds as RNDF32 says but leaves the flags alone.
             .f64tof32 => {
-                const d: f64 = @bitCast(self.r64(i.reg2));
+                const latched = self.stf;
+                const d = self.f64Operand(i.reg2);
                 self.rh[i.reg] = self.finishF32(@floatCast(d), d);
+                self.stf.lvf = latched.lvf;
+                self.stf.luf = latched.luf;
             },
-            .f64toi64 => {
-                const d: f64 = @bitCast(self.r64(i.reg2));
-                self.setR64(i.reg, @bitCast(floatToInt(i64, @trunc(d))));
-            },
-            .i64tof64 => {
-                const v: i64 = @bitCast(self.r64(i.reg2));
+            .f64toi32 => self.rh[i.reg] = @bitCast(floatToInt(i32, @trunc(self.f64Operand(i.reg2)))),
+            .f64toui32 => self.rh[i.reg] = floatToInt(u32, @trunc(self.f64Operand(i.reg2))),
+            .f64toi64 => self.setR64(i.reg, @bitCast(floatToInt(i64, @trunc(self.f64Operand(i.reg2))))),
+            .f64toui64 => self.setR64(i.reg, floatToInt(u64, @trunc(self.f64Operand(i.reg2)))),
+            // Exact: every 32-bit integer is a double.
+            .i32tof64 => self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(@as(i32, @bitCast(self.rh[i.reg2])))))),
+            .i32tof64_mem32 => {
+                const v: i32 = @bitCast(try self.readLoc32As(class, i.loc));
                 self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(v))));
             },
+            .ui32tof64 => self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(self.rh[i.reg2])))),
+            .ui32tof64_mem32 => self.setR64(i.reg, @bitCast(@as(f64, @floatFromInt(try self.readLoc32As(class, i.loc))))),
+            .i64tof64 => self.setR64(i.reg, self.intToF64(@as(i64, @bitCast(self.r64(i.reg2))))),
+            .ui64tof64 => self.setR64(i.reg, self.intToF64(self.r64(i.reg2))),
+            .fracf64 => self.setR64(i.reg, @bitCast(fraction(self.f64Operand(i.reg2)))),
+            .einvf64 => self.setR64(i.reg, self.estimate(f64, .inverse, self.f64Operand(i.reg2))),
+            .eisqrtf64 => self.setR64(i.reg, self.estimate(f64, .inv_sqrt, self.f64Operand(i.reg2))),
+            .absf64 => {
+                const v = self.r64(i.reg2) & ~sign64;
+                self.setR64(i.reg, v);
+                self.stf.nf = false;
+                self.stf.zf = v & exponent64 == 0;
+            },
+            // Ra = -Rb when the condition holds, Rb otherwise.
+            .negf64 => if (self.fpuCondition(i.cond)) {
+                const v = self.r64(i.reg2) ^ sign64;
+                self.setR64(i.reg, v);
+                if (i.cond == 0xF) self.setF64Flags(v);
+            } else {
+                self.setR64(i.reg, self.r64(i.reg2));
+            },
+            .cmpf64 => self.compareF64(self.f64Operand(i.reg), self.f64Operand(i.reg2)),
+            .cmpf64_imm => self.compareF64(self.f64Operand(i.reg), doubleHi(i.imm)),
+            .cmpf64_zero => self.compareF64(self.f64Operand(i.reg), 0),
+            // As MAXF32 / MINF32: flags as CMPF64, the value left in Ra has NaN
+            // as infinity, a denormal as +0.
+            .maxf64, .minf64 => {
+                if (self.minMaxTaken64(opcode == .maxf64, self.r64(i.reg), self.r64(i.reg2))) self.setR64(i.reg, self.r64(i.reg2));
+                self.setR64(i.reg, fpuResult64(self.r64(i.reg)));
+            },
+            .maxf64_imm, .minf64_imm => {
+                const imm: u64 = @as(u64, i.imm) << 48;
+                if (self.minMaxTaken64(opcode == .maxf64_imm, self.r64(i.reg), imm)) self.setR64(i.reg, imm);
+                self.setR64(i.reg, fpuResult64(self.r64(i.reg)));
+            },
+            .maxf64_mov64, .minf64_mov64 => {
+                const moved = self.r64(i.reg4);
+                if (self.minMaxTaken64(opcode == .maxf64_mov64, self.r64(i.reg), self.r64(i.reg2))) {
+                    self.setR64(i.reg, self.r64(i.reg2));
+                    self.setR64(i.reg3, moved);
+                }
+                self.setR64(i.reg, fpuResult64(self.r64(i.reg)));
+            },
+            .mpyf64 => self.setR64(i.reg, self.arithF64(.mul, self.f64Operand(i.reg2), self.f64Operand(i.reg3))),
+            .addf64 => self.setR64(i.reg, self.arithF64(.add, self.f64Operand(i.reg2), self.f64Operand(i.reg3))),
+            .subf64 => self.setR64(i.reg, self.arithF64(.sub, self.f64Operand(i.reg2), self.f64Operand(i.reg3))),
+            .mpyf64_imm => self.setR64(i.reg, self.arithF64(.mul, self.f64Operand(i.reg2), doubleHi(i.imm))),
+            .addf64_imm => self.setR64(i.reg, self.arithF64(.add, self.f64Operand(i.reg2), doubleHi(i.imm))),
+            .subf64_imm => self.setR64(i.reg, self.arithF64(.sub, doubleHi(i.imm), self.f64Operand(i.reg2))),
+            .mpyf64_addf64, .mpyf64_subf64 => {
+                const e: u3 = @truncate(i.imm);
+                const f: u3 = @truncate(i.imm >> 3);
+                const product = self.arithF64(.mul, self.f64Operand(i.reg2), self.f64Operand(i.reg3));
+                const other = if (opcode == .mpyf64_addf64)
+                    self.arithF64(.add, self.f64Operand(e), self.f64Operand(f))
+                else
+                    self.arithF64(.sub, self.f64Operand(e), self.f64Operand(f));
+                self.setR64(i.reg, product);
+                self.setR64(i.reg4, other);
+            },
+            // As the FPU32 parallel forms, both halves read their sources first.
+            .mpyf64_mov32_load,
+            .addf64_mov32_load,
+            .subf64_mov32_load,
+            .mpyf64_mov32_store,
+            .addf64_mov32_store,
+            .subf64_mov32_store,
+            => {
+                const move: decode_mod.ParallelMove64 = @bitCast(i.imm);
+                const b = self.f64Operand(i.reg2);
+                const c = self.f64Operand(i.reg3);
+                const result = switch (opcode) {
+                    .mpyf64_mov32_load, .mpyf64_mov32_store => self.arithF64(.mul, b, c),
+                    .addf64_mov32_load, .addf64_mov32_store => self.arithF64(.add, b, c),
+                    else => self.arithF64(.sub, b, c),
+                };
+                switch (opcode) {
+                    .mpyf64_mov32_load, .addf64_mov32_load, .subf64_mov32_load => try self.loadHalf(class, i.loc, i.reg4, move.low),
+                    else => try self.write32(try self.resolveAs(class, i.loc, .w32), if (move.low) self.rl[i.reg4] else self.rh[i.reg4]),
+                }
+                self.setR64(i.reg, result);
+            },
+            .macf64_mov32_load => {
+                const move: decode_mod.ParallelMove64 = @bitCast(i.imm);
+                const acc: u3 = if (move.r7) 7 else 3;
+                const sum = self.arithF64(.add, self.f64Operand(acc), self.f64Operand(acc - 1));
+                const product = self.arithF64(.mul, self.f64Operand(i.reg2), self.f64Operand(i.reg3));
+                try self.loadHalf(class, i.loc, i.reg4, move.low);
+                self.setR64(acc, sum);
+                self.setR64(i.reg, product);
+            },
+            .predivf64 => self.startDivision(),
+            .subc3f64 => for (0..3) |_| self.divisionStep(),
+            .postdivf64 => self.setR64(1, self.finishDivision()),
 
             // ACC (production firmware set).
             .add_acc_loc16_shift => {
@@ -3313,18 +3469,273 @@ pub const Cpu = struct {
         self.rl[n] = @truncate(v);
     }
 
-    /// EISQRTF32: 1/sqrt estimate meant as seed for Newton-Raphson iterations.
-    /// The hardware lookup is not documented: the exact value is truncated to 8
-    /// mantissa bits, so results after refinement may differ from the device in
-    /// the last bits. 0 gives +inf (LVF), negative inputs a quiet NaN.
-    fn estimateInvSqrt(self: *Cpu, b: f32) u32 {
-        if (b == 0) {
+    /// EINVF32 / EINVF64 (1/x) and EISQRTF32 / EISQRTF64 (1/sqrt(x)): seeds for
+    /// Newton-Raphson iterations. The hardware lookup is not documented: the
+    /// exact value is truncated to 8 mantissa bits, so results after refinement
+    /// may differ from the device in the last bits. 0 gives infinity (LVF),
+    /// +inf for the square root, results too small for a normal value +0
+    /// (LUF), negative square-root inputs a quiet NaN.
+    fn estimate(self: *Cpu, comptime F: type, comptime function: enum { inverse, inv_sqrt }, x: F) @Int(.unsigned, @bitSizeOf(F)) {
+        const Bits = @Int(.unsigned, @bitSizeOf(F));
+        const mantissa_bits = std.math.floatMantissaBits(F);
+        const sign_bit: Bits = 1 << (@bitSizeOf(F) - 1);
+        const exponent_mask: Bits = ((1 << std.math.floatExponentBits(F)) - 1) << mantissa_bits;
+        // Sign, exponent and the 8 upper mantissa bits.
+        const kept: Bits = ~@as(Bits, (1 << (mantissa_bits - 8)) - 1);
+        const x_bits: Bits = @bitCast(x);
+        if (x == 0) {
             self.stf.lvf = true;
-            return 0x7F80_0000;
+            return exponent_mask | if (function == .inverse) x_bits & sign_bit else 0;
         }
-        if (b < 0) return 0x7FC0_0000;
-        const exact: f32 = @floatCast(1.0 / @sqrt(@as(f64, b)));
-        return @as(u32, @bitCast(exact)) & 0xFFFF_8000;
+        if (function == .inv_sqrt and x < 0) return exponent_mask | 1 << (mantissa_bits - 1);
+        const wide: f64 = x;
+        const exact: F = @floatCast(if (function == .inverse) 1.0 / wide else 1.0 / @sqrt(wide));
+        const bits = @as(Bits, @bitCast(exact)) & kept;
+        if (bits & exponent_mask == 0) {
+            if (!std.math.isInf(x)) self.stf.luf = true;
+            return 0;
+        }
+        return bits;
+    }
+
+    /// SETFLG: `imm` is the mask of the STF bits to change (high half) and
+    /// their values (low half).
+    fn setStfFlags(self: *Cpu, imm: u32) void {
+        const mask: u32 = imm >> 16;
+        const value: u32 = imm & 0xFFFF;
+        const stf: u32 = @bitCast(self.stf);
+        self.stf = @bitCast((stf & ~mask) | (value & mask));
+    }
+
+    /// 32-bit load of the MOVD32 / MOVDD32 / F32DTOF64 delay-line moves: the
+    /// word read is also written `distance` words further up. Register
+    /// operands are only read.
+    inline fn readAndCopyUp32(self: *Cpu, comptime class: LocClass, loc: u8, distance: u3) Error!u32 {
+        const op = try self.resolveAs(class, loc, .w32);
+        const v = try self.read32(op);
+        if (op == .mem) try self.mem.write32(op.mem +% distance, v);
+        return v;
+    }
+
+    /// MOV32 RaH or RaL,mem32 half of the FPU64 parallel forms, with the
+    /// flags of the plain move.
+    inline fn loadHalf(self: *Cpu, comptime class: LocClass, loc: u8, n: u3, low: bool) Error!void {
+        const v = try self.readLoc32As(class, loc);
+        if (low) {
+            self.rl[n] = v;
+            self.setLowMoveFlags(n);
+        } else {
+            self.rh[n] = v;
+            self.setFpuMoveFlags(v);
+        }
+    }
+
+    /// NF / ZF of the FPU64 moves, negations and conversions, from the double
+    /// in `v`: a zero exponent counts as zero.
+    fn setF64Flags(self: *Cpu, v: u64) void {
+        const zero_exp = v & exponent64 == 0;
+        self.stf.zf = zero_exp;
+        self.stf.nf = !zero_exp and v & sign64 != 0;
+    }
+
+    /// Flags of the loads into RaL (MOV32 RaL,mem32 with UNCF, MOVDD32
+    /// RaL,mem32), as SPRUHS1 gives them: NF / ZF from the double Ra, ZI
+    /// cleared when RaL is not 0, NI unchanged.
+    fn setLowMoveFlags(self: *Cpu, n: u3) void {
+        self.setF64Flags(self.r64(n));
+        if (self.rl[n] != 0) self.stf.zi = false;
+    }
+
+    /// Ra as an FPU64 operand.
+    fn f64Operand(self: *const Cpu, n: u3) f64 {
+        return fpuOperand64(self.r64(n));
+    }
+
+    /// F32TOF64 / F32DTOF64: exact, flags as the FPU64 moves.
+    fn convertF32ToF64(self: *Cpu, n: u3, bits: u32) void {
+        const v: u64 = @bitCast(@as(f64, fpuOperand(bits)));
+        self.setR64(n, v);
+        self.setF64Flags(v);
+    }
+
+    /// I64TOF64 / UI64TOF64, rounded as RNDF64 says (as I32TOF32 follows
+    /// RNDF32).
+    fn intToF64(self: *const Cpu, v: anytype) u64 {
+        var f: f64 = @floatFromInt(v);
+        if (!self.stf.rndf64) {
+            const back: i128 = @intFromFloat(f);
+            if (@abs(back) > @abs(@as(i128, v))) f = std.math.nextAfter(f64, f, 0);
+        }
+        return @bitCast(f);
+    }
+
+    /// CMPF64 flags, operands as `fpuOperand64` gives them.
+    fn compareF64(self: *Cpu, a: f64, b: f64) void {
+        self.stf.zf = a == b;
+        self.stf.nf = a < b;
+    }
+
+    /// `minMaxTaken` for MAXF64 / MINF64.
+    fn minMaxTaken64(self: *Cpu, is_max: bool, a_bits: u64, b_bits: u64) bool {
+        const a = fpuOperand64(a_bits);
+        const b = fpuOperand64(b_bits);
+        self.compareF64(a, b);
+        return if (is_max) a < b else a > b;
+    }
+
+    /// MPYF64 / ADDF64 / SUBF64 result, with the number handling of
+    /// `finishF32`: rounded to nearest even (RNDF64 = 1) or toward zero
+    /// (RNDF64 = 0), overflow to infinity (LVF), results too small for a
+    /// normal double flushed to +0 (LUF), invalid operations giving +inf.
+    /// Rounding toward zero needs the sign of the rounding error, given exactly
+    /// by the error-free transforms of the sum (TwoSum) and product (FMA).
+    fn arithF64(self: *Cpu, comptime op: enum { add, sub, mul }, a: f64, b: f64) u64 {
+        const r: f64 = switch (op) {
+            .add => a + b,
+            .sub => a - b,
+            .mul => a * b,
+        };
+        if (std.math.isNan(r)) return exponent64;
+        const sign: u64 = @as(u64, @bitCast(r)) & sign64;
+        if (std.math.isInf(r)) {
+            if (std.math.isInf(a) or std.math.isInf(b)) return @bitCast(r);
+            // Rounding toward zero keeps results below 2^1024 finite. Scaled
+            // by 1/4 (exactly), the result can be compared without overflowing.
+            if (!self.stf.rndf64) {
+                const quarter = switch (op) {
+                    .add => a / 4 + b / 4,
+                    .sub => a / 4 - b / 4,
+                    .mul => a / 4 * b,
+                };
+                if (@abs(quarter) < 0x1p1022) return sign | (exponent64 - 1);
+            }
+            self.stf.lvf = true;
+            return sign | exponent64;
+        }
+        const err: f64 = switch (op) {
+            .add => twoSumError(a, b, r),
+            .sub => twoSumError(a, -b, r),
+            .mul => @mulAdd(f64, a, b, -r),
+        };
+        const exact_nonzero = switch (op) {
+            .mul => a != 0 and b != 0,
+            else => r != 0 or err != 0,
+        };
+        var f = r;
+        if (!self.stf.rndf64 and err != 0 and (err < 0) != (f < 0)) f = std.math.nextAfter(f64, f, 0);
+        const bits: u64 = @bitCast(f);
+        if (bits & exponent64 == 0 and exact_nonzero) {
+            self.stf.luf = true;
+            return 0;
+        }
+        return bits;
+    }
+
+    // Double division (`__c28xabi_divd`): PREDIVF64 R0H,R2,R1,R3, 19 times
+    // SUBC3F64 R2,R1,R3, POSTDIVF64 R1,R0H, with the dividend in R2 and the
+    // divisor in R3. What the registers hold in between is not documented;
+    // modelled as a restoring division of the mantissas, 3 quotient bits per
+    // SUBC3F64: R2 is the partial remainder, R3 the divisor mantissa, R1 the
+    // quotient bits under a marker bit that counts the steps, R0H a
+    // `DivisionState`. 19 steps give the 57 quotient bits that round a double
+    // correctly. Boundary cases as DIVF32.
+
+    const DivisionState = packed struct(u32) {
+        /// Biased exponent of the quotient when the dividend mantissa is at
+        /// least the divisor mantissa (one less otherwise).
+        exponent: i16,
+        _reserved: u13 = 0,
+        result: enum(u2) { finite, zero, infinite },
+        negative: bool,
+    };
+
+    fn startDivision(self: *Cpu) void {
+        const n_bits = self.r64(2);
+        const d_bits = self.r64(3);
+        const n = fpuOperand64(n_bits);
+        const d = fpuOperand64(d_bits);
+        var state: DivisionState = .{ .exponent = 0, .result = .finite, .negative = (n_bits ^ d_bits) & sign64 != 0 };
+        if (n == 0 and d == 0) {
+            self.stf.lvf = true;
+            state.result = .zero;
+        } else if (std.math.isInf(n) and std.math.isInf(d)) {
+            self.stf.luf = true;
+            state.result = .infinite;
+        } else if (std.math.isInf(n) or d == 0) {
+            self.stf.lvf = true;
+            state.result = .infinite;
+        } else if (std.math.isInf(d)) {
+            self.stf.luf = true;
+            state.result = .zero;
+        } else if (n == 0) {
+            state.result = .zero;
+        }
+        const hidden: u64 = 1 << 52;
+        if (state.result == .finite) {
+            const n_exp: i16 = @intCast((n_bits & exponent64) >> 52);
+            const d_exp: i16 = @intCast((d_bits & exponent64) >> 52);
+            state.exponent = n_exp - d_exp + 1023;
+            self.setR64(2, hidden | (n_bits & (hidden - 1)));
+            self.setR64(3, hidden | (d_bits & (hidden - 1)));
+        } else {
+            self.setR64(2, 0);
+            self.setR64(3, 0);
+        }
+        self.setR64(1, 1);
+        self.rh[0] = @bitCast(state);
+    }
+
+    fn divisionStep(self: *Cpu) void {
+        var remainder = self.r64(2);
+        const bit = remainder >= self.r64(3);
+        if (bit) remainder -= self.r64(3);
+        self.setR64(2, remainder << 1);
+        self.setR64(1, self.r64(1) << 1 | @intFromBool(bit));
+    }
+
+    /// Quotient rounded as RNDF64 says, overflow to infinity (LVF), underflow
+    /// to +0 (LUF).
+    fn finishDivision(self: *Cpu) u64 {
+        const state: DivisionState = @bitCast(self.rh[0]);
+        const sign: u64 = if (state.negative) sign64 else 0;
+        switch (state.result) {
+            .zero => return 0,
+            .infinite => return sign | exponent64,
+            .finite => {},
+        }
+        const marked = self.r64(1);
+        const steps: u6 = @intCast(63 - @clz(marked | 1));
+        const quotient = marked ^ (@as(u64, 1) << steps);
+        if (quotient == 0) return 0;
+        // quotient * 2^(1 - steps) is the ratio of the mantissas.
+        const top: u6 = @intCast(63 - @clz(quotient));
+        var exponent: i32 = @as(i32, state.exponent) + top + 1 - steps;
+        var mantissa: u64 = undefined;
+        if (top > 52) {
+            const shift: u6 = top - 52;
+            mantissa = quotient >> shift;
+            const rest = quotient & ((@as(u64, 1) << shift) - 1);
+            const half = @as(u64, 1) << (shift - 1);
+            const sticky = rest & (half - 1) != 0 or self.r64(2) != 0;
+            if (self.stf.rndf64 and rest & half != 0 and (sticky or mantissa & 1 != 0)) {
+                mantissa += 1;
+                if (mantissa >> 53 != 0) {
+                    mantissa >>= 1;
+                    exponent += 1;
+                }
+            }
+        } else {
+            mantissa = quotient << (52 - top);
+        }
+        if (exponent >= 0x7FF) {
+            self.stf.lvf = true;
+            return sign | exponent64;
+        }
+        if (exponent <= 0) {
+            self.stf.luf = true;
+            return 0;
+        }
+        return sign | @as(u64, @intCast(exponent)) << 52 | (mantissa & ((1 << 52) - 1));
     }
 
     /// CMPF32 flags. Operands as `fpuOperand` gives them: -0 and denormals
@@ -3463,6 +3874,52 @@ fn fpuResult(bits: u32) u32 {
     if (exponent == 0 and bits & 0x007F_FFFF != 0) return 0;
     if (exponent == 0x7F80_0000) return bits & 0xFF80_0000;
     return bits;
+}
+
+const sign64: u64 = 1 << 63;
+const exponent64: u64 = 0x7FF0_0000_0000_0000;
+
+/// `fpuOperand` for doubles.
+fn fpuOperand64(bits: u64) f64 {
+    const exponent = bits & exponent64;
+    const v = if (exponent == 0)
+        bits & sign64
+    else if (exponent == exponent64)
+        bits & (sign64 | exponent64)
+    else
+        bits;
+    return @bitCast(v);
+}
+
+/// `fpuResult` for doubles.
+fn fpuResult64(bits: u64) u64 {
+    const exponent = bits & exponent64;
+    if (exponent == 0 and bits & ~(sign64 | exponent64) != 0) return 0;
+    if (exponent == exponent64) return bits & (sign64 | exponent64);
+    return bits;
+}
+
+/// FRACF32 / FRACF64: x - trunc(x) (exact), with the sign of x; +0 for
+/// integral values and infinities.
+fn fraction(x: anytype) @TypeOf(x) {
+    if (std.math.isInf(x)) return 0;
+    const f = x - @trunc(x);
+    return if (f == 0) 0 else f;
+}
+
+/// Rounding error of the sum `s` = a + b (TwoSum): a + b - s, exact when the
+/// sum does not overflow.
+fn twoSumError(a: f64, b: f64, s: f64) f64 {
+    const b_part = s - a;
+    const a_part = s - b_part;
+    return (a - a_part) + (b - b_part);
+}
+
+/// Double whose upper 16 bits are `imm` (the #16F immediate of the FPU64
+/// forms). SPRUHS1 describes it as the upper half of a float, but `cl2000`
+/// encodes the upper 16 bits of the double (0.5 as 0x3FE0).
+fn doubleHi(imm: u32) f64 {
+    return fpuOperand64(@as(u64, imm) << 48);
 }
 
 /// Float whose upper 16 bits are `imm` (the #16FHi immediate form).

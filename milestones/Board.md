@@ -57,7 +57,7 @@ kanban-plugin: board
 - [ ] PIE: check on hardware the vector fetched when the requesting flag or enable was cleared before the fetch (modelled: channel 1 of the group) #later
 - [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
 - [ ] FPU: check on hardware the modelled special cases: invalid operations (inf - inf, 0 * inf: +inf), sign of underflowed results (+0), integer-to-float conversions following RNDF32, MAXF32/MINF32 result sanitised (NaN to inf, denormal to +0) when RaH is kept; dump `float_math` on both LaunchPads #later
-- [ ] FPU32 forms not emitted by the examples: `FRACF32`, `EINVF32`, `SWAPF`, `TESTTF`, `MOVD32`, `ZEROA`, `SAVE`/`RESTORE`, `MOV32 RaH,P`/`P,RaH`, in [[M11.4.5 FPU32 rest and FPU64]] #M11
+- [ ] FPU64: check on hardware the modelled cases: `ZERO` / `ZEROA` / `SWAPF` acting on the whole Ra (RaH and RaL), `SAVE` / `RESTORE` shadowing RaH only, `MOV32 RaH,RbL` / `RaL,RbH` without flags, `EINVF64` / `EISQRTF64` / `EINVF32` seeds (8 mantissa bits), `FRACF32` / `FRACF64` of integral values (+0), double division boundary cases (as `DIVF32`) and the register contents between `PREDIVF64` and `POSTDIVF64`, `I64TOF64` / `UI64TOF64` following RNDF64, RNDF64 = 0 results between the largest double and 2^1024 (modelled: infinity); dump `float_math` on the F28P65x LaunchPad #later
 - [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); other undecodable words stop the run as unknown opcodes, as they may be valid instructions not emulated yet #later
 - [ ] Low-power modes: STANDBY and HALT (LPMCR), wakeup by watchdog / GPIO (WAKEINT) #later
 - [ ] Interrupts: check on hardware the RB fields pushed by `PUSH RB` (RE taken as the low 7 bits of the address after the block) and the return address saved by ITRAP (modelled: the word after the illegal opcode) #later
@@ -74,7 +74,6 @@ kanban-plugin: board
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.8 FSI and SPI controller stubs]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
-- [ ] [[M11.4.5 FPU32 rest and FPU64]] #M11
 - [ ] [[M11.4.6 IDIV and TMU1]] #M11
 - [ ] [[M11.4.7 VCRC]] #M11
 - [ ] [[M11.4.8 Decoder strictness and ISA statement]] #M11
@@ -101,6 +100,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.4.5 FPU32 rest and FPU64]] #M11
 - [x] [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M11
 - [x] RPT kernels: RPT block `MOV` fill/copy forms (native kernels), MAC family (`MAC`, `DMAC`, `QMACL`, `IMACL`) repeated per step; `RPT || VCRC32L/H` is not valid code (cl2000: unrepeatable, C2000Ware uses `RPTB`), in [[M11.4.3 C2xLP-era instructions and MAC kernels]] #M7
 - [x] [[M11.4.2 C28x core forms]] #M11

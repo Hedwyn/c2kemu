@@ -21,7 +21,7 @@ per-instruction cycle counts. Flash images start at 0x80000, as after a device
 reset in "boot to flash" mode; RAM images and applications linked for a flash
 slot behind a bootloader start at their entry point. The
 core covers the instructions the compiler emits for the firmware in `examples/`
-(C28x, FPU32, TMU, FPU64 double conversions); `make -C examples audit` checks an
+(C28x, FPU32, FPU64, TMU); `make -C examples audit` checks an
 image for missing ones. The peripherals `led_blink` and `flash_blink` use
 (watchdog, clock tree and PLL, DCC, GPIO, flash wrapper) are modelled, so both run
 their main loop and their LED pin changes are reported with cycle count and

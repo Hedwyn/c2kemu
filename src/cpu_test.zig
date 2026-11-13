@@ -487,12 +487,17 @@ fn expectIntMathResults(image: []const u8, device: *const @import("device/root.z
     try t.expectEqual(0, failures);
 }
 
-/// Host computation of the `float_math` results block (layout in its `main.c`):
-/// `value[14]`, `forms[57]` (written by `forms.asm`), checksum, done; 32-bit
-/// words. RNDF32 = 1 (set by the C runtime): products and sums round to
-/// nearest. TMU per-unit sine as `Cpu` models it (double precision, rounded).
-/// `rndf64`: RNDF64 set by the C runtime (FPU64 builds), seen in STF snapshots.
-fn floatMathExpected(rndf64: bool) [73]u32 {
+/// Words of the `float_math` results block (layout in its `main.c`):
+/// `value[14]`, `forms[121]` (written by `forms.asm`), `dvalue[34]`,
+/// `dword[4]`, checksum, done.
+const float_math_words = 14 + 121 + 34 + 4 + 2;
+
+/// Host computation of the `float_math` results block, 32-bit words. RNDF32 and
+/// RNDF64 = 1 (set by the C runtime): products and sums round to nearest. TMU
+/// per-unit sine and EINVF32 / EINVF64 seeds as `Cpu` models them. `fpu64`:
+/// FPU64 build (F28P65x): RNDF64 seen in STF snapshots, FPU64 slots of
+/// `forms[]` written.
+fn floatMathExpected(fpu64: bool) [float_math_words]u32 {
     const in_f = [8]f32{ 1.5, -2.25, 3.125, 0.1, -7.75, 1000.5, 70000.0, -0.4 };
     const in_c = [8]f32{ 0.5, 0.25, -1.75, 3.0, 0.001, -0.03125, 2.5, 1.0e-3 };
     const two_pi: f32 = @bitCast(@as(u32, 0x40C9_0FDB));
@@ -547,21 +552,96 @@ fn floatMathExpected(rndf64: bool) [73]u32 {
         0,               0x229,            0xFF80_0000,       0,
         0x22B,
         0,               0x229,
-    };
-    const stf_words = [_]usize{ 14, 16, 18, 20, 21, 25, 32, 34, 39, 42, 45, 47, 49, 51, 54, 56 };
-    if (rndf64) for (stf_words) |k| {
+    } ++ fpu32Forms() ++ @as([50]u32, if (fpu64) fpu64Forms() else @splat(0));
+    const stf_words = [_]usize{ 14, 16, 18, 20, 21, 25, 32, 34, 39, 42, 45, 47, 49, 51, 54, 56, 62, 68, 70 };
+    if (fpu64) for (stf_words) |k| {
         forms[k] |= 0x400;
     };
 
-    var block: [73]u32 = undefined;
+    var block: [float_math_words]u32 = undefined;
     var sum: u32 = 0;
-    for (values ++ forms, 0..) |value, k| {
+    for (values ++ forms ++ floatMathDoubles(fpu64), 0..) |value, k| {
         block[k] = value;
         sum = std.math.rotl(u32, sum, 5) ^ value;
     }
-    block[71] = sum;
-    block[72] = 1;
+    block[float_math_words - 2] = sum;
+    block[float_math_words - 1] = 1;
     return block;
+}
+
+/// `forms[57..70]`: FPU32 forms beyond the compiler subset.
+fn fpu32Forms() [14]u32 {
+    // EINVF32 seed of 1/3 (8 mantissa bits), then two Newton-Raphson steps.
+    const x: f32 = 3.0;
+    var y: f32 = @bitCast(@as(u32, 0x3EAA_8000));
+    for (0..2) |_| y = y * (2.0 - y * x);
+    return .{
+        0x3EAA_8000,       f32Bits(y),
+        f32Bits(-0.625),   f32Bits(2.0),
+        f32Bits(1.0),      0x260, // TF, ZI, RNDF32
+        f32Bits(1.5),      f32Bits(1.5),
+        0x1234_5678,       0,
+        0xCAFE_BABE,       0x8000_0040, // SHDWS, TF
+        f32Bits(9.0),      0x240,
+    };
+}
+
+fn f64Words(d: f64) [2]u32 {
+    const v: u64 = @bitCast(d);
+    return .{ @truncate(v), @truncate(v >> 32) };
+}
+
+fn u64Words(v: u64) [2]u32 {
+    return .{ @truncate(v), @truncate(v >> 32) };
+}
+
+/// `forms[71..120]`: FPU64 forms, F28P65x only.
+fn fpu64Forms() [50]u32 {
+    const tenth: f64 = 0.1;
+    const fifth: f64 = 0.2;
+    // EINVF64 seed of 1/3 (8 mantissa bits), then two Newton-Raphson steps.
+    const x: f64 = 3.0;
+    const seed: f64 = @bitCast(@as(u64, 0x3FD5_5000_0000_0000));
+    var y = seed;
+    for (0..2) |_| y = y * (2.0 - y * x);
+    const odd = 0x1111_2222_3333_4444;
+    // STF: RNDF64 | RNDF32 (0x600), TF (0x40), ZI (0x20), ZF (0x08), NF (0x04),
+    // LUF (0x02), LVF (0x01).
+    return f64Words(tenth + fifth) ++ u64Words(0x3FD3_3333_3333_3333) ++
+        u64Words(0x7FF0_0000_0000_0000) ++ [_]u32{0x601} ++ u64Words(0) ++ [_]u32{0x602} ++
+        f64Words(1.5) ++ u64Words(0xC000_0000_0000_0000) ++ [_]u32{0x604} ++
+        f64Words(1.5) ++ f64Words(1.5) ++ [_]u32{0x628} ++
+        u64Words(odd) ++ u64Words(0x4000_0000_0000_0001) ++ u64Words(odd) ++ [_]u32{0x640} ++
+        f64Words(-0.625) ++ u64Words(0xC000_0000_0000_0000) ++ u64Words(0x43DF_FFFF_FFFF_FFFF) ++
+        f64Words(0x1p64) ++
+        f64Words(seed) ++ f64Words(y) ++
+        [_]u32{ f32Bits(1.5), f32Bits(1.5) } ++ f64Words(1.5) ++ [_]u32{ 0x3FF8_0000, 0, 0x3FF8_0000, 0x648 } ++
+        f64Words(1.0) ++ [_]u32{0x640};
+}
+
+/// `dvalue[]` and `dword[]`: double-precision computations of `main.c`.
+/// FPU32 builds divide through the run-time library (`FD$$DIV`), which keeps
+/// 54 quotient bits and no sticky bit: when the dividend mantissa is below the
+/// divisor's, only 53 significant bits are left and the result is truncated
+/// (1.5 / 0.1 gives the double below 15.0).
+fn floatMathDoubles(fpu64: bool) [38]u32 {
+    const in_d = [8]f64{ 1.5, -2.25, 0.1, 3.0, 1.0e10, -7.75, 123456.789, 0.3 };
+    const in_dc = [8]f64{ 0.5, 0.25, -1.75, 3.0, 0.001, -0.03125, 2.5, 1.0e-3 };
+    const in_i64: i64 = -1234567890123456789;
+    const in_u64: u64 = 18000000000000000000;
+    const in_f3: f32 = 0.1;
+    var dot: f64 = 0;
+    for (in_d, in_dc) |d, c| dot += d * c;
+    const x = in_d[2];
+    const poly = ((0.5 * x + 1.25) * x - 2.0) * x + 0.75;
+    return f64Words(in_d[0] + in_d[2]) ++ f64Words(in_d[2] - in_d[7]) ++ f64Words(in_d[6] * in_d[2]) ++
+        f64Words(in_d[6] / in_d[3]) ++
+        f64Words(if (fpu64) in_d[0] / in_d[2] else std.math.nextAfter(f64, in_d[0] / in_d[2], 0)) ++ f64Words(dot) ++ f64Words(poly) ++
+        f64Words(in_d[1]) ++ f64Words(7.75) ++ f64Words(-in_d[6]) ++
+        f64Words(-123456789.0) ++ f64Words(4000000000.0) ++ f64Words(@floatFromInt(in_i64)) ++
+        f64Words(@floatFromInt(in_u64)) ++ f64Words(in_f3) ++
+        u64Words(@bitCast(@as(i64, -30_000_000_000))) ++ u64Words(1_000_000_000_000_000_000) ++
+        [_]u32{ 0xFFFF_FFF9, 123456, f32Bits(@floatCast(in_d[6])), 1 };
 }
 
 test "float_math results match the host computations" {
@@ -570,7 +650,7 @@ test "float_math results match the host computations" {
     try expectFloatMathResults(@embedFile("float_math_f28004x_elf"), &devices.f280049, false);
 }
 
-fn expectFloatMathResults(image: []const u8, device: *const @import("device/root.zig").Device, rndf64: bool) !void {
+fn expectFloatMathResults(image: []const u8, device: *const @import("device/root.zig").Device, fpu64: bool) !void {
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -584,13 +664,13 @@ fn expectFloatMathResults(image: []const u8, device: *const @import("device/root
     periph.clocks.time_base = &time;
     periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
     const results: Address = @intCast(elf.findSymbol("float_results").?.value);
-    while (try mem.read32(results + 2 * 72) != 1) {
+    while (try mem.read32(results + 2 * (float_math_words - 1)) != 1) {
         try t.expect(cpu.cycles < 20_000_000);
         try t.expectEqual(.none, try cpu.step());
     }
 
     var failures: usize = 0;
-    for (floatMathExpected(rndf64), 0..) |want, k| {
+    for (floatMathExpected(fpu64), 0..) |want, k| {
         const actual = try mem.read32(@intCast(results + 2 * k));
         if (actual != want) {
             std.debug.print("float_math word {d}: 0x{x:0>8}, expected 0x{x:0>8}\n", .{ k, actual, want });
