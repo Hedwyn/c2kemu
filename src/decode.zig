@@ -13,6 +13,8 @@
 //! of the supported devices. Decoded as in C28x
 //! object mode (OBJMODE = 1). Extensions a device lacks are decoded all the
 //! same; the CPU turns them into illegal instructions (`Op.extension`).
+//! Encodings `dis2000` rejects, reserved bits included, decode as null (illegal
+//! instruction trap).
 //! `zig build isa-sweep` measures the coverage against the whole encoding space,
 //! `tools/isa_audit.zig` reports what is missing for a given image. Encodings come from the C28x instruction set
 //! reference (SPRU430); FPU, TMU and RPTB encodings, which are not in that
@@ -1087,8 +1089,9 @@ pub const Instruction = struct {
 };
 
 /// Decodes the instruction starting with word `w0`. `w1` is the following word,
-/// only used by two-word instructions. Returns null for opcodes outside the
-/// supported subset.
+/// only used by two-word instructions. Returns null for invalid encodings
+/// (unassigned opcodes, reserved bits set) and for the VCU0 / VCU2
+/// instructions; the CPU traps them as illegal instructions.
 pub fn decode(w0: u16, w1: u16) ?Instruction {
     const hi: u8 = @truncate(w0 >> 8);
     const lo: u8 = @truncate(w0);
@@ -1304,10 +1307,11 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
         0xB8...0xBB => .{ .op = .movz_dp_imm10, .imm = w0 & 0x3FF },
         0xBD, 0xBF => blk: {
             // FPU register moves have a second word 0000 1111 00RR RRH0: RRRR = 4 + a
-            // for Ra, H = 1 for RaH, 0 for RaL. Any other second word is an absolute
-            // address: MOVL *(0:16bit),loc32 (0xBD) or MOVL loc32,*(0:16bit) (0xBF).
+            // for Ra (4 to 11), H = 1 for RaH, 0 for RaL. Any other second word is an
+            // absolute address: MOVL *(0:16bit),loc32 (0xBD) or MOVL loc32,*(0:16bit)
+            // (0xBF).
             const r = (w1 >> 2) & 0xF;
-            if (w1 & 0xFFC1 != 0x0F00 or r < 4) {
+            if (w1 & 0xFFC1 != 0x0F00 or r < 4 or r > 11) {
                 const op: Op = if (hi == 0xBD) .movl_abs16_loc32 else .movl_loc32_abs16;
                 break :blk .{ .op = op, .size = 2, .loc = lo, .imm = w1 };
             }
@@ -1347,9 +1351,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x06 => vcrcMove(.{ .vmov32_mem32_vcrc, .vmov32_mem32_vcrcpoly, .vmov32_mem32_vcrcsize }, w1),
             0x0D => if (w1 >> 8 == 0) .{ .op = .vmov32_mem32_vstatus, .size = 2, .loc = @truncate(w1) } else null,
             0xB0 => if (w1 >> 8 == 0) .{ .op = .vmov32_vstatus_mem32, .size = 2, .loc = @truncate(w1) } else null,
-            0x80 => .{ .op = .mov32_stf_mem32, .size = 2, .loc = @truncate(w1) },
-            0xC1 => .{ .op = .vcrc32l_1, .size = 2, .loc = @truncate(w1) },
-            0xC2 => .{ .op = .vcrc32h_1, .size = 2, .loc = @truncate(w1) },
+            0x80 => locOnly(.mov32_stf_mem32, w1),
+            0xC1 => locOnly(.vcrc32l_1, w1),
+            0xC2 => locOnly(.vcrc32h_1, w1),
             // CRC operation selected by w1(15:8).
             0xCB => switch (w1 >> 8) {
                 0x00 => .{ .op = .vcrc8l_1, .size = 2, .loc = @truncate(w1) },
@@ -1371,35 +1375,36 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             },
             0x02 => .{ .op = .mov32_mem32_ral, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x03 => .{ .op = .mov32_mem32_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x13 => .{ .op = .mov16_mem16_rah, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x21 => .{ .op = .f32dtof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x13 => fpuMem(.mov16_mem16_rah, w1),
+            0x21 => fpuMem(.f32dtof64_mem32, w1),
             0x23 => .{ .op = .movd32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x42 => .{ .op = .movdd32_ral_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
             0x43 => .{ .op = .movdd32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x85 => .{ .op = .ui32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x89 => .{ .op = .i32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x8C => .{ .op = .f32tof64_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x85 => fpuMem(.ui32tof64_mem32, w1),
+            0x89 => fpuMem(.i32tof64_mem32, w1),
+            0x8C => fpuMem(.f32tof64_mem32, w1),
             // Second word xxbb baaa LLLL LLLL.
             0x50 => .{ .op = .macf32_mem32_xar7, .size = 2, .reg = @truncate(w1 >> 8), .reg2 = @truncate(w1 >> 11), .loc = @truncate(w1) },
-            0x70 => fpuRegs(.mpy2pif32, w1),
-            0x71 => fpuRegs(.div2pif32, w1),
-            0x72 => fpuRegs(.log2f32, w1),
-            0x73 => fpuRegs(.iexp2f32, w1),
-            0x74 => fpuRegs(.divf32, w1),
-            0x77 => fpuRegs(.sqrtf32, w1),
-            0x78 => fpuRegs(.sinpuf32, w1),
-            0x79 => fpuRegs(.cospuf32, w1),
-            0x7A => fpuRegs(.atanpuf32, w1),
+            0x70 => fpuRegsReserved(.mpy2pif32, w1, 0xFFC0),
+            0x71 => fpuRegsReserved(.div2pif32, w1, 0xFFC0),
+            0x72 => fpuRegsReserved(.log2f32, w1, 0xFFC0),
+            0x73 => fpuRegsReserved(.iexp2f32, w1, 0xFFC0),
+            0x74 => fpuRegsReserved(.divf32, w1, 0xFE00),
+            0x77 => fpuRegsReserved(.sqrtf32, w1, 0xFFC0),
+            0x78 => fpuRegsReserved(.sinpuf32, w1, 0xFFC0),
+            0x79 => fpuRegsReserved(.cospuf32, w1, 0xFFC0),
+            0x7A => fpuRegsReserved(.atanpuf32, w1, 0xFFC0),
             // RdH in w1(11:9).
             0x7C => blk: {
+                if (w1 >> 12 != 0) break :blk null;
                 var instr = fpuRegs(.quadf32, w1);
                 instr.reg4 = @truncate(w1 >> 9);
                 break :blk instr;
             },
-            0x84 => .{ .op = .ui32tof32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0x88 => .{ .op = .i32tof32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0xC4 => .{ .op = .ui16tof32_rah_mem16, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
-            0xC8 => .{ .op = .i16tof32_rah_mem16, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) },
+            0x84 => fpuMem(.ui32tof32_rah_mem32, w1),
+            0x88 => fpuMem(.i32tof32_rah_mem32, w1),
+            0xC4 => fpuMem(.ui16tof32_rah_mem16, w1),
+            0xC8 => fpuMem(.i16tof32_rah_mem16, w1),
             0x90...0x9F => .{ .op = .mov32_ral_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1), .cond = @truncate(lo) },
             0xA0...0xAF => .{ .op = .mov32_rah_mem32, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1), .cond = @truncate(lo) },
             else => null,
@@ -1443,31 +1448,31 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0x00...0x3F => .{ .op = .setflg, .size = 2, .imm = (@as(u32, lo) << 5 | w1 >> 11) << 16 | (w1 & 0x7FF) },
             0x40...0x7F => .{ .op = .save, .size = 2, .imm = (@as(u32, lo & 0x3F) << 5 | w1 >> 11) << 16 | (w1 & 0x7FF) },
             // Bit 15 of the second word selects the 64-bit variant.
-            0x84 => fpuRegs(if (w1 & 0x8000 != 0) .f64toi64 else .f64toi32, w1),
-            0x85 => fpuRegs(if (w1 & 0x8000 != 0) .i64tof64 else .i32tof64, w1),
-            0x86 => fpuRegs(if (w1 & 0x8000 != 0) .f64toui64 else .f64toui32, w1),
-            0x87 => fpuRegs(if (w1 & 0x8000 != 0) .ui64tof64 else .ui32tof64, w1),
-            0x88 => fpuRegs(.f32toi32, w1),
-            0x89 => fpuRegs(.i32tof32, w1),
-            0x8A => fpuRegs(.f32toui32, w1),
-            0x8B => fpuRegs(.ui32tof32, w1),
+            0x84 => fpuRegsReserved(if (w1 & 0x8000 != 0) .f64toi64 else .f64toi32, w1, 0x7FC0),
+            0x85 => fpuRegsReserved(if (w1 & 0x8000 != 0) .i64tof64 else .i32tof64, w1, 0x7FC0),
+            0x86 => fpuRegsReserved(if (w1 & 0x8000 != 0) .f64toui64 else .f64toui32, w1, 0x7FC0),
+            0x87 => fpuRegsReserved(if (w1 & 0x8000 != 0) .ui64tof64 else .ui32tof64, w1, 0x7FC0),
+            0x88 => fpuRegsReserved(.f32toi32, w1, 0xFFC0),
+            0x89 => fpuRegsReserved(.i32tof32, w1, 0xFFC0),
+            0x8A => fpuRegsReserved(.f32toui32, w1, 0xFFC0),
+            0x8B => fpuRegsReserved(.ui32tof32, w1, 0xFFC0),
             // Bit 15 of the second word selects the rounding variant.
-            0x8C => fpuRegs(if (w1 & 0x8000 == 0) .f32toi16 else .f32toi16r, w1),
-            0x8D => fpuRegs(.i16tof32, w1),
-            0x8E => fpuRegs(if (w1 & 0x8000 == 0) .f32toui16 else .f32toui16r, w1),
-            0x8F => fpuRegs(.ui16tof32, w1),
-            0x90 => fpuRegs(.f64tof32, w1),
-            0x91 => fpuRegs(.f32tof64, w1),
-            0x92 => fpuRegs(if (w1 & 0x8000 != 0) .eisqrtf64 else .eisqrtf32, w1),
-            0x93 => fpuRegs(if (w1 & 0x8000 != 0) .einvf64 else .einvf32, w1),
-            0x94 => fpuRegs(.cmpf32, w1),
-            0x95 => fpuRegs(.absf32, w1),
-            0x96 => fpuRegs(.maxf32, w1),
-            0x97 => fpuRegs(.minf32, w1),
-            0x98 => fpuRegs(.cmpf64, w1),
-            0x99 => fpuRegs(.absf64, w1),
-            0x9A => fpuRegs(.maxf64, w1),
-            0x9B => fpuRegs(.minf64, w1),
+            0x8C => fpuRegsReserved(if (w1 & 0x8000 == 0) .f32toi16 else .f32toi16r, w1, 0x7FC0),
+            0x8D => fpuRegsReserved(.i16tof32, w1, 0xFFC0),
+            0x8E => fpuRegsReserved(if (w1 & 0x8000 == 0) .f32toui16 else .f32toui16r, w1, 0x7FC0),
+            0x8F => fpuRegsReserved(.ui16tof32, w1, 0xFFC0),
+            0x90 => fpuRegsReserved(.f64tof32, w1, 0xFFC0),
+            0x91 => fpuRegsReserved(.f32tof64, w1, 0xFFC0),
+            0x92 => fpuRegsReserved(if (w1 & 0x8000 != 0) .eisqrtf64 else .eisqrtf32, w1, 0x7FC0),
+            0x93 => fpuRegsReserved(if (w1 & 0x8000 != 0) .einvf64 else .einvf32, w1, 0x7FC0),
+            0x94 => fpuRegsReserved(.cmpf32, w1, 0xFFC0),
+            0x95 => fpuRegsReserved(.absf32, w1, 0xFFC0),
+            0x96 => fpuRegsReserved(.maxf32, w1, 0xFFC0),
+            0x97 => fpuRegsReserved(.minf32, w1, 0xFFC0),
+            0x98 => fpuRegsReserved(.cmpf64, w1, 0xFFC0),
+            0x99 => fpuRegsReserved(.absf64, w1, 0xFFC0),
+            0x9A => fpuRegsReserved(.maxf64, w1, 0xFFC0),
+            0x9B => fpuRegsReserved(.minf64, w1, 0xFFC0),
             // RcH in w1(8:6), RdH in w1(11:9).
             0x9C, 0x9D, 0x9E, 0x9F => blk: {
                 const op: Op = switch (lo) {
@@ -1485,9 +1490,9 @@ pub fn decode(w0: u16, w1: u16) ?Instruction {
             0xC0...0xCF => condFpuRegs(.mov32_rah_rbh, lo, w1),
             0xD0...0xDF => condFpuRegs(.mov64, lo, w1),
             0xE0...0xEF => condFpuRegs(.swapf, lo, w1),
-            0xF1 => fpuRegs(if (w1 & 0x8000 != 0) .fracf64 else .fracf32, w1),
-            0xF4 => fpuRegs(.mov32_rah_rbl, w1),
-            0xF5 => fpuRegs(.mov32_ral_rbh, w1),
+            0xF1 => fpuRegsReserved(if (w1 & 0x8000 != 0) .fracf64 else .fracf32, w1, 0x7FC0),
+            0xF4 => fpuRegsReserved(.mov32_rah_rbl, w1, 0xFFC0),
+            0xF5 => fpuRegsReserved(.mov32_ral_rbh, w1, 0xFFC0),
             else => null,
         },
         0xE7 => switch (lo) {
@@ -1549,11 +1554,11 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
     return switch (lo) {
         // Second word 0000 SHFT LLLL LLLL.
         0x00 => if (w1 >> 12 == 0) .{ .op = .sub_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) } else null,
-        0x01 => .{ .op = .addl_loc32_acc, .size = 2, .loc = loc },
+        0x01 => locOnly(.addl_loc32_acc, w1),
         0x02 => if (w1 >> 8 == 0) .{ .op = .mov_ovc_loc16, .size = 2, .loc = loc } else null,
-        0x03 => .{ .op = .mov_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
-        0x04 => .{ .op = .add_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) },
-        0x05 => .{ .op = .impyl_p_xt_loc32, .size = 2, .loc = loc },
+        0x03 => if (w1 >> 12 == 0) .{ .op = .mov_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) } else null,
+        0x04 => if (w1 >> 12 == 0) .{ .op = .add_acc_loc16_shift, .size = 2, .loc = loc, .shift = @truncate(w1 >> 8) } else null,
+        0x05 => locOnly(.impyl_p_xt_loc32, w1),
         0x06 => locOnly(.mov_acc_loc16_t, w1),
         0x08 => .{ .op = .and_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
         // Second word 1x00 0111 LLLL LLLL: *XAR7 (x = 1) or *XAR7++ (x = 0).
@@ -1582,7 +1587,7 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x12 => .{ .op = .setc_st1, .imm = st1_cnf },
         0x15 => locOnly(.sqra_loc16, w1),
         0x16 => .{ .op = .clrc_st1, .imm = st1_amode },
-        0x17 => .{ .op = .subcul_acc_loc32, .size = 2, .loc = loc },
+        0x17 => locOnly(.subcul_acc_loc32, w1),
         // CMPR 0/1/2/3, numbered by comparison.
         0x18 => .{ .op = .cmpr, .imm = 2 },
         0x19 => .{ .op = .cmpr, .imm = 1 },
@@ -1605,8 +1610,8 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x2C => .{ .op = .asr64_t },
         // Second word xxxx COND LLLL LLLL.
         0x2A, 0x2B => .{ .op = .mov_loc16_ax_cond, .size = 2, .reg = @truncate(lo & 1), .loc = loc, .cond = @truncate(w1 >> 8) },
-        // Second word xxxx xSHF LLLL LLLL, SHF = shift - 1.
-        0x2D => .{ .op = .mov_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 },
+        // Second word 0000 0SHF LLLL LLLL, SHF = shift - 1.
+        0x2D => if (w1 >> 11 == 0) .{ .op = .mov_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 } else null,
         0x2F => if (w1 >> 11 == 0) .{ .op = .movh_loc16_acc_shift, .size = 2, .loc = loc, .shift = @as(u5, @truncate((w1 >> 8) & 7)) + 1 } else null,
         0x30 => .{ .op = .norm_acc_arp, .imm = @backingInt(NormStep.dec_ar0) },
         0x36 => .{ .op = .clrc_st1, .imm = st1_objmode },
@@ -1639,21 +1644,21 @@ fn decode56(lo: u8, w1: u16) ?Instruction {
         0x35 => .{ .op = .csb_acc },
         0x3E => .{ .op = .sat64 },
         0x3B => .{ .op = .lsll_acc_t },
-        0x40 => .{ .op = .addcl_acc_loc32, .size = 2, .loc = loc },
-        0x41 => .{ .op = .subl_loc32_acc, .size = 2, .loc = loc },
-        0x44 => .{ .op = .impyl_acc_xt_loc32, .size = 2, .loc = loc },
-        0x47 => .{ .op = .qmpyul_p_xt_loc32, .size = 2, .loc = loc },
+        0x40 => locOnly(.addcl_acc_loc32, w1),
+        0x41 => locOnly(.subl_loc32_acc, w1),
+        0x44 => locOnly(.impyl_acc_xt_loc32, w1),
+        0x47 => locOnly(.qmpyul_p_xt_loc32, w1),
         0x4A => .{ .op = .or_acc_imm16_shift, .size = 2, .shift = 16, .imm = w1 },
-        0x48 => .{ .op = .movl_loc32_acc_cond, .size = 2, .loc = loc, .cond = @truncate(w1 >> 8) },
+        0x48 => if (w1 >> 12 == 0) .{ .op = .movl_loc32_acc_cond, .size = 2, .loc = loc, .cond = @truncate(w1 >> 8) } else null,
         0x52 => .{ .op = .lsl64_t },
-        0x54 => .{ .op = .subbl_acc_loc32, .size = 2, .loc = loc },
-        0x57 => .{ .op = .addul_p_loc32, .size = 2, .loc = loc },
+        0x54 => locOnly(.subbl_acc_loc32, w1),
+        0x57 => locOnly(.addul_p_loc32, w1),
         0x58 => .{ .op = .neg64 },
         0x5B => .{ .op = .lsr64_t },
-        0x5D => .{ .op = .subul_p_loc32, .size = 2, .loc = loc },
+        0x5D => locOnly(.subul_p_loc32, w1),
         0x5E => .{ .op = .cmp64 },
         0x5F => .{ .op = .abstc_acc },
-        0x65 => .{ .op = .impyxul_p_xt_loc32, .size = 2, .loc = loc },
+        0x65 => locOnly(.impyxul_p_xt_loc32, w1),
         0x72, 0x73 => .{ .op = .max_ax_loc16, .size = 2, .reg = @truncate(lo & 1), .loc = loc },
         0x74, 0x75 => .{ .op = .min_ax_loc16, .size = 2, .reg = @truncate(lo & 1), .loc = loc },
         0x80...0x8F => .{ .op = .asr64_imm, .shift = @as(u5, @truncate(lo & 0xF)) + 1 },
@@ -1735,6 +1740,19 @@ fn vcrcMove(ops: [3]Op, w1: u16) ?Instruction {
 
 fn fpuRegs(op: Op, w1: u16) Instruction {
     return .{ .op = op, .size = 2, .reg = @truncate(w1), .reg2 = @truncate(w1 >> 3), .reg3 = @truncate(w1 >> 6) };
+}
+
+/// `fpuRegs` for the operations leaving second-word bits unused: any of the
+/// `reserved` bits set is an invalid encoding (null).
+fn fpuRegsReserved(op: Op, w1: u16, reserved: u16) ?Instruction {
+    return if (w1 & reserved == 0) fpuRegs(op, w1) else null;
+}
+
+/// FPU register and memory operand, second word 0000 0aaa LLLL LLLL: RaH in
+/// w1(10:8), w1(15:11) reserved.
+fn fpuMem(op: Op, w1: u16) ?Instruction {
+    if (w1 >> 11 != 0) return null;
+    return .{ .op = op, .size = 2, .reg = @truncate(w1 >> 8), .loc = @truncate(w1) };
 }
 
 /// Conditional two-register FPU operations: condition in w0(3:0), RbH in
@@ -1903,6 +1921,7 @@ test "decode fields" {
     // 0xBD/0xBF: FPU register move or absolute 32-bit move, by second word.
     try t.expectEqual(Op.mov32_ral_reg, decode(0xBDA9, 0x0F10).?.op);
     try t.expectEqual(Op.mov32_rah_reg, decode(0xBDA9, 0x0F12).?.op);
+    try t.expectEqual(Op.movl_abs16_loc32, decode(0xBDA9, 0x0F30).?.op);
     try t.expectEqual(Op.movl_abs16_loc32, decode(0xBDA4, 0x7F02).?.op);
     // SBF 3,NEQ
     try t.expectEqual(0x0, decode(0xED03, 0).?.cond);

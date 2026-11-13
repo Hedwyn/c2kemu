@@ -55,7 +55,6 @@ const Instruction = decode_mod.Instruction;
 const Op = decode_mod.Op;
 
 pub const Error = error{
-    UnknownOpcode,
     /// Addressing modes outside the C28x indirect/direct set (C2xLP modes, or
     /// AMODE/PAGE0 set), or a register mode invalid for the operand size.
     UnsupportedAddressingMode,
@@ -413,7 +412,7 @@ pub const Cpu = struct {
     /// `cycles` minus `mem.elapsed` while a block runs.
     clock_delta: u64 = 0,
     /// The error that ended the last block, when it returned `.failed`.
-    block_error: Error = error.UnknownOpcode,
+    block_error: Error = error.IllegalInstruction,
 
     /// CPU in its reset state (register values from the C28x reference), about
     /// to execute from `entry`.
@@ -1063,12 +1062,13 @@ pub const Cpu = struct {
 
     /// The instruction at `pc`: a `.hook` one at a hooked address, an illegal
     /// instruction trap (ITRAP0 of the same size) for an extension the device
-    /// lacks.
+    /// lacks, a one-word ITRAP0 for an invalid encoding (as the device traps
+    /// invalid opcodes, the return address being the next word).
     fn decodeAt(self: *Cpu, pc: Address) Error!Instruction {
         const words = try self.mem.fetch(pc);
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
-        const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return error.UnknownOpcode;
+        const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return .{ .op = .itrap0 };
         if (instr.op.extension()) |ext| {
             if (!self.extensions.contains(ext)) return .{ .op = .itrap0, .size = instr.size };
         }

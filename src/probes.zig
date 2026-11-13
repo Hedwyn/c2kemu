@@ -26,7 +26,7 @@ pub const StopReason = enum(u3) {
     cycle_budget = 2,
     /// Execution reached the requested stop address.
     stop_address = 3,
-    /// Emulation error (unknown opcode, unmapped access).
+    /// Emulation error (illegal instruction without a vector, unmapped access).
     fault = 4,
     /// Emulated time limit reached.
     time_limit = 5,

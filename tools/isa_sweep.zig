@@ -176,12 +176,14 @@ pub fn main(init: std.process.Init) !void {
     const stage2: Stage = .{ .name = "second_word", .stride = 3, .w0s = two_word.items, .w1s = &sample_w1 };
     const enc2 = try runStage(arena, io, options, stage2);
 
-    // Stage 3: opcodes whose instruction depends on the second word, dense second words.
+    // Stage 3: opcodes whose instruction depends on the second word, or with reserved bits there (some second
+    // words rejected), dense second words. Compared with the zero second word of stage 1, as every sampled
+    // second word may be rejected.
     var varying: std.ArrayList(u16) = .empty;
     for (two_word.items, 0..) |w0, i| {
         const group = enc2[i * sample_w1.len ..][0..sample_w1.len];
-        const first = group[0];
-        for (group[1..]) |e| {
+        const first = enc1[w0];
+        for (group) |e| {
             if (e.size != first.size or !std.mem.eql(u8, mnemonicOf(e.text), mnemonicOf(first.text))) {
                 try varying.append(arena, w0);
                 break;
@@ -440,6 +442,8 @@ fn extensionOf(w0: u16, form: []const u8) Ext {
     const mnemonic = mnemonicOf(form);
     // VSTATUS holds CRCMSGFLIP on CRC-only units (VCRC), the rest of its bits on VCU2.
     if (std.mem.indexOf(u8, form, "CRC") != null or std.mem.indexOf(u8, form, "VSTATUS") != null) return .vcrc;
+    // `MOVL *(0:16bit),loc32` and `MOVL loc32,*(0:16bit)`, spelled VMOV32 by dis2000 with VCU support on.
+    if (w0 >> 8 == 0xBD or w0 >> 8 == 0xBF) return .c28x;
     if (mnemonic[0] == 'V' or std.mem.startsWith(u8, mnemonic, "A_V")) return .vcu;
     if (isOneOf(mnemonic, &tmu0_mnemonics)) return .tmu0;
     if (isOneOf(mnemonic, &tmu1_mnemonics)) return .tmu1;
@@ -461,22 +465,29 @@ fn hasOperand(form: []const u8, kind: []const u8) bool {
 
 fn writeReport(arena: Allocator, out: *Io.Writer, stages: []const Stage, encodings: []const []const Encoding) !void {
     var forms: std.StringArrayHashMapUnmanaged(Form) = .empty;
-    var accepted_invalid: [256]u32 = @splat(0);
+    // Encodings dis2000 rejects that decode as an instruction, per first word and decoded operation.
+    const InvalidKey = struct { w0: u16, op: decode.Op };
+    const InvalidStats = struct { count: u32, w1: u16 };
+    var accepted_invalid: std.AutoArrayHashMapUnmanaged(InvalidKey, InvalidStats) = .empty;
     var invalid_total: u32 = 0;
     var total: usize = 0;
     for (encodings) |stage_encodings| for (stage_encodings) |e| {
         total += 1;
         const decoded = decode.decode(e.w0, e.w1);
         if (isInvalid(e.text)) {
-            if (decoded != null) {
-                accepted_invalid[e.w0 >> 8] += 1;
+            if (decoded) |d| {
+                const stats = try accepted_invalid.getOrPutValue(arena, .{ .w0 = e.w0, .op = d.op }, .{ .count = 0, .w1 = e.w1 });
+                stats.value_ptr.count += 1;
                 invalid_total += 1;
             }
             continue;
         }
-        const form = try formOf(arena, e.text);
+        const text_form = try formOf(arena, e.text);
+        const ext = extensionOf(e.w0, text_form);
+        // Excluded forms kept apart from supported ones of the same spelling (dis2000's VMOV32).
+        const form = if (ext == .vcu) try std.mem.concat(arena, u8, &.{ text_form, " (VCU)" }) else text_form;
         const entry = try forms.getOrPut(arena, form);
-        if (!entry.found_existing) entry.value_ptr.* = .{ .ext = extensionOf(e.w0, form), .example = e };
+        if (!entry.found_existing) entry.value_ptr.* = .{ .ext = ext, .example = e };
         entry.value_ptr.total += 1;
         if (decoded) |d| {
             if (d.size == e.size and std.mem.eql(u8, d.op.mnemonic(), mnemonicOf(e.text))) entry.value_ptr.decoded += 1;
@@ -560,9 +571,9 @@ fn writeReport(arena: Allocator, out: *Io.Writer, stages: []const Stage, encodin
 
     try out.print("\n## Invalid encodings accepted by the decoder\n\n{d} encodings `dis2000` rejects decode as an instruction.\n\n", .{invalid_total});
     if (invalid_total > 0) {
-        try out.writeAll("| Opcode | Encodings |\n|---|---:|\n");
-        for (accepted_invalid, 0..) |count, hi| {
-            if (count > 0) try out.print("| `0x{x:0>2}xx` | {d} |\n", .{ hi, count });
+        try out.writeAll("| First word | Decoded as | Encodings | Example |\n|---|---|---:|---|\n");
+        for (accepted_invalid.keys(), accepted_invalid.values()) |key, stats| {
+            try out.print("| `{x:0>4}` | `{s}` | {d} | `{x:0>4} {x:0>4}` |\n", .{ key.w0, @tagName(key.op), stats.count, key.w0, stats.w1 });
         }
     }
 }
@@ -590,7 +601,9 @@ fn writeSemantic(arena: Allocator, out: *Io.Writer, forms: *const std.StringArra
             if (tested.contains(key)) {
                 ext_tested += 1;
             } else {
-                try missing.writer.print("- `{s}`\n", .{try escapeCell(arena, key)});
+                try missing.writer.print("- `{s}`: `{x:0>4} {x:0>4}` `{s}`\n", .{
+                    try escapeCell(arena, key), form.example.w0, form.example.w1, try escapeCell(arena, form.example.text),
+                });
             }
         }
         decoded_total += ext_decoded;
@@ -683,4 +696,5 @@ test "extensions" {
     try t.expectEqual(Ext.vcrc, extensionOf(0xE200, "VCRC32L_1 loc"));
     try t.expectEqual(Ext.vcrc, extensionOf(0xE200, "VMOV32 loc,VCRC"));
     try t.expectEqual(Ext.vcu, extensionOf(0xE200, "VCMPY VRn,VRn,VRn,VRn"));
+    try t.expectEqual(Ext.c28x, extensionOf(0xBD00, "VMOV32 loc,loc"));
 }

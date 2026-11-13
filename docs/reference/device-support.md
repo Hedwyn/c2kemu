@@ -11,6 +11,17 @@ device of its `preset`; default F28P65x):
 
 ## CPU
 
+Instruction set: every instruction form of the C28x CPU and of the extensions of each device (F28P65x: FPU32,
+FPU64, TMU type 0 and 1, IDIV, VCRC; F28004x: FPU32, TMU type 0, VCRC), checked against TI's disassembler over
+the whole encoding space (`zig build isa-sweep`). Invalid encodings (unassigned opcodes, reserved bits set) trap as
+illegal instructions, as on the device. Not supported:
+
+* VCU0 / VCU2 instructions: on none of the supported devices, they trap as illegal instructions.
+* C2xLP addressing (`AMODE` = 1): instructions with a memory operand stop the run (unsupported addressing mode).
+  The `*`, `*++`, `*0++`, `*,ARPn`, bit-reversed (`*BR0++`) and circular (`*AR6%++`) indirect modes stop the run
+  the same way.
+* C27x object mode (`OBJMODE` = 0): ignored, instructions always execute as in C28x object mode.
+
 | | Status |
 |---|---|
 | C28x instruction set | complete, C2xLP-compatible instructions included (`MAC`/`DMAC`/`QMACL`/`IMACL`/`XMAC` family, `XPREAD`/`XPWRITE`, `LOOPZ`/`LOOPNZ`, `XB`/`XCALL`/`XRETC`/`XBANZ`); `zig build isa-audit` reports the instructions of a firmware the emulator does not support. `IN`/`OUT`/`UOUT` stop the run: the I/O space only exists with an external memory interface (XINTF), absent from the supported devices. `ESTOP1` stops the run as `ESTOP0`; `RESET` (undocumented) resets the CPU registers and restarts from the entry point, devices untouched |

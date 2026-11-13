@@ -1946,20 +1946,21 @@ test "run stops at the first instruction boundary reaching the cycle budget, in 
     }
 }
 
-test "run follows code rewritten between slices and an unknown opcode stops it" {
-    // ADDB ACC,#1 twice, then an undecodable word.
+test "run follows code rewritten between slices and an invalid opcode stops it" {
+    // ADDB ACC,#1 twice, then an invalid opcode trapping through the boot ROM vector 19 (not emulated).
     var b = try Bench.init(&.{ 0x0901, 0x0901, 0xE5FF });
     defer b.deinit();
-    try t.expectError(error.UnknownOpcode, b.cpu.run(1000));
+    try t.expectError(error.IllegalInstruction, b.cpu.run(1000));
     try t.expectEqual(0x8002, b.cpu.pc);
     try t.expectEqual(2, b.cpu.acc);
-    try t.expectEqual(2, b.cpu.instructions);
+    // The failed trap is counted, as by `step`.
+    try t.expectEqual(3, b.cpu.instructions);
     // The block is decoded again after a rewrite.
     try b.mem.write16(code_base, 0x1901);
     b.cpu.pc = code_base;
-    try t.expectError(error.UnknownOpcode, b.cpu.run(2000));
+    try t.expectError(error.IllegalInstruction, b.cpu.run(2000));
     try t.expectEqual(2, b.cpu.acc);
-    try t.expectEqual(4, b.cpu.instructions);
+    try t.expectEqual(6, b.cpu.instructions);
 }
 
 test "SB 8bitOffset,COND" {
@@ -2020,10 +2021,20 @@ test "ESTOP0 reports a software breakpoint" {
     try t.expectEqual(4, b.cpu.cycles);
 }
 
-test "unknown opcode" {
-    var b = try Bench.init(&.{0xE5FF});
-    defer b.deinit();
-    try t.expectError(error.UnknownOpcode, b.cpu.step());
+test "invalid encodings trap as illegal instructions, return address after the first word" {
+    // Unassigned opcode; ABSF32 R0H,R0H with reserved second-word bits set; ADD ACC,loc << 16 with a reserved
+    // shift bit. ISR: IRET.
+    const cases = [_][2]u16{ .{ 0xE5FF, 0x7700 }, .{ 0xE695, 0x0040 }, .{ 0x5604, 0x1000 } };
+    for (cases) |words| {
+        var b = try Bench.init(&words);
+        defer b.deinit();
+        b.cpu.st1.vmap = false;
+        try b.wr(isr_base, 0x7602);
+        try b.wr32(2 * cpu_mod.illegal_vector, isr_base);
+        try stepTo(b, isr_base, 8);
+        try t.expectEqual(cpu_mod.illegal_vector, b.cpu.int_vector);
+        try stepTo(b, 0x8001, 8);
+    }
 }
 
 // FPU.

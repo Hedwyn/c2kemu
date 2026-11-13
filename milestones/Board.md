@@ -58,7 +58,7 @@ kanban-plugin: board
 - [ ] Interrupts: check on hardware the entry latency when the interrupt is taken during a multi-cycle instruction (modelled: 14 cycles charged at the instruction boundary), the DBGSTAT word saved by the context save (modelled: 0), `INTR INTx` / `TRAP #1-12` with the PIE enabled (modelled: PIE acknowledge of the group); `INTR EMUINT` not decoded #later
 - [ ] FPU: check on hardware the modelled special cases: invalid operations (inf - inf, 0 * inf: +inf), sign of underflowed results (+0), integer-to-float conversions following RNDF32, MAXF32/MINF32 result sanitised (NaN to inf, denormal to +0) when RaH is kept; dump `float_math` on both LaunchPads #later
 - [ ] FPU64: check on hardware the modelled cases: `ZERO` / `ZEROA` / `SWAPF` acting on the whole Ra (RaH and RaL), `SAVE` / `RESTORE` shadowing RaH only, `MOV32 RaH,RbL` / `RaL,RbH` without flags, `EINVF64` / `EISQRTF64` / `EINVF32` seeds (8 mantissa bits), `FRACF32` / `FRACF64` of integral values (+0), double division boundary cases (as `DIVF32`) and the register contents between `PREDIVF64` and `POSTDIVF64`, `I64TOF64` / `UI64TOF64` following RNDF64, RNDF64 = 0 results between the largest double and 2^1024 (modelled: infinity); dump `float_math` on the F28P65x LaunchPad #later
-- [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); other undecodable words stop the run as unknown opcodes, as they may be valid instructions not emulated yet #later
+- [ ] Illegal-instruction trap for the other hardware cases (invalid addressing modes, 32-bit `@SP` operand, AMODE = 1 with PAGE0 = 1); invalid encodings trap since [[M11.4.8 Decoder strictness and ISA statement]] #later
 - [ ] Low-power modes: STANDBY and HALT (LPMCR), wakeup by watchdog / GPIO (WAKEINT) #later
 - [ ] Interrupts: check on hardware the RB fields pushed by `PUSH RB` (RE taken as the low 7 bits of the address after the block) and the return address saved by ITRAP (modelled: the word after the illegal opcode) #later
 - [ ] Interrupts: check on hardware the modelled peripheral interrupt behaviours: MCANSS_EOI codes (1 = INT0, 2 = INT1), I2C ISRC re-interrupt while a lower-priority source is pending, one CPU timer interrupt per period with TIF left set, DCAN GLB_INT_FLG re-set after GLB_INT_CLR #later
@@ -66,9 +66,18 @@ kanban-plugin: board
 - [ ] C2xLP flow: check on hardware `XB pma,COND` not taken (SPRU430: PC(21:16) forced to 0x3F, modelled: falls through) and `MACF32 RaH,RbH,mem32,*XAR7++` with registers other than R7H,R3H (modelled: RbH/R(b-1)H then RaH/R(a-1)H) #later
 - [ ] TMU1 / IDIV: check on hardware the modelled cases: `IEXP2F32` = 2^-|x| and `LOG2F32` = log2(|x|) (from TI's `math.h` and DCL usage), flags (log2(0): -inf with LVF, `IEXP2F32` underflow: +0 with LUF), STF flags left by the `ABSI*` forms (ZI untouched), division by zero; dump `int_math` on the F28P65x LaunchPad #later
 - [ ] Device extensions: FPU64 (and VCU / VCRC) instructions still execute on F28004x; gate them through the device descriptor's `cpu_extensions` as TMU1 / IDIV are #later
+- [ ] ISA reference check of modelled cases the semantic table leaves out: `ABORTI` and DBGM, PM shift on `IMPYL P,XT,loc` / `IMPYXUL P,XT,loc`, V of `MAX` / `MIN AX,loc`, RE field of RB after `RPTB`, in [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] [[M12.7 Windows docs and release]] #M12
+- [ ] [[M12.6 Windows test and CI]] #M12
+- [ ] [[M12.5 CLI, files and tooling portability]] #M12
+- [ ] [[M12.4 CAN host backend on Windows]] #M12
+- [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
+- [ ] [[M12.2 Platform wake-up layer]] #M12
+- [ ] [[M12.1 Windows cross-compile baseline]] #M12
+- [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
 - [ ] [[M11.7 CMPSS and XBAR trips]] #M11
@@ -77,7 +86,6 @@ kanban-plugin: board
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.8 FSI and SPI controller stubs]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
-- [ ] [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M1.6 Hardware validation]] #M1
@@ -101,6 +109,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M11.4.8 Decoder strictness and ISA statement]] #M11
 - [x] [[M11.4.7 VCRC]] #M11
 - [x] [[M11.4.6 IDIV and TMU1]] #M11
 - [x] [[M11.4.5 FPU32 rest and FPU64]] #M11
