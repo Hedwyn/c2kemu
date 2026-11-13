@@ -27,6 +27,7 @@ pub const peripherals = @import("peripherals.zig");
 pub const coff = @import("coff.zig");
 pub const elf = @import("elf.zig");
 pub const dwarf_line = @import("debugger/dwarf/line.zig");
+pub const dwarf_info = @import("debugger/dwarf/info.zig");
 pub const ihex = @import("ihex.zig");
 pub const loader = @import("loader.zig");
 pub const flash_image = @import("flash_image.zig");

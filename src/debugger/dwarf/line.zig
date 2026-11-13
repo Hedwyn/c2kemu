@@ -141,29 +141,29 @@ fn rowLessThan(_: void, lhs: Row, rhs: Row) bool {
     return lhs.end_sequence and !rhs.end_sequence;
 }
 
-const Reader = struct {
+pub const Reader = struct {
     bytes: []const u8,
     pos: usize,
 
-    fn take(self: *Reader, len: usize) ParseError![]const u8 {
+    pub fn take(self: *Reader, len: usize) ParseError![]const u8 {
         if (len > self.bytes.len - self.pos) return error.Truncated;
         defer self.pos += len;
         return self.bytes[self.pos..][0..len];
     }
 
-    fn byte(self: *Reader) ParseError!u8 {
+    pub fn byte(self: *Reader) ParseError!u8 {
         return (try self.take(1))[0];
     }
 
-    fn u16le(self: *Reader) ParseError!u16 {
+    pub fn u16le(self: *Reader) ParseError!u16 {
         return std.mem.readInt(u16, (try self.take(2))[0..2], .little);
     }
 
-    fn u32le(self: *Reader) ParseError!u32 {
+    pub fn u32le(self: *Reader) ParseError!u32 {
         return std.mem.readInt(u32, (try self.take(4))[0..4], .little);
     }
 
-    fn uleb(self: *Reader) ParseError!u64 {
+    pub fn uleb(self: *Reader) ParseError!u64 {
         var result: u64 = 0;
         var shift: u32 = 0;
         while (true) {
@@ -174,7 +174,7 @@ const Reader = struct {
         }
     }
 
-    fn sleb(self: *Reader) ParseError!i64 {
+    pub fn sleb(self: *Reader) ParseError!i64 {
         var result: u64 = 0;
         var shift: u32 = 0;
         while (true) {
@@ -188,7 +188,7 @@ const Reader = struct {
         }
     }
 
-    fn cstring(self: *Reader) ParseError![]const u8 {
+    pub fn cstring(self: *Reader) ParseError![]const u8 {
         const rest = self.bytes[self.pos..];
         const len = std.mem.indexOfScalar(u8, rest, 0) orelse return error.Truncated;
         self.pos += len + 1;
