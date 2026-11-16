@@ -1,5 +1,5 @@
 //! Views of a stopped target, as DAP response bodies: CPU registers
-//! (`scopes`, `variables`, `setVariable`), memory (`readMemory`,
+//! (`variables`, `setVariable` on the `Registers` scope), memory (`readMemory`,
 //! `writeMemory`), disassembly (`disassemble`) and call stack with source
 //! positions (`stackTrace`).
 //!
@@ -49,6 +49,8 @@ pub const Group = enum(u32) {
     st0,
     st1,
     stf,
+    /// The `Registers` scope: the three groups above.
+    registers,
 
     pub fn of(reference: u32) ?Group {
         return std.enums.fromInt(Group, reference);
@@ -57,26 +59,26 @@ pub const Group = enum(u32) {
 
 pub const Scope = struct {
     name: []const u8,
-    presentationHint: []const u8 = "registers",
+    presentationHint: ?[]const u8 = null,
     variablesReference: u32,
     expensive: bool = false,
 };
 
-/// Scopes of the innermost frame. Outer frames have none yet: their
-/// registers are not recovered by the unwinder.
-pub const scopes = [_]Scope{
-    .{ .name = "Core registers", .variablesReference = @intFromEnum(Group.core) },
-    .{ .name = "Status registers", .variablesReference = @intFromEnum(Group.status) },
-    .{ .name = "FPU registers", .variablesReference = @intFromEnum(Group.fpu) },
-};
+/// Scope of the registers, innermost frame only: the unwinder does not
+/// recover the registers of outer frames.
+pub const registers_scope: Scope = .{ .name = "Registers", .presentationHint = "registers", .variablesReference = @intFromEnum(Group.registers) };
 
 pub const Variable = struct {
     name: []const u8,
     value: []const u8,
     type: ?[]const u8 = null,
     variablesReference: u32 = 0,
-    /// Pointer registers: the address they hold.
+    /// Pointers: the address they hold; objects in memory: their address.
     memoryReference: ?[]const u8 = null,
+    /// Expression that evaluates to this variable (watches).
+    evaluateName: ?[]const u8 = null,
+    /// Arrays: number of elements, which the client may ask for in pages.
+    indexedVariables: ?u32 = null,
 };
 
 const core_registers = [_]state.Register{
@@ -98,6 +100,11 @@ pub fn variables(arena: Allocator, cpu: *const Cpu, group: Group) Allocator.Erro
         .fpu => {
             for (fpu_registers) |reg| try list.append(arena, try registerVariable(arena, cpu, reg));
             try list.append(arena, .{ .name = "STF", .value = try hex(arena, state.get(cpu, .stf), 32), .variablesReference = @intFromEnum(Group.stf) });
+        },
+        .registers => {
+            try list.append(arena, .{ .name = "Core", .value = "", .variablesReference = @intFromEnum(Group.core) });
+            try list.append(arena, .{ .name = "Status", .value = "", .variablesReference = @intFromEnum(Group.status) });
+            try list.append(arena, .{ .name = "FPU", .value = "", .variablesReference = @intFromEnum(Group.fpu) });
         },
         .st0 => try appendFields(arena, &list, cpu.st0),
         .st1 => try appendFields(arena, &list, cpu.st1),
@@ -363,16 +370,22 @@ pub const StackTraceBody = struct {
     totalFrames: u32,
 };
 
+/// Frames of the stopped CPU, innermost first, from the call frame
+/// information when the program has some for PC; else PC alone.
+pub fn backtrace(arena: Allocator, cpu: *Cpu, program: *const Program) Allocator.Error![]const unwind.Frame {
+    const registers: unwind.Registers = .{ .pc = cpu.pc, .rpc = cpu.rpc, .sp = cpu.sp, .spa = cpu.st1.spa };
+    if (program.unwinder(cpu.pc, cpu.mem, readWord)) |unwinder| return unwinder.backtrace(arena, registers, max_frames);
+    const frames = try arena.alloc(unwind.Frame, 1);
+    frames[0] = .{ .pc = cpu.pc, .sp = cpu.sp, .function = null, .return_address = false, .interrupt_handler = false };
+    return frames;
+}
+
 /// Frames of the stopped CPU, innermost first (frame ids from 1), from the
 /// call frame information when the program has some for PC; else PC alone.
 /// Frames in code with line information carry their source position (of the
 /// call, for callers), with the editor path of `paths`.
 pub fn stackTrace(arena: Allocator, cpu: *Cpu, program: *const Program, paths: sources.PathMap, start: u32, levels: u32) Allocator.Error!StackTraceBody {
-    const registers: unwind.Registers = .{ .pc = cpu.pc, .rpc = cpu.rpc, .sp = cpu.sp, .spa = cpu.st1.spa };
-    const frames: []const unwind.Frame = if (program.unwinder(cpu.pc, cpu.mem, readWord)) |unwinder|
-        try unwinder.backtrace(arena, registers, max_frames)
-    else
-        &.{.{ .pc = cpu.pc, .sp = cpu.sp, .function = null, .return_address = false, .interrupt_handler = false }};
+    const frames = try backtrace(arena, cpu, program);
 
     const first = @min(start, frames.len);
     const last = if (levels == 0) frames.len else @min(frames.len, first + levels);
@@ -403,7 +416,8 @@ pub fn stackTrace(arena: Allocator, cpu: *Cpu, program: *const Program, paths: s
     return .{ .stackFrames = result, .totalFrames = @intCast(frames.len) };
 }
 
-fn readWord(context: *anyopaque, address: u32) ?u16 {
+/// Word reader of the unwinder, over a `Memory`.
+pub fn readWord(context: *anyopaque, address: u32) ?u16 {
     const mem: *Memory = @ptrCast(@alignCast(context));
     if (address >= memory.address_space_words) return null;
     return mem.peek16(@intCast(address)) catch null;

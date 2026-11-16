@@ -77,14 +77,23 @@ Supported debugging:
 * Breakpoint options (source, function and instruction breakpoints):
   conditions, hit conditions (`N` or `>= N`: from the Nth hit on, `> N`,
   `== N`, `< N`, `<= N`, `% N`: every Nth) and log points (source breakpoints;
-  `{expression}` is replaced by its value, the run does not stop). Conditions
-  and log point expressions are C integer expressions over numbers, integer
-  variables visible at the stop (locals and parameters, then globals) and
-  registers (`$acc`, `$xar4`, `$pc`). A condition that cannot be evaluated
-  stops the run, with a message.
-* Views: CPU registers (core, status flags, FPU) as variables, memory reads
-  and writes, disassembly in TI syntax, the call stack with source positions,
-  loaded sources and source contents (`source`).
+  `{expression}` is replaced by its value, the run does not stop). A
+  condition that cannot be evaluated stops the run, with a message.
+* Variables: each stack frame has `Locals` (parameters and locals) and
+  `Globals` scopes, the innermost one also `Registers` (core, status flags,
+  FPU). Structures, arrays and pointers expand; `setVariable` writes
+  variables, members, elements and registers, its value being an expression.
+  Variables held in registers are only known in the innermost frame.
+* Expressions (conditions, log points, watches, hovers, debug console): C
+  expressions over numbers (integer and floating-point), the variables
+  visible in the frame (locals and parameters, then globals), enumeration
+  constants and registers (`$acc`, `$xar4`, `$pc`). Member access (`.`,
+  `->`), indexing, `*`, `&`, casts to C types and typedefs
+  (`(uint16_t)x`, `(struct S *)0x9000`), and the C arithmetic, comparison,
+  bitwise and logical operators. Sizes and pointer arithmetic count 16-bit
+  words, as on the C28x.
+* Views: memory reads and writes, disassembly in TI syntax, the call stack
+  with source positions, loaded sources and source contents (`source`).
 
 Addresses are word addresses, as in TI's tools (`0x008000`). Memory and
 instruction references are an address, a symbol of the program (`main`,

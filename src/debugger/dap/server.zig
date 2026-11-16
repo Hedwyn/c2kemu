@@ -19,9 +19,10 @@
 //! (`stepping.zig`) or, with the `instruction` granularity, by instruction;
 //! source, function and instruction breakpoints (conditions, hit counts, log
 //! points), data breakpoints, exception breakpoints (illegal instruction, NMI,
-//! watchdog reset); registers as variables, memory, disassembly, the call
-//! stack with source positions and source paths mapped between the build and
-//! the editor (`views.zig`, `sources.zig`). Memory and instruction references
+//! watchdog reset); locals, globals and registers as variables, C
+//! expressions (`evaluate`), memory, disassembly, the call stack with source
+//! positions and source paths mapped between the build and the editor
+//! (`views.zig`, `variables.zig`, `sources.zig`). Memory and instruction references
 //! are word addresses or symbol names (`program.zig`).
 //!
 //! @date: 16.11.2026
@@ -33,6 +34,7 @@ const Io = std.Io;
 const json = std.json;
 const protocol = @import("protocol.zig");
 const views = @import("views.zig");
+const dap_variables = @import("variables.zig");
 const sources = @import("sources.zig");
 const control_mod = @import("../control.zig");
 const points = @import("../points.zig");
@@ -110,6 +112,8 @@ pub const Server = struct {
     session_arena: std.heap.ArenaAllocator,
     /// Line step under way (the CPU runs it, see `runCommand`).
     line_step: stepping.LineStep = undefined,
+    /// Variables references of the current stop (DAP thread).
+    handles: dap_variables.Handles,
 
     pub const Phase = enum {
         /// Before `initialize`.
@@ -127,7 +131,7 @@ pub const Server = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, mode: Mode) Server {
-        return .{ .gpa = gpa, .io = io, .reader = reader, .writer = writer, .mode = mode, .session_arena = .init(gpa) };
+        return .{ .gpa = gpa, .io = io, .reader = reader, .writer = writer, .mode = mode, .session_arena = .init(gpa), .handles = .init(gpa) };
     }
 
     pub fn deinit(self: *Server) void {
@@ -137,6 +141,7 @@ pub const Server = struct {
         self.installed.deinit(self.gpa);
         self.data_breakpoints.deinit(self.gpa);
         self.session_arena.deinit();
+        self.handles.deinit();
     }
 
     const max_hit_ids = 8;
@@ -285,6 +290,7 @@ pub const Server = struct {
             .scopes => self.scopes(request),
             .variables => self.variables(request),
             .setVariable => self.setVariable(request),
+            .evaluate => self.evaluate(request),
         }
         return true;
     }
@@ -318,6 +324,7 @@ pub const Server = struct {
         scopes,
         variables,
         setVariable,
+        evaluate,
     };
 
     fn phaseNow(self: *Server) Phase {
@@ -351,6 +358,7 @@ pub const Server = struct {
             .supportsWriteMemoryRequest = true,
             .supportsDisassembleRequest = true,
             .supportsSetVariable = true,
+            .supportsEvaluateForHovers = true,
             .supportsSteppingGranularity = true,
         });
     }
@@ -442,6 +450,7 @@ pub const Server = struct {
         if (stop_on_entry) {
             self.sendEvent("stopped", StoppedBody{ .reason = "entry" });
         } else {
+            self.handles.clear();
             _ = target.send(.resume_run);
         }
     }
@@ -580,6 +589,7 @@ pub const Server = struct {
         var job: Job = .{ .server = self, .program = target.program, .kind = kind };
         target.inspect(&job);
         if (kind == .resume_run) self.respond(request, .{ .allThreadsContinued = true }) else self.respond(request, null);
+        self.handles.clear();
         _ = target.control.send(job.command);
     }
 
@@ -862,28 +872,27 @@ pub const Server = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const program = self.program orelse return true;
-        var frame: expression.FrameNames = .{ .program = program, .cpu = control.cpu, .arena = arena };
-        const names = frame.names();
+        const frame: expression.Frame = .innermost(program, control.cpu, arena);
         self.hit_addr = pc;
         self.hit_len = 0;
         var stops = false;
         for (self.breakpoints.items) |*point| {
             if (std.mem.indexOfScalar(u32, point.addresses, pc) == null) continue;
             if (point.condition) |condition| {
-                const value = expression.evaluate(condition, names) catch |err| blk: {
+                const holds = expression.holds(&frame, condition) catch |err| blk: {
                     self.sendEvent("output", .{
                         .category = "console",
-                        .output = std.fmt.allocPrint(arena, "breakpoint {d}: condition `{s}`: {t}\n", .{ point.id, condition, err }) catch "",
+                        .output = std.fmt.allocPrint(arena, "breakpoint {d}: condition `{s}`: {s}\n", .{ point.id, condition, expression.errorText(err) }) catch "",
                     });
-                    break :blk 1;
+                    break :blk true;
                 };
-                if (value == 0) continue;
+                if (!holds) continue;
             }
             point.hits +|= 1;
             if (point.hit_condition) |hit_condition| if (!hit_condition.matches(point.hits)) continue;
             if (point.log_message) |message| {
                 var text: std.Io.Writer.Allocating = .init(arena);
-                expression.interpolate(&text.writer, message, names) catch {};
+                expression.interpolate(&text.writer, message, &frame) catch {};
                 text.writer.writeByte('\n') catch {};
                 self.sendEvent("output", .{ .category = "console", .output = text.written() });
                 continue;
@@ -1164,11 +1173,30 @@ pub const Server = struct {
     }
 
     fn scopes(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        const arguments = self.argumentsOf(request, struct { frameId: u32 }, arena_state.allocator()) orelse return;
-        const list: []const views.Scope = if (arguments.frameId == 1) &views.scopes else &.{};
-        self.respond(request, .{ .scopes = list });
+        const arena = arena_state.allocator();
+        const arguments = self.argumentsOf(request, struct { frameId: u32 }, arena) orelse return;
+        const Job = struct {
+            inspector: dap_variables.Inspector,
+            frame_id: u32,
+            list: ?[]const views.Scope = null,
+
+            fn run(job: *@This(), _: *Control) void {
+                job.list = job.inspector.scopes(job.frame_id) catch null;
+            }
+        };
+        var job: Job = .{ .inspector = self.inspectorOf(arena, target), .frame_id = arguments.frameId };
+        target.inspect(&job);
+        self.respond(request, .{ .scopes = job.list orelse return self.fail(request, "out of memory") });
+    }
+
+    /// Program variables of `target` (`variables.zig`), for jobs run with
+    /// exclusive access to it.
+    fn inspectorOf(self: *Server, arena: std.mem.Allocator, target: Target) dap_variables.Inspector {
+        return .{ .arena = arena, .handles = &self.handles, .program = target.program, .cpu = target.control.cpu };
     }
 
     fn variables(self: *Server, request: Request) void {
@@ -1177,21 +1205,48 @@ pub const Server = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const arguments = self.argumentsOf(request, struct { variablesReference: u32 }, arena) orelse return;
-        const group = views.Group.of(arguments.variablesReference) orelse return self.respond(request, .{ .variables = &[_]views.Variable{} });
+        const Arguments = struct { variablesReference: u32, start: u32 = 0, count: u32 = 0 };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        if (views.Group.of(arguments.variablesReference)) |group| {
+            const Job = struct {
+                arena: std.mem.Allocator,
+                group: views.Group,
+                list: ?[]const views.Variable = null,
+
+                fn run(job: *@This(), control: *Control) void {
+                    job.list = views.variables(job.arena, control.cpu, job.group) catch null;
+                }
+            };
+            var job: Job = .{ .arena = arena, .group = group };
+            target.inspect(&job);
+            return self.respond(request, .{ .variables = job.list orelse return self.fail(request, "out of memory") });
+        }
+        const entry = self.handles.get(arguments.variablesReference) orelse
+            return self.respond(request, .{ .variables = &[_]views.Variable{} });
         const Job = struct {
-            arena: std.mem.Allocator,
-            group: views.Group,
+            inspector: dap_variables.Inspector,
+            entry: dap_variables.Entry,
+            arguments: Arguments,
             list: ?[]const views.Variable = null,
 
-            fn run(job: *@This(), control: *Control) void {
-                job.list = views.variables(job.arena, control.cpu, job.group) catch null;
+            fn run(job: *@This(), _: *Control) void {
+                job.list = job.inspector.variables(job.entry, job.arguments.start, job.arguments.count) catch null;
             }
         };
-        var job: Job = .{ .arena = arena, .group = group };
+        var job: Job = .{ .inspector = self.inspectorOf(arena, target), .entry = entry, .arguments = arguments };
         target.inspect(&job);
         self.respond(request, .{ .variables = job.list orelse return self.fail(request, "out of memory") });
     }
+
+    /// `setVariable` and `evaluate` answer.
+    const ValueBody = struct {
+        value: ?[]const u8 = null,
+        result: ?[]const u8 = null,
+        type: ?[]const u8 = null,
+        variablesReference: u32 = 0,
+        memoryReference: ?[]const u8 = null,
+        indexedVariables: ?u32 = null,
+    };
 
     fn setVariable(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
@@ -1201,31 +1256,80 @@ pub const Server = struct {
         const arena = arena_state.allocator();
         const Arguments = struct { variablesReference: u32, name: []const u8, value: []const u8 };
         const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
-        const group = views.Group.of(arguments.variablesReference) orelse return self.fail(request, "not a register");
         if (!target.control.isStopped()) return self.fail(request, "the program is running");
-        const Job = struct {
-            arena: std.mem.Allocator,
-            group: views.Group,
-            arguments: Arguments,
-            result: views.SetError!views.Variable = error.NotWritable,
+        const variable = if (views.Group.of(arguments.variablesReference)) |group| blk: {
+            const Job = struct {
+                arena: std.mem.Allocator,
+                group: views.Group,
+                arguments: Arguments,
+                result: views.SetError!views.Variable = error.NotWritable,
 
-            fn run(job: *@This(), control: *Control) void {
-                job.result = views.setVariable(job.arena, control.cpu, job.group, job.arguments.name, job.arguments.value);
-            }
+                fn run(job: *@This(), control: *Control) void {
+                    job.result = views.setVariable(job.arena, control.cpu, job.group, job.arguments.name, job.arguments.value);
+                }
+            };
+            var job: Job = .{ .arena = arena, .group = group, .arguments = arguments };
+            target.inspect(&job);
+            break :blk job.result catch |err| return self.fail(request, switch (err) {
+                error.ReadOnly, error.NotWritable => "read-only",
+                error.OutOfRange => "value out of range",
+                error.InvalidValue => "invalid value",
+                error.OutOfMemory => "out of memory",
+            });
+        } else blk: {
+            const entry = self.handles.get(arguments.variablesReference) orelse return self.fail(request, "unknown variables reference");
+            const Job = struct {
+                inspector: dap_variables.Inspector,
+                entry: dap_variables.Entry,
+                arguments: Arguments,
+                result: dap_variables.Error!views.Variable = error.UnknownName,
+
+                fn run(job: *@This(), _: *Control) void {
+                    job.result = job.inspector.setVariable(job.entry, job.arguments.name, job.arguments.value);
+                }
+            };
+            var job: Job = .{ .inspector = self.inspectorOf(arena, target), .entry = entry, .arguments = arguments };
+            target.inspect(&job);
+            break :blk job.result catch |err| return self.fail(request, expression.errorText(err));
         };
-        var job: Job = .{ .arena = arena, .group = group, .arguments = arguments };
-        target.inspect(&job);
-        const variable = job.result catch |err| return self.fail(request, switch (err) {
-            error.ReadOnly, error.NotWritable => "read-only",
-            error.OutOfRange => "value out of range",
-            error.InvalidValue => "invalid value",
-            error.OutOfMemory => "out of memory",
-        });
-        self.respond(request, .{
+        self.respond(request, ValueBody{
             .value = variable.value,
             .type = variable.type,
             .variablesReference = variable.variablesReference,
             .memoryReference = variable.memoryReference,
+            .indexedVariables = variable.indexedVariables,
+        });
+    }
+
+    /// Watches, hovers and the debug console: one C expression, evaluated in
+    /// the frame asked for.
+    fn evaluate(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { expression: []const u8, frameId: ?u32 = null };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        if (!target.control.isStopped()) return self.fail(request, "the program is running");
+        const Job = struct {
+            inspector: dap_variables.Inspector,
+            arguments: Arguments,
+            result: dap_variables.Error!views.Variable = error.Unreadable,
+
+            fn run(job: *@This(), _: *Control) void {
+                job.result = job.inspector.evaluate(job.arguments.frameId, job.arguments.expression);
+            }
+        };
+        var job: Job = .{ .inspector = self.inspectorOf(arena, target), .arguments = arguments };
+        target.inspect(&job);
+        const variable = job.result catch |err| return self.fail(request, expression.errorText(err));
+        self.respond(request, ValueBody{
+            .result = variable.value,
+            .type = variable.type,
+            .variablesReference = variable.variablesReference,
+            .memoryReference = variable.memoryReference,
+            .indexedVariables = variable.indexedVariables,
         });
     }
 
@@ -1524,26 +1628,34 @@ const Client = struct {
     }
 };
 
-/// Test emulation thread: runs `led_blink` with a debugger for the
-/// `max_cycles` of the launch request.
+/// Programs the test emulation thread can launch.
+const test_programs = [_]struct { name: []const u8, elf: []const u8 }{
+    .{ .name = "led_blink.out", .elf = @embedFile("led_blink_elf") },
+    .{ .name = "int_math.out", .elf = @embedFile("int_math_elf") },
+};
+
+/// Test emulation thread: runs the program of the launch request (one of
+/// `test_programs`) with a debugger for its `max_cycles`.
 fn testEmulation(server: *Server) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const max_cycles = while (true) {
+    const max_cycles, const program_name, const elf_bytes = while (true) {
         const start = server.waitStart() orelse return;
         const Arguments = struct { program: []const u8, max_cycles: u64 };
         const arguments = start.request.parseArguments(Arguments, arena) catch {
             server.startFailed("invalid arguments");
             continue;
         };
-        if (!std.mem.eql(u8, arguments.program, "led_blink.out")) {
-            server.startFailed("led_blink.out: no such file");
+        const found = for (test_programs) |candidate| {
+            if (std.mem.eql(u8, arguments.program, candidate.name)) break candidate;
+        } else {
+            server.startFailed(std.fmt.allocPrint(arena, "{s}: no such file", .{arguments.program}) catch "no such file");
             continue;
-        }
-        break arguments.max_cycles;
+        };
+        break .{ arguments.max_cycles, found.name, found.elf };
     };
-    var image = try loader.Image.parse(arena, "led_blink.out", @embedFile("led_blink_elf"), null);
+    var image = try loader.Image.parse(arena, program_name, elf_bytes, null);
     var mem = try memory.Memory.init(arena, test_device.regions);
     var periph: peripherals.Peripherals = .{};
     try periph.attach(&mem, arena, &test_device.peripherals);
@@ -1624,7 +1736,7 @@ test "scripted client: launch an example, run it to the end, exited and terminat
     const bad_seq = try client.request("launch", .{ .program = "missing.out", .max_cycles = 1 });
     const bad = try client.response(bad_seq);
     try testing.expect(!bad.get("success").?.bool);
-    try testing.expectEqualStrings("led_blink.out: no such file", bad.get("message").?.string);
+    try testing.expectEqualStrings("missing.out: no such file", bad.get("message").?.string);
 
     const launch_seq = try client.request("launch", .{ .program = "led_blink.out", .max_cycles = 300_000 });
     try testing.expect((try client.response(launch_seq)).get("success").?.bool);
@@ -1713,8 +1825,14 @@ test "scripted client: instruction breakpoint, registers, memory, disassembly, s
 
     // Registers: PC on `main`.
     const scopes = try successBody(&client, try client.request("scopes", .{ .frameId = top.get("id").?.integer }));
-    const core_ref = scopes.get("scopes").?.array.items[0].object.get("variablesReference").?.integer;
-    const core = try successBody(&client, try client.request("variables", .{ .variablesReference = core_ref }));
+    const scope_list = scopes.get("scopes").?.array.items;
+    try testing.expectEqual(3, scope_list.len);
+    const registers = scope_list[2].object;
+    try testing.expectEqualStrings("Registers", registers.get("name").?.string);
+    const groups = try successBody(&client, try client.request("variables", .{ .variablesReference = registers.get("variablesReference").?.integer }));
+    const core_group = groups.get("variables").?.array.items[0].object;
+    try testing.expectEqualStrings("Core", core_group.get("name").?.string);
+    const core = try successBody(&client, try client.request("variables", .{ .variablesReference = core_group.get("variablesReference").?.integer }));
     const pc = for (core.get("variables").?.array.items) |item| {
         if (std.mem.eql(u8, item.object.get("name").?.string, "PC")) break item.object;
     } else return error.TestUnexpectedResult;
@@ -1892,6 +2010,115 @@ test "scripted client: source breakpoints, conditions and log points, line steps
     top = try topFrame(&client);
     try testing.expect(!std.mem.eql(u8, before, top.get("instructionPointerReference").?.string));
     try testing.expectEqual(29, top.get("line").?.integer);
+
+    const disconnect_seq = try client.request("disconnect", null);
+    _ = try client.event("exited");
+    _ = try client.event("terminated");
+    _ = try successBody(&client, disconnect_seq);
+    try session.finish();
+}
+
+/// Variable `name` of a `variables` answer.
+fn variableNamed(client: *Client, reference: i64, name: []const u8) !json.ObjectMap {
+    const body = try successBody(client, try client.request("variables", .{ .variablesReference = reference }));
+    for (body.get("variables").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("name").?.string, name)) return item.object;
+    }
+    std.debug.print("no variable {s}\n", .{name});
+    return error.TestUnexpectedResult;
+}
+
+/// `variablesReference` of scope `name` of frame `frame_id`.
+fn scopeNamed(client: *Client, frame_id: i64, name: []const u8) !i64 {
+    const body = try successBody(client, try client.request("scopes", .{ .frameId = frame_id }));
+    for (body.get("scopes").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("name").?.string, name)) return item.object.get("variablesReference").?.integer;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// `result` of an `evaluate` request in the innermost frame.
+fn evaluateText(client: *Client, text: []const u8, context: []const u8) ![]const u8 {
+    const body = try successBody(client, try client.request("evaluate", .{ .expression = text, .frameId = 1, .context = context }));
+    return body.get("result").?.string;
+}
+
+test "scripted client: locals, globals, struct members, watches, setVariable" {
+    var session: Session = undefined;
+    session.emulation_result = {};
+    const port = try session.start();
+    var client: Client = undefined;
+    try client.connect(port);
+    defer client.deinit();
+
+    const capabilities = try successBody(&client, try client.request("initialize", .{ .adapterID = "c2kemu" }));
+    try testing.expect(capabilities.get("supportsSetVariable").?.bool);
+    try testing.expect(capabilities.get("supportsEvaluateForHovers").?.bool);
+    _ = try successBody(&client, try client.request("launch", .{ .program = "int_math.out", .max_cycles = 200_000_000 }));
+    _ = try client.event("initialized");
+    // `SysCtl_setClock(config)`, called by `Board_init` in `main` once
+    // `int_results.done` is 0xFFFFFFFF; then `SysCtl_delay` once the results
+    // are ready (`int_results.done == 1`).
+    _ = try successBody(&client, try client.request("setFunctionBreakpoints", .{
+        .breakpoints = .{ .{ .name = "SysCtl_setClock" }, .{ .name = "SysCtl_delay", .condition = "int_results.done == 1" } },
+    }));
+    _ = try successBody(&client, try client.request("configurationDone", null));
+    _ = try client.event("stopped");
+
+    // At entry the parameter is in ACC; one line further, spilled to the stack.
+    const config = try evaluateText(&client, "config", "watch");
+    try testing.expectEqualStrings(try evaluateText(&client, "$acc", "repl"), config);
+    try testing.expectEqualStrings("4294967295", try evaluateText(&client, "int_results.done", "watch"));
+    var top = try stepAndLocate(&client, "next");
+    try testing.expectEqualStrings("SysCtl_setClock", top.get("name").?.string);
+    const locals = try scopeNamed(&client, top.get("id").?.integer, "Locals");
+    const local_config = try variableNamed(&client, locals, "config");
+    try testing.expectEqualStrings(config, local_config.get("value").?.string);
+    try testing.expectEqualStrings("uint32_t", local_config.get("type").?.string);
+    try testing.expectEqualStrings("config", local_config.get("evaluateName").?.string);
+    // The caller's frame has its own scopes, without registers.
+    const trace = try successBody(&client, try client.request("stackTrace", .{ .threadId = 1 }));
+    const caller_id = trace.get("stackFrames").?.array.items[1].object.get("id").?.integer;
+    const caller_scopes = try successBody(&client, try client.request("scopes", .{ .frameId = caller_id }));
+    try testing.expectEqual(2, caller_scopes.get("scopes").?.array.items.len);
+
+    // Second stop, results ready: the watch reads the new value.
+    _ = try successBody(&client, try client.request("setFunctionBreakpoints", .{
+        .breakpoints = .{.{ .name = "SysCtl_delay", .condition = "int_results.done == 1" }},
+    }));
+    _ = try successBody(&client, try client.request("continue", .{ .threadId = 1 }));
+    try testing.expectEqualStrings("function breakpoint", (try client.event("stopped")).get("body").?.object.get("reason").?.string);
+    try testing.expectEqualStrings("1", try evaluateText(&client, "int_results.done", "watch"));
+    // Slots 1 and 2: `in_x[2] * 100`, `in_x[1] * in_u`.
+    try testing.expectEqualStrings("300100", try evaluateText(&client, "int_results.value[1]", "hover"));
+    try testing.expectEqualStrings("1", try evaluateText(&client, "int_results.value[2] == (uint32_t)(in_x[1] * (long)in_u)", "repl"));
+
+    // Globals: an array and a structure, expanded.
+    const globals = try scopeNamed(&client, 1, "Globals");
+    const in_x = try variableNamed(&client, globals, "in_x");
+    try testing.expectEqualStrings("{120, -45, 3001, -32768, 77, 9}", in_x.get("value").?.string);
+    try testing.expectEqualStrings("-45", (try variableNamed(&client, in_x.get("variablesReference").?.integer, "[1]")).get("value").?.string);
+    const results = try variableNamed(&client, globals, "int_results");
+    const results_ref = results.get("variablesReference").?.integer;
+    const done = try variableNamed(&client, results_ref, "done");
+    try testing.expectEqualStrings("1", done.get("value").?.string);
+    try testing.expectEqualStrings("int_results.done", done.get("evaluateName").?.string);
+    const value_member = try variableNamed(&client, results_ref, "value");
+    try testing.expectEqualStrings("300100", (try variableNamed(&client, value_member.get("variablesReference").?.integer, "[1]")).get("value").?.string);
+
+    // setVariable writes the target: a global, a structure member.
+    const set_in_u = try successBody(&client, try client.request("setVariable", .{ .variablesReference = globals, .name = "in_u", .value = "0x1234" }));
+    try testing.expectEqualStrings("4660", set_in_u.get("value").?.string);
+    _ = try successBody(&client, try client.request("setVariable", .{ .variablesReference = results_ref, .name = "checksum", .value = "in_u + 1" }));
+    try testing.expectEqualStrings("4661", try evaluateText(&client, "int_results.checksum", "watch"));
+    const address = try evaluateText(&client, "&int_results.checksum", "repl");
+    const memory_body = try successBody(&client, try client.request("readMemory", .{ .memoryReference = address, .count = 4 }));
+    var words: [4]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&words, memory_body.get("data").?.string);
+    try testing.expectEqual(4661, std.mem.readInt(u32, &words, .little));
+    const failed = try client.response(try client.request("evaluate", .{ .expression = "no_such_name", .frameId = 1 }));
+    try testing.expect(!failed.get("success").?.bool);
+    try testing.expectEqualStrings("unknown name", failed.get("message").?.string);
 
     const disconnect_seq = try client.request("disconnect", null);
     _ = try client.event("exited");

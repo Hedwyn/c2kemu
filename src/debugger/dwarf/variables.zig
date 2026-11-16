@@ -280,6 +280,39 @@ pub const Program = struct {
         return null;
     }
 
+    /// Value of the enumerator named `name`, from any enumeration.
+    pub fn findEnumerator(self: Program, name: []const u8) ?i64 {
+        for (self.dies) |die| {
+            if (die.tag != tag_enumerator) continue;
+            const candidate = die.name orelse continue;
+            if (std.mem.eql(u8, candidate, name)) return die.const_value;
+        }
+        return null;
+    }
+
+    pub const TypeKind = enum { named, structure, union_type, enumeration };
+
+    /// Type named `name`: a base type or typedef (`named`), or the tag of a
+    /// struct, union or enum. Complete definitions are preferred to
+    /// declarations.
+    pub fn findType(self: Program, kind: TypeKind, name: []const u8) ?u32 {
+        var declared: ?u32 = null;
+        for (self.dies, 0..) |die, index| {
+            const matches = switch (kind) {
+                .named => die.tag == tag_base_type or die.tag == tag_typedef,
+                .structure => die.tag == tag_structure_type or die.tag == tag_class_type,
+                .union_type => die.tag == tag_union_type,
+                .enumeration => die.tag == tag_enumeration_type,
+            };
+            if (!matches) continue;
+            const candidate = die.name orelse continue;
+            if (!std.mem.eql(u8, candidate, name)) continue;
+            if (!die.declaration) return @intCast(index);
+            declared = declared orelse @intCast(index);
+        }
+        return declared;
+    }
+
     /// Function DIE whose code range contains `pc`.
     pub fn functionDieAt(self: Program, pc: u32) ?u32 {
         for (self.dies, 0..) |die, index| {
@@ -463,6 +496,44 @@ pub const Program = struct {
             }
         }
         return null;
+    }
+
+    /// What a type is, for expression evaluation.
+    pub const Class = enum { void, signed, unsigned, boolean, float, pointer, structure, array, enumeration, function, unknown };
+
+    pub fn classOf(self: Program, type_die: ?u32) Class {
+        const index = self.stripped(type_die) orelse return .void;
+        const die = self.dies[index];
+        return switch (die.tag) {
+            tag_base_type => switch (die.encoding) {
+                ate_boolean => .boolean,
+                ate_float => .float,
+                ate_signed, ate_signed_char => .signed,
+                ate_unsigned, ate_unsigned_char => .unsigned,
+                else => .unknown,
+            },
+            tag_pointer_type => .pointer,
+            tag_structure_type, tag_class_type, tag_union_type => .structure,
+            tag_array_type => .array,
+            tag_enumeration_type => .enumeration,
+            tag_subroutine_type => .function,
+            tag_unspecified => .void,
+            else => .unknown,
+        };
+    }
+
+    /// Type pointed to by a pointer type, or element type of an array type
+    /// (null for `void`).
+    pub fn targetOf(self: Program, type_die: ?u32) ?u32 {
+        const index = self.stripped(type_die) orelse return null;
+        return self.typeOf(index);
+    }
+
+    /// Number of dimensions of an array type.
+    pub fn dimensions(self: Program, type_die: ?u32) usize {
+        const index = self.stripped(type_die) orelse return 0;
+        if (self.dies[index].tag != tag_array_type) return 0;
+        return self.dimensionTotal(index);
     }
 
     /// Number of elements of dimension `dim` of an array type, null when unknown.

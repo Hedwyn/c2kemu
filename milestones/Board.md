@@ -12,6 +12,7 @@ kanban-plugin: board
 - [ ] DAP: `disconnect` with `terminateDebuggee: false` after `attach` (detach and let the run go on); every disconnect ends the run for now #M13 #later
 - [ ] DAP: `continued` event when the run resumes without a client request (none exists yet) #M13 #later
 - [ ] DAP: conditions and hit counts on data breakpoints (ignored), registers of outer stack frames (only the innermost frame has scopes) #M13 #later
+- [ ] DAP expressions: assignment operators in the debug console (`x = 3`), `setExpression`, `sizeof`, decay of multi-dimensional arrays (only `a[i][j]` works) #M13 #later
 - [ ] DAP: DWARF register numbers of the TI compiler beyond ACC (0), SP (20) and RPC (26): variables held in other registers are unreadable in conditions and log points (and in [[M13.10 DAP variables and expressions]]) #M13
 - [ ] CLI: the real-time report (drift, real-time load) is printed in `fast` mode too, without `--can` #later
 
@@ -80,7 +81,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M13.11 Neovim integration and docs]] #M13
-- [ ] [[M13.10 DAP variables and expressions]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
@@ -120,6 +120,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M13.10 DAP variables and expressions]] #M13
 **Complete**
 
 - [x] [[M13.9 DAP source-level debugging]] #M13
