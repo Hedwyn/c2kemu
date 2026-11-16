@@ -205,15 +205,15 @@ const at_decl_line = 0x3b;
 
 const form_addr = 0x01;
 
-const Attribute = struct { name: u64, form: u64 };
+pub const Attribute = struct { name: u64, form: u64 };
 
-const Abbrev = struct {
+pub const Abbrev = struct {
     tag: u64,
     has_children: bool,
     attributes: []const Attribute,
 };
 
-const AbbrevTable = std.AutoHashMapUnmanaged(u64, Abbrev);
+pub const AbbrevTable = std.AutoHashMapUnmanaged(u64, Abbrev);
 
 const Value = union(enum) {
     number: u64,
@@ -221,7 +221,7 @@ const Value = union(enum) {
     other,
 };
 
-fn parseAbbrevs(arena: std.mem.Allocator, section: []const u8, offset: u64) ParseError!AbbrevTable {
+pub fn parseAbbrevs(arena: std.mem.Allocator, section: []const u8, offset: u64) ParseError!AbbrevTable {
     if (offset > section.len) return error.BadReference;
     var reader: Reader = .{ .bytes = section, .pos = @intCast(offset) };
     var table: AbbrevTable = .empty;

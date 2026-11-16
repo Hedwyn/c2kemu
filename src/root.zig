@@ -29,6 +29,7 @@ pub const elf = @import("elf.zig");
 pub const dwarf_line = @import("debugger/dwarf/line.zig");
 pub const dwarf_info = @import("debugger/dwarf/info.zig");
 pub const dwarf_cfi = @import("debugger/dwarf/cfi.zig");
+pub const dwarf_variables = @import("debugger/dwarf/variables.zig");
 pub const unwind = @import("debugger/unwind.zig");
 pub const ihex = @import("ihex.zig");
 pub const loader = @import("loader.zig");
