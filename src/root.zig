@@ -34,6 +34,7 @@ pub const unwind = @import("debugger/unwind.zig");
 pub const debug_points = @import("debugger/points.zig");
 pub const debug_control = @import("debugger/control.zig");
 pub const debug_state = @import("debugger/state.zig");
+pub const dap = @import("debugger/dap/root.zig");
 pub const ihex = @import("ihex.zig");
 pub const loader = @import("loader.zig");
 pub const flash_image = @import("flash_image.zig");

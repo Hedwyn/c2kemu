@@ -2,10 +2,12 @@
 
 ```
 c2kemu <program> [options]
+c2kemu --dap <stdio|port> [<program>] [options]
 ```
 
 `<program>`: C28x executable (`.out`, ELF or COFF) or Intel hex image
-(`hex2000 --romwidth=16 --memwidth=16 -i`).
+(`hex2000 --romwidth=16 --memwidth=16 -i`). Left out with `--dap` when the
+debugger launches the program.
 
 `c2kemu --help` prints the same list, with short option names.
 
@@ -43,6 +45,19 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | `--real_time_resolution` | duration | `100us` | `lazy`, `accurate`: emulated time between host interface polls (and pacing points in `accurate`) |
 | `--real_time_cpu` | CPU number, `none` | CPU the emulator starts on | `lazy`, `accurate`: CPU the emulation thread is pinned to |
 
+## Debugger
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--dap` | `stdio`, TCP port | none | serves a debugger over the Debug Adapter Protocol, on stdin / stdout or on `127.0.0.1:<port>` (one client). The run waits at its entry point until the debugger is configured (`configurationDone`); its text output goes to the debugger. Not combined with `--stop_at` nor `--vcd_mark` |
+
+Without a program on the command line, the debugger starts the run with a
+`launch` request whose arguments are the options above under the same names
+(`max_cycles`, `board`, `can`, ...), plus `program`, `load` and `export` (lists
+of strings for the last two), `cwd` (directory relative paths are taken from)
+and `stop_on_entry`. With a program, the run is configured by the command line
+and the debugger sends `attach` instead.
+
 ## Output
 
 | Option | Value | Default | Description |
@@ -56,7 +71,8 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | `--vcd_mark` | symbols | none | adds a `marker.<symbol>` signal pulsing when execution reaches each symbol |
 | `--flush_ms` | integer | 50 | wall-clock time between writes of exports streamed to stdout or a named pipe |
 
-With an export to stdout (`-`), the emulator's text output goes to stderr.
+With an export to stdout (`-`) or `--dap stdio`, the emulator's text output
+goes to stderr.
 
 ## Output format
 

@@ -9,6 +9,9 @@ kanban-plugin: board
 - [ ] [[M13.5 COFF debug information]] #M13 #later
 - [ ] Host CAN frames received while the debugger holds the CPU stopped: kernel timestamps map before the resume point, so they are delivered at once and reported late; decide drop vs deliver-without-lag #M13
 - [ ] Step with interrupts masked (debugger option, as CCS "step over interrupts") #M13 #later
+- [ ] DAP: `disconnect` with `terminateDebuggee: false` after `attach` (detach and let the run go on); every disconnect ends the run for now #M13 #later
+- [ ] DAP: `continued` event when the run resumes without a client request (none exists yet) #M13 #later
+- [ ] CLI: the real-time report (drift, real-time load) is printed in `fast` mode too, without `--can` #later
 
 - [ ] Flash wait states, prefetch and cache timing #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
@@ -78,7 +81,6 @@ kanban-plugin: board
 - [ ] [[M13.10 DAP variables and expressions]] #M13
 - [ ] [[M13.9 DAP source-level debugging]] #M13
 - [ ] [[M13.8 DAP instruction-level debugging]] #M13
-- [ ] [[M13.7 DAP transport and session]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
@@ -120,6 +122,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M13.7 DAP transport and session]] #M13
 - [x] [[M13.6 Debug run control]] #M13
 - [x] [[M13.2 Symbols and function lookup]] #M13
 - [x] [[M13.3 Call frame information and unwinder]] #M13

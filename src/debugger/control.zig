@@ -29,6 +29,8 @@ const Address = memory.Address;
 
 /// Why the CPU stopped.
 pub const Stop = union(enum) {
+    /// Start of the run: held until the front end is configured.
+    entry,
     /// Halt request (`requestHalt`).
     pause,
     /// End of a `Command.step`.
@@ -567,7 +569,7 @@ test "run_to over a call stops in the calling frame" {
 }
 
 test "halt request from another thread stops between slices; exclusive access while running" {
-    var b = try Bench.init(&.{ 0x6F00 }); // SB $,UNC: endless loop.
+    var b = try Bench.init(&.{0x6F00}); // SB $,UNC: endless loop.
     defer b.deinit();
     const Emulation = struct {
         fn run(control: *Control) !void {

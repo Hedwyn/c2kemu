@@ -18,7 +18,9 @@
 //! bus traffic can be printed as a transaction log (`--log_bus`); bus activity
 //! signals are exported along with the other signals. CAN modules (MCAN,
 //! DCAN) can be bridged to host CAN interfaces (`--can MCANA:vcan0`); the run
-//! is then paced to real time.
+//! is then paced to real time. A debugger can drive the run over the Debug
+//! Adapter Protocol (`--dap`): it then launches the program itself, or
+//! attaches to the run of the command line.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -54,7 +56,7 @@ const default_paced_slice_ps: u64 = 100_000_000;
 const default_vcd_signals = [_][]const u8{ "gpio.*", "marker.*" };
 
 const Args = struct {
-    program: []const u8,
+    program: ?[]const u8 = null,
 };
 
 const Options = struct {
@@ -78,10 +80,11 @@ const Options = struct {
     real_time_mode: ?emu.pacing.Mode = null,
     real_time_resolution: ?[]const u8 = null,
     real_time_cpu: ?[]const u8 = null,
+    dap: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
-    .{ .name = "program", .help = "C28x executable (.out, ELF or COFF) or Intel hex image (hex2000 --romwidth=16 --memwidth=16) to load and run" },
+    .{ .name = "program", .help = "C28x executable (.out, ELF or COFF) or Intel hex image (hex2000 --romwidth=16 --memwidth=16) to load and run; with --dap, left out when the debugger launches the program" },
 };
 
 const opt_doc = [_]easycli.OptionInfo{
@@ -105,6 +108,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
+    .{ .name = "dap", .help = "Serves a debugger (Debug Adapter Protocol) on stdio or on a local TCP port (e.g. 4711); the run waits at its entry point until the debugger is configured. Without a program, the debugger launches one (launch request, options under their command-line names); with a program, it attaches to it. Not combined with --stop_at nor --vcd_mark" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -126,77 +130,142 @@ pub fn main(init: std.process.Init) !void {
     }
     const export_specs = try exportSpecs(arena, argv);
     // Text output, the option parser's included, moves to stderr when an export
-    // streams to stdout.
+    // streams to stdout, or when stdout carries a debugger's messages.
     var exports_to_stdout = false;
     for (export_specs) |spec| exports_to_stdout = exports_to_stdout or spec.target == .stdout;
+    const stdout_taken = exports_to_stdout or dapOnStdio(argv);
     // Streaming (no positional writes): lag warnings come from another writer
     // on the same file, which would otherwise overwrite them.
     var out_buffer: [4096]u8 = undefined;
-    var out_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &out_buffer);
+    var out_file_writer: Io.File.Writer = .initStreaming(if (stdout_taken) .stderr() else .stdout(), io, &out_buffer);
     const out = &out_file_writer.interface;
 
     var arg_it = try init.minimal.args.iterateAllocator(arena);
-    const parsed = try Parser.runStandaloneWithOptions(io, &arg_it, if (exports_to_stdout) out else null);
+    const parsed = try Parser.runStandaloneWithOptions(io, &arg_it, if (stdout_taken) out else null);
     try out.flush();
     const params = parsed orelse return;
-    const max_time_ps = if (params.options.max_time) |text| emu.timebase.parseDuration(text) catch {
-        try out.print("invalid --max_time {s}: expected a number with a unit, s, ms, us or ns (e.g. 10s)\n", .{text});
-        try out.flush();
-        return;
-    } else null;
-    const boot: emu.loader.Boot = if (params.options.boot) |text| emu.loader.Boot.parse(text) orelse {
-        try out.print("invalid --boot {s}: expected auto, flash, app or an address (e.g. 0x88000)\n", .{text});
-        try out.flush();
-        return;
-    } else .auto;
-    const paced_slice_ps: u64 = if (params.options.real_time_resolution) |text| emu.timebase.parseDuration(text) catch 0 else default_paced_slice_ps;
-    if (paced_slice_ps == 0) {
-        try out.print("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)\n", .{params.options.real_time_resolution.?});
+    const config: Config = .{
+        .options = params.options,
+        .image_paths = if (params.args.program) |program| try imagePaths(arena, program, argv) else &.{},
+        .export_specs = export_specs,
+    };
+    if (params.options.dap) |text| return serveDebugger(io, arena, out, text, config);
+    if (params.args.program == null) {
+        try out.print("missing program (or --dap, for a debugger to launch one)\n", .{});
         try out.flush();
         return;
     }
-    const max_cycles: ?u64 = if (params.options.max_cycles) |count|
+    // Lag warnings are written by the I/O thread: own writer, so that it does not
+    // share `out` with the emulation thread. One write per warning.
+    var lag_buffer: [512]u8 = undefined;
+    var lag_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
+    var failure: Failure = .{};
+    var session: Session = .{ .out = out, .lag_out = &lag_file_writer.interface, .failure = &failure };
+    runSession(io, arena, config, &session) catch |err| switch (err) {
+        error.SetupFailed => {
+            try out.print("{s}\n", .{failure.message()});
+            try out.flush();
+        },
+        else => return err,
+    };
+}
+
+/// What to run: from the command line, or from a debugger's `launch` request.
+const Config = struct {
+    options: Options,
+    /// The program, then the other images (`--load`), in order.
+    image_paths: []const []const u8,
+    export_specs: []const emu.data_backends.Spec,
+};
+
+/// Why a run could not be set up, for the user.
+const Failure = struct {
+    buffer: [1024]u8 = undefined,
+    len: usize = 0,
+
+    fn fail(self: *Failure, comptime fmt: []const u8, args: anytype) error{SetupFailed} {
+        var w: Io.Writer = .fixed(&self.buffer);
+        w.print(fmt, args) catch {};
+        self.len = w.end;
+        return error.SetupFailed;
+    }
+
+    fn message(self: *const Failure) []const u8 {
+        return self.buffer[0..self.len];
+    }
+};
+
+/// Where a run reports to.
+const Session = struct {
+    /// Text output.
+    out: *Io.Writer,
+    /// Lag warnings, written by the host I/O thread.
+    lag_out: *Io.Writer,
+    failure: *Failure,
+    /// Set when a debugger drives the run.
+    dap: ?*emu.dap.Server = null,
+    /// Standard output carries the debugger's messages.
+    stdout_taken: bool = false,
+    /// The debugger was told the run started (`Server.started`).
+    started: bool = false,
+};
+
+/// Loads the images of `config` into the emulated device and runs them.
+/// Setup problems for the user return `error.SetupFailed`, explained in
+/// `session.failure`.
+fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Session) !void {
+    const options = config.options;
+    const out = session.out;
+    const failure = session.failure;
+    const export_specs = config.export_specs;
+    const max_time_ps = if (options.max_time) |text| emu.timebase.parseDuration(text) catch
+        return failure.fail("invalid --max_time {s}: expected a number with a unit, s, ms, us or ns (e.g. 10s)", .{text}) else null;
+    const boot: emu.loader.Boot = if (options.boot) |text| emu.loader.Boot.parse(text) orelse
+        return failure.fail("invalid --boot {s}: expected auto, flash, app or an address (e.g. 0x88000)", .{text}) else .auto;
+    const paced_slice_ps: u64 = if (options.real_time_resolution) |text| emu.timebase.parseDuration(text) catch 0 else default_paced_slice_ps;
+    if (paced_slice_ps == 0) {
+        return failure.fail("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)", .{options.real_time_resolution.?});
+    }
+    if (session.dap != null) {
+        if (options.stop_at != null) return failure.fail("--stop_at is not available with a debugger (set a breakpoint instead)", .{});
+        if (options.vcd_mark != null) return failure.fail("--vcd_mark is not available with a debugger", .{});
+        if (session.stdout_taken) for (export_specs) |spec| {
+            if (spec.target == .stdout) return failure.fail("exports cannot stream to stdout with --dap stdio: it carries the debugger's messages", .{});
+        };
+    }
+    const max_cycles: ?u64 = if (options.max_cycles) |count|
         (if (count == 0) null else count)
-    else if (max_time_ps == null and params.options.can == null) default_max_cycles else null;
-    const vcd_signals = if (params.options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
-    const mark_names = if (params.options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
+    else if (max_time_ps == null and options.can == null) default_max_cycles else null;
+    const vcd_signals = if (options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
+    const mark_names = if (options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
     var diag: emu.board.Diagnostic = .{};
     const plugins = emu.board.plugins.toModels(arena, plugin_registry.descriptors, emu.board.models.native, &diag) catch |err| switch (err) {
-        error.InvalidInput => {
-            try out.print("{f}\n", .{diag});
-            try out.flush();
-            return;
-        },
+        error.InvalidInput => return failure.fail("{f}", .{diag}),
         else => return err,
     };
     var board: ?*emu.board.Board = null;
     defer if (board) |b| b.destroy();
-    if (params.options.board) |path| {
-        const source = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+    if (options.board) |path| {
+        const source = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err|
+            return failure.fail("board file {s}: {t}", .{ path, err });
         const models: emu.board.models.Registry = .{ .native = emu.board.models.native, .plugins = plugins };
         board = emu.board.Board.load(arena, source, models, &diag) catch |err| switch (err) {
-            error.InvalidInput => {
-                try out.print("board file {s}: {f}\n", .{ path, diag });
-                try out.flush();
-                return;
-            },
+            error.InvalidInput => return failure.fail("board file {s}: {f}", .{ path, diag }),
             else => return err,
         };
     }
 
     // The program, then each `--load`, in order.
-    const image_paths = try imagePaths(arena, params.args.program, argv);
+    const image_paths = config.image_paths;
     const images = try arena.alloc(emu.loader.Image, image_paths.len);
     for (images, image_paths) |*image, path| {
-        const bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20));
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20)) catch |err|
+            return failure.fail("{s}: {t}", .{ path, err });
         var hex_diag: emu.ihex.Diagnostic = .{};
         image.* = emu.loader.Image.parse(arena, path, bytes, &hex_diag) catch |err| {
-            try out.print("{s}: not a C28x executable nor an Intel hex image ({t}", .{ path, err });
-            if (hex_diag.line != 0) try out.print(", line {d}", .{hex_diag.line});
-            try out.print(")\n", .{});
-            try out.flush();
-            return;
+            if (hex_diag.line != 0) return failure.fail("{s}: not a C28x executable nor an Intel hex image ({t}, line {d})", .{ path, err, hex_diag.line });
+            return failure.fail("{s}: not a C28x executable nor an Intel hex image ({t})", .{ path, err });
         };
     }
     // Symbols (--stop_at, --vcd_mark, hooked functions) come from the first executable (ELF, COFF).
@@ -214,69 +283,57 @@ pub fn main(init: std.process.Init) !void {
     }
     var bridges: std.ArrayList(*CanBridge) = .empty;
     defer for (bridges.items) |bridge| bridge.socket.close();
-    if (params.options.can) |text| {
+    if (options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(io, out, arena, &periph, spec, params.options.real_time_mode != .fast) catch |err| {
-                try out.print("--can {s}: ", .{spec});
-                switch (err) {
-                    error.UnknownModule => {
-                        const set = &device.peripherals;
-                        if (set.mcan.len != 0 and set.dcan.len != 0) {
-                            try out.print("unknown module (CAN modules: {f}, {f})\n", .{ emu.device.InstanceList{ .instances = set.mcan }, emu.device.InstanceList{ .instances = set.dcan } });
-                        } else {
-                            try out.print("unknown module (CAN modules: {f})\n", .{emu.device.InstanceList{ .instances = if (set.mcan.len != 0) set.mcan else set.dcan }});
-                        }
-                    },
-                    else => try out.print("{s}\n", .{switch (err) {
-                        error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
-                        error.ModuleInUse => "module already bridged",
-                        error.InterfaceNotFound => "no such interface",
-                        error.InterfaceDown => "interface down (ip link set <interface> up)",
-                        else => @errorName(err),
-                    }}),
-                }
-                try out.flush();
-                return;
+            const bridge = openCanBridge(io, out, arena, &periph, spec, options.real_time_mode != .fast) catch |err| switch (err) {
+                error.UnknownModule => {
+                    const set = &device.peripherals;
+                    if (set.mcan.len != 0 and set.dcan.len != 0) {
+                        return failure.fail("--can {s}: unknown module (CAN modules: {f}, {f})", .{ spec, emu.device.InstanceList{ .instances = set.mcan }, emu.device.InstanceList{ .instances = set.dcan } });
+                    }
+                    return failure.fail("--can {s}: unknown module (CAN modules: {f})", .{ spec, emu.device.InstanceList{ .instances = if (set.mcan.len != 0) set.mcan else set.dcan } });
+                },
+                else => return failure.fail("--can {s}: {s}", .{ spec, switch (err) {
+                    error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
+                    error.ModuleInUse => "module already bridged",
+                    error.InterfaceNotFound => "no such interface",
+                    error.InterfaceDown => "interface down (ip link set <interface> up)",
+                    else => @errorName(err),
+                } }),
             };
             try bridges.append(arena, bridge);
         }
     }
-    const real_time_mode: emu.pacing.Mode = params.options.real_time_mode orelse
+    const real_time_mode: emu.pacing.Mode = options.real_time_mode orelse
         if (bridges.items.len != 0) .accurate else .fast;
     switch (real_time_mode) {
         .fast => if (bridges.items.len != 0) try out.print("warning: real-time mode fast with --can: the emulator and the host run on unrelated clocks\n", .{}),
         .lazy => {},
-        .accurate => if (params.options.real_time_mode == null) try out.print("real-time mode: accurate (host CAN interface attached)\n", .{}),
+        .accurate => if (options.real_time_mode == null) try out.print("real-time mode: accurate (host CAN interface attached)\n", .{}),
     }
     // Paced runs: the emulation thread stays on one core (see `affinity.zig`).
     var placement: ?emu.affinity.Placement = null;
     if (real_time_mode != .fast) {
-        const text = params.options.real_time_cpu;
+        const text = options.real_time_cpu;
         const pinned = text == null or !std.mem.eql(u8, text.?, "none");
         const cpu = if (text) |t| std.fmt.parseInt(usize, t, 10) catch null else emu.affinity.currentCpu();
         if (pinned) placement = if (cpu) |c| emu.affinity.plan(c) catch null else null;
         if (pinned and placement == null) {
-            try out.print("invalid --real_time_cpu {s}: expected a CPU this process may run on, or none\n", .{text orelse "(default)"});
-            try out.flush();
-            return;
+            return failure.fail("invalid --real_time_cpu {s}: expected a CPU this process may run on, or none", .{text orelse "(default)"});
         }
         if (placement) |p| {
             try emu.affinity.pinCurrentThread(&emu.affinity.single(p.emulation_cpu));
             try out.print("real time: emulation thread on CPU {d}\n", .{p.emulation_cpu});
         }
     }
-    if (params.options.flash_image) |path| {
+    if (options.flash_image) |path| {
         if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20))) |bytes| {
-            emu.flash_image.restore(&mem, bytes) catch |err| {
-                try out.print("--flash_image {s}: {s}\n", .{ path, switch (err) {
-                    error.NotFlashImage => "not a flash image file",
-                    error.Truncated => "truncated",
-                    error.NotFlash => "content outside flash and OTP",
-                } });
-                try out.flush();
-                return;
-            };
+            emu.flash_image.restore(&mem, bytes) catch |err| return failure.fail("--flash_image {s}: {s}", .{ path, switch (err) {
+                error.NotFlashImage => "not a flash image file",
+                error.Truncated => "truncated",
+                error.NotFlash => "content outside flash and OTP",
+            } });
         } else |err| switch (err) {
             error.FileNotFound => try out.print("flash image {s}: new file, saved at the end of the run\n\n", .{path}),
             else => return err,
@@ -284,11 +341,7 @@ pub fn main(init: std.process.Init) !void {
     }
     for (images) |*image| try image.load(&mem);
     const entry = images[0].entryPoint(boot, device.flash_entry) catch |err| switch (err) {
-        error.NoEntryPoint => {
-            try out.print("{s}: no entry point (Intel hex without start address), use --boot flash or --boot <address>\n", .{images[0].name});
-            try out.flush();
-            return;
-        },
+        error.NoEntryPoint => return failure.fail("{s}: no entry point (Intel hex without start address), use --boot flash or --boot <address>", .{images[0].name}),
         else => return err,
     };
 
@@ -328,26 +381,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var stop_at: ?emu.memory.Address = null;
-    if (params.options.stop_at) |name| {
-        const symbol = elf.findSymbol(name) orelse {
-            try out.print("\nno symbol named {s}, not running\n", .{name});
-            try out.flush();
-            return;
-        };
+    if (options.stop_at) |name| {
+        const symbol = elf.findSymbol(name) orelse return failure.fail("\nno symbol named {s}, not running", .{name});
         stop_at = @intCast(symbol.value);
     }
     const marks = try arena.alloc(emu.probes.Marker, mark_names.len);
     for (marks, mark_names) |*mark, name| {
-        const symbol = elf.findSymbol(name) orelse {
-            try out.print("\nno symbol named {s}, not running\n", .{name});
-            try out.flush();
-            return;
-        };
+        const symbol = elf.findSymbol(name) orelse return failure.fail("\nno symbol named {s}, not running", .{name});
         mark.* = .{ .name = name, .address = @intCast(symbol.value) };
     }
 
     if (board) |b| try out.print("\nboard: {s}, crystal {d} Hz, {d} participants, {d} scheduled resets\n", .{
-        params.options.board.?,
+        options.board.?,
         b.xtal_hz,
         b.participant_count,
         b.resets.len,
@@ -366,7 +411,7 @@ pub fn main(init: std.process.Init) !void {
 
     const LogTap = emu.vbus.i2c_taps.LogTap;
     var bus_logs: std.ArrayList(*LogTap) = .empty;
-    if (params.options.log_bus) |text| {
+    if (options.log_bus) |text| {
         const patterns = try emu.data_backends.parsePatterns(arena, text);
         if (board) |b| for (b.i2c_buses) |*bus| {
             const selected = for (patterns) |pattern| {
@@ -423,7 +468,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(run_out, bus.signals.items, &log_buffer);
-    const log_pins = params.options.log_pins;
+    const log_pins = options.log_pins;
     if (log_pins) try bus.subscribe(arena, pin_log.registration(&.{"gpio.*"}));
 
     var date_buffer: [32]u8 = undefined;
@@ -432,7 +477,7 @@ pub fn main(init: std.process.Init) !void {
         .signals = bus.signals.items,
         .vcd_signals = vcd_signals,
         .date = formatDate(io, &date_buffer),
-        .flush_ms = params.options.flush_ms,
+        .flush_ms = options.flush_ms,
         .spool_thread = if (paced) &spool_thread else null,
     };
     const backends = try arena.alloc(emu.data_backends.Backend, export_specs.len);
@@ -444,6 +489,11 @@ pub fn main(init: std.process.Init) !void {
         try bus.subscribe(arena, backends[backend_count - 1].registration());
     }
     try bus.begin(arena);
+
+    // Debugger: owns the stops of the run.
+    var control: emu.debug_control.Control = .init(std.heap.smp_allocator, io, &cpu);
+    defer control.deinit();
+    if (session.dap != null) try control.attach();
 
     var resets: emu.board.ResetSchedule = if (board) |b| b.resetSchedule() else .{ .stimuli = &.{} };
     var pacer: emu.pacing.Pacer = undefined;
@@ -464,12 +514,9 @@ pub fn main(init: std.process.Init) !void {
         .pacer = if (real_time_mode != .fast) &pacer else null,
         .real_time_mode = real_time_mode,
         .paced_slice_ps = paced_slice_ps,
+        .control = if (session.dap != null) &control else null,
     };
-    // Lag warnings are written by the I/O thread: own writer, so that it does not
-    // share `out` with the emulation thread. One write per warning.
-    var lag_buffer: [512]u8 = undefined;
-    var lag_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
-    for (bridges.items) |bridge| bridge.lag_log.out = &lag_file_writer.interface;
+    for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
     if (real_time_mode != .fast) for (bridges.items) |bridge| {
         bridge.node.timing = .{
             .pacer = &pacer,
@@ -496,6 +543,16 @@ pub fn main(init: std.process.Init) !void {
     if (bridges.items.len != 0) try host_io.start();
     // What is buffered goes out first.
     try out.flush();
+    // The debugger is told the run is over once its output is written.
+    var exit_code: u32 = 1;
+    defer if (session.dap) |server| {
+        control.exit();
+        server.ended(exit_code);
+    };
+    if (session.dap) |server| {
+        server.started(&control);
+        session.started = true;
+    }
     if (paced) try spool_thread.start();
     const reason = run.slices(.{ .cycles = max_cycles, .time_ps = max_time_ps, .stop_at = stop_at }) catch |err| {
         // Keeps what was traced up to the error.
@@ -504,8 +561,8 @@ pub fn main(init: std.process.Init) !void {
         spool_thread.stop();
         run_state.stop(.fault);
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
-        try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
-        if (hook_table.failure) |failure| try out.print("hook {s} failed: {t}\n", .{ failure.hook, failure.err });
+        try saveFlashImage(io, arena, out, &mem, options.flash_image);
+        if (hook_table.failure) |hook_failure| try out.print("hook {s} failed: {t}\n", .{ hook_failure.hook, hook_failure.err });
         if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
         if (mem.fetch(cpu.pc)) |words| {
             try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
@@ -525,7 +582,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
     try out.print(" ({t})\n", .{reason});
-    if (params.options.stats) {
+    if (options.stats) {
         const wall_s = @as(f64, @floatFromInt(@max(wall_ns, 1))) / 1e9;
         const emulated_s = @as(f64, @floatFromInt(time.nowPs())) / 1e12;
         try out.print("{d} instructions in {d:.3} s: {d:.1} MIPS, {d:.2}x real time\n", .{
@@ -558,13 +615,117 @@ pub fn main(init: std.process.Init) !void {
     }
     if (periph.reset_controller.reset_count != 0) try out.print("{d} device resets (cpu.reset)\n", .{periph.reset_controller.reset_count});
     if (board) |b| b.persist() catch |err| try out.print("board: saving participant state failed ({t})\n", .{err});
-    try saveFlashImage(io, arena, out, &mem, params.options.flash_image);
+    try saveFlashImage(io, arena, out, &mem, options.flash_image);
     if (flash_api) |api| switch (api) {
         .f28p65x_v3 => |model| if (model.fsm.ignored_commands != 0) try out.print("{d} flash commands ignored, flash semaphore not held by CPU1\n", .{model.fsm.ignored_commands}),
         .f28004x_f021 => |model| if (model.busy_commands != 0) try out.print("{d} flash commands issued while the flash state machine was busy, ignored\n", .{model.busy_commands}),
     };
     if (mem.ignored_writes != 0) try out.print("{d} CPU writes to flash/OTP/ROM ignored (memory.ignored_writes)\n", .{mem.ignored_writes});
     try out.flush();
+    exit_code = 0;
+}
+
+/// `--dap`: serves one debugger session on the emulation thread's behalf.
+/// Without a program on the command line, the debugger's `launch` request
+/// names it (`launchConfig`); with one, the debugger attaches to the run of
+/// the command line. The run's text output goes to the debugger.
+fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, spec_text: []const u8, cli: Config) !void {
+    const dap = emu.dap;
+    const spec = dap.transport.Spec.parse(spec_text) orelse {
+        try out.print("invalid --dap {s}: expected stdio or a TCP port\n", .{spec_text});
+        try out.flush();
+        return;
+    };
+    var connection: dap.transport.Connection = undefined;
+    switch (spec) {
+        .stdio => connection.initStdio(io),
+        .tcp => |port| {
+            var listener = dap.transport.Listener.open(io, port) catch |err| {
+                try out.print("--dap {d}: {t}\n", .{ port, err });
+                try out.flush();
+                return;
+            };
+            defer listener.close(io);
+            try out.print("debugger: waiting on 127.0.0.1:{d}\n", .{listener.port()});
+            try out.flush();
+            connection.initTcp(io, try listener.accept(io));
+        },
+    }
+    defer connection.close(io);
+    const gpa = std.heap.smp_allocator;
+    var server: dap.Server = .init(gpa, io, connection.reader(), connection.writer(), if (cli.image_paths.len != 0) .attach else .launch);
+    defer server.deinit();
+    const dap_thread = try std.Thread.spawn(.{}, dap.Server.serve, .{&server});
+    defer dap_thread.join();
+
+    var output_buffer: [4096]u8 = undefined;
+    var output: dap.Server.OutputWriter = .init(&server, "stdout", &output_buffer);
+    var lag_buffer: [512]u8 = undefined;
+    var lag_output: dap.Server.OutputWriter = .init(&server, "stderr", &lag_buffer);
+    while (server.waitStart()) |start| {
+        var failure: Failure = .{};
+        const config = switch (server.mode) {
+            .attach => cli,
+            .launch => launchConfig(io, arena, start.request, &failure) catch |err| {
+                server.startFailed(startError(err, &failure));
+                continue;
+            },
+        };
+        var session: Session = .{
+            .out = &output.interface,
+            .lag_out = &lag_output.interface,
+            .failure = &failure,
+            .dap = &server,
+            .stdout_taken = spec == .stdio,
+        };
+        runSession(io, arena, config, &session) catch |err| {
+            // Errors of the run itself were reported as output.
+            if (!session.started) server.startFailed(startError(err, &failure));
+        };
+    }
+}
+
+/// Message for a debugger whose run could not start.
+fn startError(err: anyerror, failure: *const Failure) []const u8 {
+    if (err != error.SetupFailed) return @errorName(err);
+    return std.mem.trim(u8, failure.message(), "\n");
+}
+
+/// `launch` request arguments: the command line's options under their names
+/// (`max_cycles`, `board`, `can`, ...), and these.
+const LaunchArgs = struct {
+    program: []const u8,
+    /// Other images, as `--load`.
+    load: []const []const u8 = &.{},
+    /// As `--export`.
+    @"export": []const []const u8 = &.{},
+    /// Directory relative paths are resolved from.
+    cwd: ?[]const u8 = null,
+};
+
+fn launchConfig(io: Io, arena: std.mem.Allocator, request: emu.dap.protocol.Request, failure: *Failure) !Config {
+    const args = request.parseArguments(LaunchArgs, arena) catch |err|
+        return failure.fail("invalid launch arguments ({t}), program expected", .{err});
+    // Options: the same object without the arguments above, whose types
+    // differ from the command line's.
+    var object = try request.arguments.?.object.clone(arena);
+    for ([_][]const u8{ "program", "load", "export", "cwd" }) |name| _ = object.swapRemove(name);
+    var options = std.json.parseFromValueLeaky(Options, arena, .{ .object = object }, .{ .ignore_unknown_fields = true }) catch |err|
+        return failure.fail("invalid launch arguments ({t})", .{err});
+    options.dap = null;
+    options.list_plugins = false;
+    if (args.cwd) |path| {
+        const dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| return failure.fail("cwd {s}: {t}", .{ path, err });
+        std.process.setCurrentDir(io, dir) catch |err| return failure.fail("cwd {s}: {t}", .{ path, err });
+    }
+    const image_paths = try arena.alloc([]const u8, 1 + args.load.len);
+    image_paths[0] = args.program;
+    @memcpy(image_paths[1..], args.load);
+    var specs: std.ArrayList(emu.data_backends.Spec) = .empty;
+    for (args.@"export") |text| try specs.append(arena, emu.data_backends.Spec.parse(text) catch |err|
+        return failure.fail("invalid export {s} ({t})", .{ text, err }));
+    if (options.vcd) |path| try specs.append(arena, .{ .kind = .vcd, .target = .parse(path) });
+    return .{ .options = options, .image_paths = image_paths, .export_specs = specs.items };
 }
 
 /// Flash API front-end of the device (`device.FlashApi`).
@@ -617,6 +778,8 @@ const Run = struct {
     fn slices(self: Run, limits: Limits) !emu.probes.StopReason {
         const cpu = self.cpu;
         var fd_warned = false;
+        // A debugger first sets its breakpoints.
+        if (self.control) |control| if (!try self.debugStop(control, .entry)) return .interrupted;
         const reason: emu.probes.StopReason = while (true) {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
@@ -802,6 +965,15 @@ fn listPlugins(io: Io) !void {
         }
     }
     try out.flush();
+}
+
+/// `--dap stdio` on the command line (scanned before the option parser, which
+/// writes to stdout otherwise).
+fn dapOnStdio(argv: []const [:0]const u8) bool {
+    for (argv[1..], 1..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--dap") and i + 1 < argv.len and std.mem.eql(u8, argv[i + 1], "stdio")) return true;
+    }
+    return false;
 }
 
 /// Image files of the command line: the program, then every `--load`, in
