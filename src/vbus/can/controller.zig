@@ -352,6 +352,20 @@ pub const Controller = struct {
         return self.regs.read(local, width);
     }
 
+    /// `read` without its side effects: PSR and ECR fields cleared by a read
+    /// are left as they are. Other reads have none (TSCV and TOCV only refresh
+    /// the stored copy of a value computed from time).
+    pub fn peek(self: *Controller, offset: mmio.Offset, width: mmio.Width) u32 {
+        if (offset >= core_offset and offset < ecc_offset) {
+            const local = (offset - core_offset) >> 1;
+            switch (local & ~@as(mmio.Offset, 1)) {
+                Regs.offsetOf("PSR"), Regs.offsetOf("ECR") => return self.regs.read(local, width),
+                else => {},
+            }
+        }
+        return self.read(offset, width);
+    }
+
     /// Counters are computed from elapsed time; everything else only changes at
     /// the times `cyclesUntilChange` reports. PSR and ECR reads clear fields
     /// without rescheduling anything.

@@ -599,6 +599,9 @@ const Run = struct {
     real_time_mode: emu.pacing.Mode,
     /// Slice length of runs following the wall clock, in emulated time.
     paced_slice_ps: u64,
+    /// Set when a debugger is attached: the CPU stops and resumes at its
+    /// request. Not combined with markers or a stop address.
+    control: ?*emu.debug_control.Control = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -618,6 +621,9 @@ const Run = struct {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
             if (interrupt_requested.load(.monotonic)) break .interrupted;
+            if (self.control) |control| if (control.betweenSlices()) |stop| {
+                if (!try self.debugStop(control, stop)) break .interrupted;
+            };
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
             var slice_end = cpu.cycles +| slice_cycles;
@@ -641,7 +647,12 @@ const Run = struct {
                     try self.out.print("can {s}: FD frames are not forwarded to {s}\n", .{ bridge.bus.name, bridge.interface });
                 }
             }
-            const event = if (self.markers) |markers|
+            const event: emu.cpu.Event = if (self.control) |control| blk: {
+                if (try control.runSlice(slice_end)) |stop| {
+                    if (!try self.debugStop(control, stop)) break .interrupted;
+                }
+                break :blk .none;
+            } else if (self.markers) |markers|
                 try markers.run(cpu, slice_end, limits.stop_at)
             else if (limits.stop_at) |target|
                 try cpu.runUntil(target, slice_end)
@@ -655,6 +666,19 @@ const Run = struct {
         };
         if (self.bus.firstError()) |err| return err;
         return reason;
+    }
+
+    /// Waits while the debugger keeps the CPU stopped. False when the
+    /// debugger ends the run.
+    fn debugStop(self: Run, control: *emu.debug_control.Control, stop: emu.debug_control.Stop) !bool {
+        // Trace output up to the stop is visible while stopped.
+        if (self.pin_log) |log| try log.flush();
+        for (self.bus_logs) |log| try log.flush();
+        try self.flushBackends();
+        if (!try control.waitResume(stop)) return false;
+        // The wall time spent stopped is not caught up.
+        if (self.pacer) |pacer| pacer.reanchor(self.time.nowPs());
+        return true;
     }
 
     fn flushBackends(self: Run) !void {

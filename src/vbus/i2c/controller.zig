@@ -209,6 +209,21 @@ pub const Controller = struct {
         }
     }
 
+    /// `read` without its side effects: DRR shows the value a read would
+    /// return (the FIFO head, when the FIFO holds data), ISRC the pending
+    /// source.
+    pub fn peek(self: *const Controller, offset: mmio.Offset, width: mmio.Width) u32 {
+        if (width == .w32) return self.peek(offset, .w16) | self.peek(offset + 1, .w16) << 16;
+        switch (offset) {
+            Regs.offsetOf("DRR") => {
+                if (self.fifoEnabled() and self.rx_fifo.len != 0) return self.rx_fifo.items[self.rx_fifo.head];
+                return self.regs.get("DRR");
+            },
+            Regs.offsetOf("ISRC") => return self.pendingSource(),
+            else => return self.regs.read(offset, .w16),
+        }
+    }
+
     /// Only DRR and ISRC reads change the device state; status registers
     /// change when a step ends, at the times `cyclesUntilChange` reports.
     pub fn readNeedsSync(offset: mmio.Offset) bool {

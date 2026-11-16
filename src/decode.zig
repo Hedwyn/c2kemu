@@ -60,6 +60,9 @@ pub const NormStep = enum(u3) {
 pub const Op = enum {
     /// Not an instruction: a hooked function entry, `Instruction.imm` is the hook index.
     hook,
+    /// Not an instruction: a debugger breakpoint, in place of the instruction at
+    /// its address.
+    breakpoint,
     // ACC (32-bit) arithmetic and moves.
     add_acc_imm16_shift, // ADD ACC,#16bit<<#0..15
     addb_acc_imm8, // ADDB ACC,#8bit
@@ -618,6 +621,7 @@ pub const Op = enum {
     pub fn mnemonic(op: Op) []const u8 {
         return switch (op) {
             .hook => "HOOK",
+            .breakpoint => "BREAKPOINT",
             .add_acc_imm16_shift, .add_ax_loc16, .add_loc16_imm16s, .add_loc16_ax => "ADD",
             .addb_acc_imm8, .addb_ax_imm8s, .addb_xarn_imm7, .addb_sp_imm7 => "ADDB",
             .subb_acc_imm8, .subb_xarn_imm7, .subb_sp_imm7 => "SUBB",

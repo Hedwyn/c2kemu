@@ -36,6 +36,7 @@
 const std = @import("std");
 const mmio = @import("mmio.zig");
 const trace = @import("trace.zig");
+const points = @import("debugger/points.zig");
 
 /// 22-bit word address.
 pub const Address = u22;
@@ -121,11 +122,20 @@ pub const Mapping = struct {
 };
 
 /// `page_access` bits.
+/// Data reads skip the slow path.
 const plain_read: u8 = 1;
 const plain_write: u8 = 2;
 /// The page holds decoded code: writes go through the slow path, which bumps
 /// the page generation.
 const code_page: u8 = 4;
+/// Instruction fetches skip the slow path, and code decoded from the page can
+/// be cached. Kept apart from `plain_read` so that watching data on a page
+/// leaves its code fast.
+const plain_fetch: u8 = 8;
+/// A debugger watchpoint covers reads (`watch_read`) or writes (`watch_write`)
+/// of the page: those accesses take the slow path, which checks the watches.
+const watch_read: u8 = 16;
+const watch_write: u8 = 32;
 
 comptime {
     std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
@@ -134,6 +144,75 @@ comptime {
 const no_device: u8 = 0xFF;
 /// Several devices share the page: lookups scan the whole device list.
 const multi_device: u8 = 0xFE;
+
+/// Stands in for a device covered by a watchpoint: CPU accesses are checked
+/// against the watches, then forwarded to the device.
+const WatchedDevice = struct {
+    mem: *Memory,
+    /// Index of the device's mapping.
+    index: usize,
+    inner: mmio.Device,
+
+    fn of(ctx: *anyopaque) *WatchedDevice {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn check(self: *WatchedDevice, offset: mmio.Offset, width: mmio.Width, access: points.Access) void {
+        const start = self.mem.devices.items[self.index].start;
+        self.mem.checkWatches(@intCast(start + offset), width.words(), access);
+    }
+
+    fn read(ctx: *anyopaque, offset: mmio.Offset, width: mmio.Width) u32 {
+        const self = of(ctx);
+        self.check(offset, width, .read);
+        return self.inner.vtable.read(self.inner.ctx, offset, width);
+    }
+
+    fn write(ctx: *anyopaque, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        const self = of(ctx);
+        self.check(offset, width, .write);
+        self.inner.vtable.write(self.inner.ctx, offset, value, width);
+    }
+
+    fn readUnsynced(ctx: *anyopaque, offset: mmio.Offset, width: mmio.Width) ?u32 {
+        const self = of(ctx);
+        // When null, the read goes on through `read`, which checks.
+        const value = self.inner.vtable.read_unsynced(self.inner.ctx, offset, width) orelse return null;
+        self.check(offset, width, .read);
+        return value;
+    }
+
+    fn peek(ctx: *anyopaque, offset: mmio.Offset, width: mmio.Width) u32 {
+        const self = of(ctx);
+        return self.inner.vtable.peek(self.inner.ctx, offset, width);
+    }
+
+    fn tick(ctx: *anyopaque, cycles: u64) void {
+        const self = of(ctx);
+        if (self.inner.vtable.tick) |f| f(self.inner.ctx, cycles);
+    }
+
+    fn cyclesUntilChange(ctx: *anyopaque) u64 {
+        const self = of(ctx);
+        const f = self.inner.vtable.cycles_until_change orelse return std.math.maxInt(u64);
+        return f(self.inner.ctx);
+    }
+
+    fn reset(ctx: *anyopaque, kind: mmio.ResetKind) void {
+        const self = of(ctx);
+        if (self.inner.vtable.reset) |f| f(self.inner.ctx, kind);
+    }
+
+    const vtable: mmio.Device.VTable = .{
+        .read = read,
+        .write = write,
+        .tick = tick,
+        .cycles_until_change = cyclesUntilChange,
+        .read_unsynced = readUnsynced,
+        .peek = peek,
+        .reset = reset,
+    };
+};
 
 pub const Memory = struct {
     regions: []const Region,
@@ -144,8 +223,9 @@ pub const Memory = struct {
     /// Device index for each page, `no_device` or `multi_device`.
     page_device: *[page_count]u8,
     /// Fast-path permissions of each page (`plain_read`, `plain_write`,
-    /// `code_page`): mapped, no device and, for writes, CPU-writable and not
-    /// holding decoded code.
+    /// `plain_fetch`, `code_page`, `watch_read`, `watch_write`): mapped, no
+    /// device, not watched and, for writes, CPU-writable and not holding
+    /// decoded code.
     page_access: *[page_count]u8,
     /// Bumped whenever the words of a page holding decoded code change.
     page_gen: *[page_count]u32,
@@ -169,6 +249,17 @@ pub const Memory = struct {
     trace: ?*trace.Bus = null,
     ignored_writes_signal: trace.SignalId = 0,
     ignored_addr_signal: trace.SignalId = 0,
+    /// Debugger watchpoints, checked on accesses to the pages flagged by
+    /// `applyWatches`. Accesses with the field null are not checked (debugger
+    /// writes).
+    watches: ?*const points.Watches = null,
+    /// Set when the CPU must stop for the debugger after the current
+    /// instruction (see `Cpu.finishSlow`); cleared by the debugger.
+    debug_halt: points.Halt = .none,
+    /// The access that set `debug_halt` to `.watchpoint`.
+    watch_hit: ?points.Hit = null,
+    /// Stand-ins of watched devices, by device index (see `WatchedDevice`).
+    watched_devices: []WatchedDevice = &.{},
 
     /// Flash and OTP start erased (0xFFFF, as on a fresh device), the rest of
     /// mapped memory zeroed, with no device attached.
@@ -215,15 +306,114 @@ pub const Memory = struct {
 
     fn refreshAccess(self: *Memory, page: usize) void {
         const index = self.page_region[page];
-        var flags: u8 = self.page_access[page] & code_page;
+        var flags: u8 = self.page_access[page] & (code_page | watch_read | watch_write);
         if (index != no_region and self.page_device[page] == no_device) {
-            flags |= plain_read;
-            if (self.regions[index].kind.cpuWritable() and flags & code_page == 0) flags |= plain_write;
+            flags |= plain_fetch;
+            if (flags & watch_read == 0) flags |= plain_read;
+            if (self.regions[index].kind.cpuWritable() and flags & (code_page | watch_write) == 0) flags |= plain_write;
         }
         self.page_access[page] = flags;
     }
 
+    /// Flags the pages covered by `watches` (null: none) so that the accesses
+    /// they watch take the slow path, where `watches` is checked.
+    ///
+    /// Devices covered by a watch are replaced by a `WatchedDevice` checking
+    /// accesses before forwarding them, so that device accesses pay nothing
+    /// for watchpoints elsewhere. Devices attached later are only watched
+    /// after the next call. Only allocates with `watches` set.
+    pub fn applyWatches(self: *Memory, gpa: std.mem.Allocator, watches: ?*const points.Watches) std.mem.Allocator.Error!void {
+        self.watches = watches;
+        for (self.page_access) |*flags| flags.* &= ~(watch_read | watch_write);
+        if (watches) |set| for (set.items.items) |watch| {
+            var flags: u8 = 0;
+            if (watch.access.covers(.read)) flags |= watch_read;
+            if (watch.access.covers(.write)) flags |= watch_write;
+            for (watch.start / page_words..(@as(usize, watch.end()) - 1) / page_words + 1) |page| self.page_access[page] |= flags;
+        };
+        for (0..page_count) |page| self.refreshAccess(page);
+
+        for (self.devices.items, 0..) |*mapping, i| {
+            if (i < self.watched_devices.len and mapping.device.ctx == @as(*anyopaque, &self.watched_devices[i]))
+                mapping.device = self.watched_devices[i].inner;
+        }
+        const set = watches orelse return;
+        if (self.watched_devices.len < self.devices.items.len) {
+            gpa.free(self.watched_devices);
+            self.watched_devices = &.{};
+            self.watched_devices = try gpa.alloc(WatchedDevice, self.devices.items.len);
+        }
+        for (self.devices.items, 0..) |*mapping, i| {
+            for (set.items.items) |watch| {
+                if (!watch.overlaps(mapping.start, mapping.len)) continue;
+                self.watched_devices[i] = .{ .mem = self, .index = i, .inner = mapping.device };
+                mapping.device = .{ .ctx = &self.watched_devices[i], .vtable = &WatchedDevice.vtable };
+                break;
+            }
+        }
+    }
+
+    /// Checks a CPU access to the `len` words at `addr` against the watches,
+    /// and stops the CPU after the current instruction on a hit.
+    fn checkWatches(self: *Memory, addr: Address, len: u23, access: points.Access) void {
+        @branchHint(.cold);
+        const watches = self.watches orelse return;
+        const index = watches.find(addr, len, access) orelse return;
+        if (self.debug_halt != .none) return;
+        self.debug_halt = .watchpoint;
+        self.watch_hit = .{ .index = index, .addr = addr, .access = access };
+        // The running block ends after this instruction, and `Cpu.finishSlow`
+        // runs.
+        self.exit_at = 0;
+        self.device_activity = true;
+    }
+
+    /// The word at `addr` as the CPU would read it, without side effects on
+    /// devices (debugger reads). The device is advanced to the current time
+    /// first, as a CPU read would: devices are advanced lazily, and advancing
+    /// one earlier than needed does not change its behaviour.
+    pub fn peek16(self: *Memory, addr: Address) Error!u16 {
+        if (self.accessedDevice(addr)) |m| return @truncate(self.devicePeek(m, addr - m.start, .w16));
+        try self.check(addr);
+        return self.words[addr];
+    }
+
+    /// `peek16` for a 32-bit read (even-aligned, as `read32`).
+    pub fn peek32(self: *Memory, addr: Address) Error!u32 {
+        const lo_addr = addr & ~@as(Address, 1);
+        if (self.accessedDevice(lo_addr)) |m| return self.devicePeek(m, lo_addr - m.start, .w32);
+        try self.check(lo_addr);
+        return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
+    }
+
+    fn devicePeek(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
+        self.syncDevice(m);
+        const value = m.device.vtable.peek(m.device.ctx, offset, width);
+        self.rescheduleDevice(m);
+        return value;
+    }
+
+    /// Writes `value` at `addr` for the debugger: as a CPU write (device side
+    /// effects, decoded code invalidated) without watchpoint checks, except
+    /// that flash, OTP and ROM are programmed instead of ignoring the write.
+    pub fn poke16(self: *Memory, addr: Address, value: u16) Error!void {
+        const index = self.page_region[addr / page_words];
+        if (index == no_region) return error.UnmappedAddress;
+        if (!self.regions[index].kind.cpuWritable()) return self.program16(addr, value);
+        const watches = self.watches;
+        self.watches = null;
+        defer self.watches = watches;
+        return self.write16(addr, value);
+    }
+
+    /// Code decoded from the page holding `addr` is stale: decoded again on
+    /// its next execution (breakpoints changed).
+    pub fn invalidateCode(self: *Memory, addr: Address) void {
+        self.page_gen[addr / page_words] +%= 1;
+    }
+
     pub fn deinit(self: *Memory, gpa: std.mem.Allocator) void {
+        gpa.free(self.watched_devices);
         gpa.free(self.words);
         gpa.destroy(self.page_region);
         self.devices.deinit(gpa);
@@ -384,7 +574,7 @@ pub const Memory = struct {
     pub fn codeGeneration(self: *Memory, addr: Address) ?u32 {
         const page = addr / page_words;
         const flags = self.page_access[page];
-        if (flags & plain_read == 0) return null;
+        if (flags & plain_fetch == 0) return null;
         self.page_access[page] = (flags | code_page) & ~plain_write;
         return self.page_gen[page];
     }
@@ -485,6 +675,8 @@ pub const Memory = struct {
             const index = self.page_region[page];
             if (self.page_device[page] != no_device or index == no_region) return null;
             if (access == .write and !self.regions[index].kind.cpuWritable()) return null;
+            // Watched accesses go through the accessors.
+            if (self.page_access[page] & (if (access == .write) watch_write else watch_read) != 0) return null;
         }
         if (access == .write) {
             page = addr / page_words;
@@ -501,13 +693,21 @@ pub const Memory = struct {
     /// device lookup.
     pub fn fetch(self: *Memory, addr: Address) Error!u32 {
         const page = addr / page_words;
-        if (self.page_access[page] & plain_read != 0 and addr % page_words != page_words - 1) {
+        if (self.page_access[page] & plain_fetch != 0 and addr % page_words != page_words - 1) {
             const pair: *align(2) const u32 = @ptrCast(&self.words[addr]);
             return pair.*;
         }
-        const lo: u32 = try self.read16(addr);
-        const hi: u32 = self.read16(addr +% 1) catch 0;
+        const lo: u32 = try self.fetch16(addr);
+        const hi: u32 = self.fetch16(addr +% 1) catch 0;
         return hi << 16 | lo;
+    }
+
+    /// `read16` for instruction fetches: not checked against watchpoints
+    /// (pages without `plain_fetch` are not plain memory, which is the only
+    /// kind `read16Slow` checks).
+    fn fetch16(self: *Memory, addr: Address) Error!u16 {
+        if (self.page_access[addr / page_words] & plain_fetch != 0) return self.words[addr];
+        return self.read16Slow(addr);
     }
 
     pub inline fn read16(self: *Memory, addr: Address) Error!u16 {
@@ -516,10 +716,16 @@ pub const Memory = struct {
         return self.read16Slow(addr);
     }
 
+    // Slow paths: watchpoints are checked after the device dispatch, on
+    // plain memory only (watched devices check them themselves, see
+    // `WatchedDevice`). A check ahead of the dispatch slowed MMIO polling
+    // down by 20 %.
+
     fn read16Slow(self: *Memory, addr: Address) Error!u16 {
         @branchHint(.cold);
         if (self.accessedDevice(addr)) |m| return @truncate(self.deviceRead(m, addr - m.start, .w16));
         try self.check(addr);
+        if (self.page_access[addr / page_words] & watch_read != 0) self.checkWatches(addr, 1, .read);
         return self.words[addr];
     }
 
@@ -542,6 +748,7 @@ pub const Memory = struct {
         @branchHint(.cold);
         if (!try self.checkWrite(addr)) return;
         if (self.accessedDevice(addr)) |m| return self.deviceWrite(m, addr - m.start, value, .w16);
+        if (self.page_access[addr / page_words] & watch_write != 0) self.checkWatches(addr, 1, .write);
         self.noteWrite(addr);
         self.words[addr] = value;
     }
@@ -559,6 +766,7 @@ pub const Memory = struct {
         @branchHint(.cold);
         if (self.accessedDevice(lo_addr)) |m| return self.deviceRead(m, lo_addr - m.start, .w32);
         try self.check(lo_addr);
+        if (self.page_access[lo_addr / page_words] & watch_read != 0) self.checkWatches(lo_addr, 2, .read);
         return @as(u32, self.words[lo_addr + 1]) << 16 | self.words[lo_addr];
     }
 
@@ -576,6 +784,7 @@ pub const Memory = struct {
         @branchHint(.cold);
         if (!try self.checkWrite(lo_addr)) return;
         if (self.accessedDevice(lo_addr)) |m| return self.deviceWrite(m, lo_addr - m.start, value, .w32);
+        if (self.page_access[lo_addr / page_words] & watch_write != 0) self.checkWatches(lo_addr, 2, .write);
         self.noteWrite(lo_addr);
         self.words[lo_addr] = @truncate(value);
         self.words[lo_addr + 1] = @truncate(value >> 16);

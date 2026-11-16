@@ -73,6 +73,9 @@ pub const Device = struct {
         /// may change registers (e.g. clear-on-read flags) but not when the
         /// device next changes state.
         read_unsynced: *const fn (ctx: *anyopaque, offset: Offset, width: Width) ?u32,
+        /// Reads at `offset` without any effect on the device (clear-on-read
+        /// flags, FIFO pops...): how a debugger displays registers.
+        peek: *const fn (ctx: *anyopaque, offset: Offset, width: Width) u32,
         /// Brings the device back to its reset state. Null for devices without
         /// state (plain storage behaviour).
         reset: ?*const fn (ctx: *anyopaque, kind: ResetKind) void,
@@ -80,9 +83,11 @@ pub const Device = struct {
 
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
     /// signatures (minus the context), optionally `tick` along with
-    /// `cyclesUntilChange` and `readNeedsSync` (`fn (Offset) bool`), and `reset`,
-    /// all public. Without `readNeedsSync`, every read of a device with `tick`
-    /// sees it advanced; devices without `tick` never need it.
+    /// `cyclesUntilChange` and `readNeedsSync` (`fn (Offset) bool`), `reset`, and
+    /// `peek` (`read`'s signature, on `*const T`), all public. Without
+    /// `readNeedsSync`, every read of a device with `tick` sees it advanced;
+    /// devices without `tick` never need it. Devices whose reads have side
+    /// effects must provide `peek`: without it, `read` stands for it.
     pub fn of(comptime T: type, ptr: *T) Device {
         const gen = struct {
             fn readFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
@@ -101,6 +106,11 @@ pub const Device = struct {
                 }
                 const self: *T = @ptrCast(@alignCast(ctx));
                 return self.read(offset, width);
+            }
+
+            fn peekFn(ctx: *anyopaque, offset: Offset, width: Width) u32 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return if (@hasDecl(T, "peek")) self.peek(offset, width) else self.read(offset, width);
             }
 
             fn tickFn(ctx: *anyopaque, cycles: u64) void {
@@ -124,6 +134,7 @@ pub const Device = struct {
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
                 .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
                 .read_unsynced = readUnsyncedFn,
+                .peek = peekFn,
                 .reset = if (@hasDecl(T, "reset")) resetFn else null,
             };
         };
@@ -704,6 +715,11 @@ const RefillDevice = struct {
         return 0;
     }
 
+    pub fn peek(self: *const RefillDevice, offset: Offset, width: Width) u32 {
+        _ = .{ self, offset, width };
+        return 0;
+    }
+
     pub fn write(self: *RefillDevice, offset: Offset, value: u32, width: Width) void {
         _ = .{ self, offset, value, width };
     }
@@ -739,6 +755,20 @@ test "device reads end the CPU block only when they move the next device change 
     _ = try b.mem.read16(test_base + 8);
     try testing.expectEqual(5 + RefillDevice.delay, b.mem.next_change_at);
     try testing.expectEqual(5 + RefillDevice.delay, b.mem.exit_at);
+}
+
+test "peek: no device side effect, schedule unchanged" {
+    var b: TestBench = undefined;
+    try b.init();
+    defer b.deinit();
+    var refill: RefillDevice = .{};
+    try b.mem.attach(testing.allocator, test_base + 8, 2, Device.of(RefillDevice, &refill));
+    b.mem.advance(5);
+    const next_change_at = b.mem.next_change_at;
+    try testing.expectEqual(0, try b.mem.peek16(test_base + 8));
+    try testing.expectEqual(null, refill.countdown);
+    try testing.expectEqual(next_change_at, b.mem.next_change_at);
+    try testing.expectEqual(try b.mem.read16(test_base + 1), try b.mem.peek16(test_base + 1));
 }
 
 test "attach rejects overlapping and unmapped ranges" {

@@ -36,6 +36,12 @@
 //! Hooked functions (`hooks.zig`) are not executed: their handler runs when PC
 //! reaches their entry point.
 //!
+//! Debugger breakpoints and watchpoints (`debugger/points.zig`) cost nothing on
+//! the fast paths: a breakpoint address decodes to a `.breakpoint` instruction
+//! (only looked up on decode-cache misses), watched pages leave the memory fast
+//! path. Both stop the CPU through `Memory.debug_halt`, looked at in
+//! `finishSlow`; `run` and `step` then return `.debug_halt`.
+//!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
@@ -48,6 +54,7 @@ const reset_mod = @import("reset.zig");
 const hooks_mod = @import("hooks.zig");
 const pie_mod = @import("pie.zig");
 const trace = @import("trace.zig");
+const points = @import("debugger/points.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -175,12 +182,22 @@ pub const RepeatBlock = struct {
 };
 
 /// Why `step` returned without error.
-pub const Event = enum(u1) {
+pub const Event = enum(u2) {
     none,
     /// ESTOP0 / ESTOP1 software breakpoint. PC already points past it, so execution can
     /// be resumed.
     software_breakpoint,
+    /// Stopped for the debugger: `Memory.debug_halt` holds the reason.
+    debug_halt,
 };
+
+/// The `Event` an instruction ends with: a single bit, packed in `Outcome`.
+/// Same ordinals as `Event`.
+const InstrEvent = enum(u1) { none, software_breakpoint };
+
+inline fn eventOf(event: InstrEvent) Event {
+    return @enumFromInt(@intFromEnum(event));
+}
 
 /// 16-bit register reachable through a loc16 register addressing mode.
 const Reg16 = enum { ar0, ar1, ar2, ar3, ar4, ar5, ar6, ar7, ah, al, ph, pl, th, sp };
@@ -314,6 +331,11 @@ pub const Cpu = struct {
     reset_controller: ?*reset_mod.Controller = null,
     /// Functions run by handlers instead of their code, see `attachHooks`.
     hooks: ?*hooks_mod.Table = null,
+    /// Debugger breakpoints, see `setBreakpoints`.
+    breakpoints: ?*const points.Breakpoints = null,
+    /// Breakpoint address decoded as the instruction it stands in for, while
+    /// `stepBypassing` executes it.
+    bypass_pc: ?Address = null,
     /// Source of interrupt requests, collected into IFR after an instruction
     /// during which a device ran or was accessed.
     pie: ?*pie_mod.Pie = null,
@@ -436,6 +458,7 @@ pub const Cpu = struct {
             .entry = self.entry,
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
+            .breakpoints = self.breakpoints,
             .pie = self.pie,
             .lpmcr = self.lpmcr,
             .extensions = self.extensions,
@@ -503,6 +526,31 @@ pub const Cpu = struct {
         // Entries record whether their PC is hooked.
         self.decode_cache = @splat(.{});
         self.flushBlocks();
+    }
+
+    /// Stops at the addresses of `set` (null: none) before executing them. The
+    /// set is consulted when code is decoded: after a change of the set, the
+    /// pages of the addresses added or removed must be passed to
+    /// `Memory.invalidateCode`.
+    pub fn setBreakpoints(self: *Cpu, set: ?*const points.Breakpoints) void {
+        self.breakpoints = set;
+        self.decode_cache = @splat(.{});
+        self.flushBlocks();
+    }
+
+    /// `step`, executing the instruction at PC even if a breakpoint is set
+    /// there: how execution resumes from a breakpoint.
+    pub fn stepBypassing(self: *Cpu) Error!Event {
+        const set = self.breakpoints orelse return self.step();
+        const pc = self.pc;
+        if (!set.contains(pc)) return self.step();
+        self.bypass_pc = pc;
+        self.mem.invalidateCode(pc);
+        defer {
+            self.bypass_pc = null;
+            self.mem.invalidateCode(pc);
+        }
+        return self.step();
     }
 
     // Register halves.
@@ -1032,6 +1080,10 @@ pub const Cpu = struct {
             self.rpt_index = count;
             extra_cycles = count;
             self.instructions += count;
+        } else if (opcode == null and instr.op == .breakpoint) {
+            // Stopped between RPT and the instruction it repeats: the repeat
+            // applies once execution resumes.
+            self.rptc = count;
         }
         var outcome = try self.executeAs(opcode, class, instr);
         self.rpt_index = 0;
@@ -1060,12 +1112,14 @@ pub const Cpu = struct {
         };
     }
 
-    /// The instruction at `pc`: a `.hook` one at a hooked address, an illegal
+    /// The instruction at `pc`: a `.breakpoint` one at a debugger breakpoint, a
+    /// `.hook` one at a hooked address, an illegal
     /// instruction trap (ITRAP0 of the same size) for an extension the device
     /// lacks, a one-word ITRAP0 for an invalid encoding (as the device traps
     /// invalid opcodes, the return address being the next word).
     fn decodeAt(self: *Cpu, pc: Address) Error!Instruction {
         const words = try self.mem.fetch(pc);
+        if (self.breakpoints) |set| if (pc != self.bypass_pc and set.contains(pc)) return .{ .op = .breakpoint };
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
         const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return .{ .op = .itrap0 };
@@ -1236,45 +1290,71 @@ pub const Cpu = struct {
         self.pc = outcome.pc;
         self.cycles += spent;
         self.mem.advance(spent);
-        if (self.attention or self.mem.device_activity) try self.finishSlow();
-        return outcome.event;
+        if (self.attention or self.mem.device_activity) {
+            if (try self.finishSlow()) return .debug_halt;
+        }
+        return eventOf(outcome.event);
     }
 
     /// Applies the repeat block (PC moved through its loop), interrupt requests
     /// from the PIE, a pending device reset, then takes the highest-priority
-    /// maskable interrupt pending and enabled.
-    fn finishSlow(self: *Cpu) Error!void {
+    /// maskable interrupt pending and enabled. True when the CPU must stop for
+    /// the debugger (`Memory.debug_halt`): resets and interrupts then wait for
+    /// execution to resume.
+    fn finishSlow(self: *Cpu) Error!bool {
         @branchHint(.unlikely);
-        if (self.rptb) |*block| {
-            if (self.pc == block.end) {
-                if (block.count == 0) {
-                    self.rptb = null;
-                } else {
-                    block.count -= 1;
-                    self.pc = block.start;
-                }
-            }
-        }
+        if (self.mem.debug_halt != .none) return self.finishHalted();
+        self.loopRepeatBlock();
         _ = self.mem.takeDeviceActivity();
         if (self.pie) |pie| self.ifr |= pie.takeRequests();
         self.attention = self.rptb != null;
-        if (self.reset_controller) |ctl| if (ctl.request) |cause| return self.reset(cause);
+        if (self.reset_controller) |ctl| if (ctl.request) |cause| {
+            self.reset(cause);
+            return false;
+        };
         if (self.pie) |pie| if (pie.nmi_request) {
             // Not between RPT and the instruction it repeats either.
             if (self.rptc != null) {
                 self.attention = true;
-                return;
+                return false;
             }
             _ = pie.takeNmi();
-            return self.takeNmi();
+            try self.takeNmi();
+            return false;
         };
-        if (self.st1.intm or self.ifr & self.ier == 0) return;
+        if (self.st1.intm or self.ifr & self.ier == 0) return false;
         // Not between RPT and the instruction it repeats: taken after it.
         if (self.rptc != null) {
             self.attention = true;
-            return;
+            return false;
         }
         try self.takeInterrupt();
+        return false;
+    }
+
+    /// Moves PC back to the start of the armed repeat block at its end, or
+    /// leaves the block after its last pass.
+    inline fn loopRepeatBlock(self: *Cpu) void {
+        const block = if (self.rptb) |*block| block else return;
+        if (self.pc != block.end) return;
+        if (block.count == 0) {
+            self.rptb = null;
+        } else {
+            block.count -= 1;
+            self.pc = block.start;
+        }
+    }
+
+    /// `finishSlow` with a debugger stop pending. On a breakpoint, the
+    /// instruction there has not run: nothing to finish. After a watched
+    /// access, the repeat block goes on as after any instruction. Device
+    /// activity, resets and interrupts are left for when execution resumes
+    /// (`run` and `step` start with `attention` set).
+    fn finishHalted(self: *Cpu) bool {
+        @branchHint(.cold);
+        if (self.mem.debug_halt == .watchpoint) self.loopRepeatBlock();
+        self.attention = true;
+        return true;
     }
 
     /// Hardware entry of the highest-priority interrupt pending and enabled:
@@ -1455,7 +1535,9 @@ pub const Cpu = struct {
             if (!self.attention and self.rptc == null) {
                 if (self.blockAt(self.pc)) |ops| {
                     const event = try self.runBlock(ops, max_cycles);
-                    if (self.attention or self.mem.device_activity) try self.finishSlow();
+                    if (self.attention or self.mem.device_activity) {
+                        if (try self.finishSlow()) return .debug_halt;
+                    }
                     if (event != .none) return event;
                     continue;
                 }
@@ -1474,8 +1556,8 @@ pub const Cpu = struct {
     fn endsBlock(comptime opcode: Op) bool {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
-            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret,
-            .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset, .loopz_loc16_imm16,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .breakpoint, .intr, .trap,
+            .iret, .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset, .loopz_loc16_imm16,
             .loopnz_loc16_imm16, .xb_al, .xb_pma_arpn, .xb_pma_cond, .xcall_al, .xcall_pma_arpn, .xcall_pma_cond,
             .xretc_cond, .xbanz, .xbanz_arpn, .dmov_loc16, .movad_t_loc16, .movdl_xt_loc32, .xmacd_loc16_pma => true,
             else => false,
@@ -1489,8 +1571,8 @@ pub const Cpu = struct {
         // Chained plain calls would nest without bound.
         if (next_call != .always_tail) return false;
         return switch (opcode) {
-            .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .intr, .trap, .iret, .itrap0,
-            .itrap1, .estop1, .lrete, .reset => false,
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .breakpoint, .intr, .trap, .iret,
+            .itrap0, .itrap1, .estop1, .lrete, .reset => false,
             else => true,
         };
     }
@@ -1554,7 +1636,7 @@ pub const Cpu = struct {
 
     /// Ends the running block: PC and counters brought up to date, devices
     /// advanced when due. `done` instructions were executed.
-    fn blockEnd(self: *Cpu, pc: Address, now: u64, done: u16, event: Event) BlockExit {
+    fn blockEnd(self: *Cpu, pc: Address, now: u64, done: u16, event: InstrEvent) BlockExit {
         self.pc = pc;
         self.cycles = now +% self.clock_delta;
         self.instructions += done;
@@ -1665,7 +1747,7 @@ pub const Cpu = struct {
 
     /// Packed in one register: `execute` and its error union are then returned
     /// without going through memory.
-    const Outcome = packed struct(u64) { pc: Address, event: Event = .none, cycles: u41 };
+    const Outcome = packed struct(u64) { pc: Address, event: InstrEvent = .none, cycles: u41 };
 
     /// Runs the handler of hook `index`, at the entry of the function it
     /// replaces, then returns to the caller as LRETR.
@@ -1676,6 +1758,16 @@ pub const Cpu = struct {
         const low = try self.pop16();
         self.rpc = @truncate(@as(u32, high) << 16 | low);
         return .{ .pc = return_pc, .cycles = @intCast(cycles) };
+    }
+
+    /// Stops at a debugger breakpoint: PC stays on it, the instruction it
+    /// stands for is neither executed nor counted.
+    fn debugBreak(self: *Cpu) Outcome {
+        @branchHint(.cold);
+        self.instructions -%= 1;
+        self.mem.debug_halt = .breakpoint;
+        self.attention = true;
+        return .{ .pc = self.pc, .cycles = 0 };
     }
 
     /// Whether `opcode` has a loc16/loc32 operand (named after it): its block
@@ -1832,7 +1924,7 @@ pub const Cpu = struct {
         const next: Address = self.pc +% i.size;
         var new_pc = next;
         var cyc: u64 = 1;
-        var event: Event = .none;
+        var event: InstrEvent = .none;
 
         switch (opcode) {
             .subb_acc_imm8, .cmpl_acc_loc32, .movb_acc_imm8, .movl_acc_loc32, .movl_loc32_acc, .mov_ax_loc16,
@@ -2375,6 +2467,7 @@ pub const Cpu = struct {
                 cyc = 4;
             },
             .hook => return self.callHook(@intCast(i.imm)),
+            .breakpoint => return self.debugBreak(),
             .estop0 => {
                 event = .software_breakpoint;
                 cyc = 4;

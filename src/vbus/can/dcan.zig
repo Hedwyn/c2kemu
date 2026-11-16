@@ -376,6 +376,28 @@ pub const Controller = struct {
         return @truncate((value >> shift) & width.mask());
     }
 
+    /// `read` without its side effects: ES and IF3 flags cleared by a read are
+    /// left as they are.
+    pub fn peek(self: *Controller, offset: mmio.Offset, width: mmio.Width) u32 {
+        const shift: u6 = @intCast(8 * (offset & 3));
+        const base = offset & ~@as(mmio.Offset, 3);
+        var value: u64 = self.peekRegister(base);
+        if (@as(u32, offset & 3) + 2 * @as(u32, width.words()) > 4) value |= @as(u64, self.peekRegister(base + 4)) << 32;
+        return @truncate((value >> shift) & width.mask());
+    }
+
+    fn peekRegister(self: *Controller, offset: mmio.Offset) u32 {
+        return switch (offset) {
+            es_offset => self.es,
+            if3_offset + if_msk => self.ifs[2].msk,
+            if3_offset + if_arb => self.ifs[2].arb,
+            if3_offset + if_mctl => self.ifs[2].mctl,
+            if3_offset + if_data => self.ifs[2].data[0],
+            if3_offset + if_datb => self.ifs[2].data[1],
+            else => self.readRegister(offset),
+        };
+    }
+
     /// Only IFxCMD reads depend on time (BUSY); everything else changes at
     /// the times `cyclesUntilChange` reports. ES and IF3 reads clear flags
     /// without rescheduling anything.

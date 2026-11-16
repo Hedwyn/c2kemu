@@ -271,6 +271,13 @@ pub const Pacer = struct {
         return .{ .io = io, .clock = .start(io, now_ps) };
     }
 
+    /// Anchors the wall clock map again at `now_ps`, when the emulation goes
+    /// on after being stopped (debugger halt): the wall time spent stopped is
+    /// neither caught up nor counted as lag.
+    pub fn reanchor(self: *Pacer, now_ps: u64) void {
+        self.clock = .start(self.io, now_ps);
+    }
+
     /// Emulated time minus the emulated time the wall clock maps to now:
     /// positive when emulated time is ahead.
     pub fn driftPs(self: *const Pacer, now_ps: u64) i128 {
