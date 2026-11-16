@@ -15,12 +15,14 @@
 //! ends on its own (`exited` and `terminated` events) or on `terminate` /
 //! `disconnect`. One client per server.
 //!
-//! Debugging is at the instruction level: one thread (CPU1), pause, continue
-//! and steps by instruction (`next` steps over calls, `stepOut` runs to the
-//! return address in RPC), instruction and data breakpoints, registers as
-//! variables, memory, disassembly and the call stack (`views.zig`). Memory
-//! and instruction references are word addresses or symbol names
-//! (`program.zig`).
+//! Debugging: one thread (CPU1), pause, continue; steps by source line
+//! (`stepping.zig`) or, with the `instruction` granularity, by instruction;
+//! source, function and instruction breakpoints (conditions, hit counts, log
+//! points), data breakpoints, exception breakpoints (illegal instruction, NMI,
+//! watchdog reset); registers as variables, memory, disassembly, the call
+//! stack with source positions and source paths mapped between the build and
+//! the editor (`views.zig`, `sources.zig`). Memory and instruction references
+//! are word addresses or symbol names (`program.zig`).
 //!
 //! @date: 16.11.2026
 //! @author: Baptiste Pestourie
@@ -31,9 +33,12 @@ const Io = std.Io;
 const json = std.json;
 const protocol = @import("protocol.zig");
 const views = @import("views.zig");
+const sources = @import("sources.zig");
 const control_mod = @import("../control.zig");
 const points = @import("../points.zig");
 const program_mod = @import("../program.zig");
+const stepping = @import("../stepping.zig");
+const expression = @import("../expression.zig");
 
 const Control = control_mod.Control;
 const Program = program_mod.Program;
@@ -86,11 +91,25 @@ pub const Server = struct {
     stop_on_entry: bool = false,
     /// The client ends the run: the stop it takes for that is not reported.
     terminating: bool = false,
-    /// Breakpoints of the client, in request order (data breakpoints: in
-    /// `Control.watches` order).
-    instruction_breakpoints: std.ArrayList(InstructionBreakpoint) = .empty,
+    /// Source, function and instruction breakpoints of the client.
+    breakpoints: std.ArrayList(Breakpoint) = .empty,
+    /// Addresses of `breakpoints` set in `Control`.
+    installed: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// Data breakpoints, in `Control.watches` order.
     data_breakpoints: std.ArrayList(DataBreakpoint) = .empty,
     next_breakpoint_id: u32 = 1,
+    /// Breakpoints the last user breakpoint hit stopped for (set by
+    /// `breakpointStops`, read by `onStop`).
+    hit_addr: ?u32 = null,
+    hit_ids: [max_hit_ids]u32 = undefined,
+    hit_kind: Breakpoint.Kind = .source,
+    hit_len: usize = 0,
+    /// Source path mapping of the `launch` / `attach` request.
+    paths: sources.PathMap = .{},
+    /// Holds `paths`.
+    session_arena: std.heap.ArenaAllocator,
+    /// Line step under way (the CPU runs it, see `runCommand`).
+    line_step: stepping.LineStep = undefined,
 
     pub const Phase = enum {
         /// Before `initialize`.
@@ -108,16 +127,89 @@ pub const Server = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, mode: Mode) Server {
-        return .{ .gpa = gpa, .io = io, .reader = reader, .writer = writer, .mode = mode };
+        return .{ .gpa = gpa, .io = io, .reader = reader, .writer = writer, .mode = mode, .session_arena = .init(gpa) };
     }
 
     pub fn deinit(self: *Server) void {
         if (self.start_error) |message| self.gpa.free(message);
-        self.instruction_breakpoints.deinit(self.gpa);
+        for (self.breakpoints.items) |*point| point.deinit(self.gpa);
+        self.breakpoints.deinit(self.gpa);
+        self.installed.deinit(self.gpa);
         self.data_breakpoints.deinit(self.gpa);
+        self.session_arena.deinit();
     }
 
-    const InstructionBreakpoint = struct { addr: u32, id: u32 };
+    const max_hit_ids = 8;
+
+    /// Source, function or instruction breakpoint. Strings and addresses are
+    /// owned (`gpa`).
+    const Breakpoint = struct {
+        id: u32 = 0,
+        kind: Kind,
+        /// Where it stops: every start of a source line.
+        addresses: []const u32,
+        /// `.source`: index in `Program.sources`.
+        source: u32 = 0,
+        condition: ?[]const u8 = null,
+        hit_condition: ?HitCondition = null,
+        log_message: ?[]const u8 = null,
+        /// Hits with the condition true.
+        hits: u32 = 0,
+
+        const Kind = enum { source, function, instruction };
+
+        fn deinit(self: *Breakpoint, gpa: std.mem.Allocator) void {
+            gpa.free(self.addresses);
+            if (self.condition) |text| gpa.free(text);
+            if (self.log_message) |text| gpa.free(text);
+        }
+
+        fn reason(kind: Kind) []const u8 {
+            return switch (kind) {
+                .source => "breakpoint",
+                .function => "function breakpoint",
+                .instruction => "instruction breakpoint",
+            };
+        }
+    };
+
+    /// When a hit stops, by the number of hits so far: `N` or `>= N` (from
+    /// the Nth hit on), `> N`, `== N`, `< N`, `<= N`, `% N` (every Nth).
+    const HitCondition = struct {
+        op: enum { ge, gt, eq, lt, le, every },
+        count: u32,
+
+        fn parse(text: []const u8) ?HitCondition {
+            const trimmed = std.mem.trim(u8, text, " ");
+            const prefixes = [_]struct { []const u8, @FieldType(HitCondition, "op") }{
+                .{ ">=", .ge }, .{ "<=", .le }, .{ "==", .eq }, .{ ">", .gt }, .{ "<", .lt }, .{ "=", .eq }, .{ "%", .every },
+            };
+            var op: @FieldType(HitCondition, "op") = .ge;
+            var rest = trimmed;
+            for (prefixes) |prefix| {
+                if (std.mem.startsWith(u8, trimmed, prefix[0])) {
+                    op = prefix[1];
+                    rest = std.mem.trim(u8, trimmed[prefix[0].len..], " ");
+                    break;
+                }
+            }
+            const count = std.fmt.parseInt(u32, rest, 10) catch return null;
+            if (op == .every and count == 0) return null;
+            return .{ .op = op, .count = count };
+        }
+
+        fn matches(self: HitCondition, hits: u32) bool {
+            return switch (self.op) {
+                .ge => hits >= self.count,
+                .gt => hits > self.count,
+                .eq => hits == self.count,
+                .lt => hits < self.count,
+                .le => hits <= self.count,
+                .every => hits % self.count == 0,
+            };
+        }
+    };
+
     const DataBreakpoint = struct { watch: points.Watch, id: u32 };
 
     // DAP thread.
@@ -174,10 +266,16 @@ pub const Server = struct {
             .threads => self.respond(request, .{ .threads = &[_]struct { id: u32, name: []const u8 }{.{ .id = thread_id, .name = "CPU1" }} }),
             .pause => self.pause(request),
             .@"continue" => self.runCommand(request, .resume_run),
-            .stepInstruction, .stepIn => self.runCommand(request, .step),
-            .next => self.runCommand(request, .step_over),
+            .stepInstruction => self.runCommand(request, .step_instruction),
+            .stepIn => self.runCommand(request, if (byInstruction(request)) .step_instruction else .step_in_line),
+            .next => self.runCommand(request, if (byInstruction(request)) .next_instruction else .next_line),
             .stepOut => self.runCommand(request, .step_out),
+            .setBreakpoints => self.setBreakpoints(request),
+            .setFunctionBreakpoints => self.setFunctionBreakpoints(request),
+            .setExceptionBreakpoints => self.setExceptionBreakpoints(request),
             .setInstructionBreakpoints => self.setInstructionBreakpoints(request),
+            .source => self.source(request),
+            .loadedSources => self.loadedSources(request),
             .dataBreakpointInfo => self.dataBreakpointInfo(request),
             .setDataBreakpoints => self.setDataBreakpoints(request),
             .readMemory => self.readMemory(request),
@@ -205,7 +303,12 @@ pub const Server = struct {
         stepIn,
         stepOut,
         stepInstruction,
+        setBreakpoints,
+        setFunctionBreakpoints,
+        setExceptionBreakpoints,
         setInstructionBreakpoints,
+        source,
+        loadedSources,
         dataBreakpointInfo,
         setDataBreakpoints,
         readMemory,
@@ -235,6 +338,12 @@ pub const Server = struct {
         self.respond(request, .{
             .supportsConfigurationDoneRequest = true,
             .supportsTerminateRequest = true,
+            .supportsConditionalBreakpoints = true,
+            .supportsHitConditionalBreakpoints = true,
+            .supportsLogPoints = true,
+            .supportsFunctionBreakpoints = true,
+            .exceptionBreakpointFilters = &exception_filters,
+            .supportsLoadedSourcesRequest = true,
             .supportsInstructionBreakpoints = true,
             .supportsDataBreakpoints = true,
             .supportsDataBreakpointBytes = true,
@@ -246,6 +355,20 @@ pub const Server = struct {
         });
     }
 
+    const ExceptionFilter = struct {
+        filter: []const u8,
+        label: []const u8,
+        description: []const u8,
+        default: bool = false,
+        exception: points.Exception,
+    };
+
+    const exception_filters = [_]ExceptionFilter{
+        .{ .filter = "illegal_instruction", .label = "Illegal instruction", .description = "Stop in the illegal-instruction trap handler", .default = true, .exception = .illegal_instruction },
+        .{ .filter = "nmi", .label = "NMI", .description = "Stop in the NMI handler", .exception = .nmi },
+        .{ .filter = "watchdog_reset", .label = "Watchdog reset", .description = "Stop before a watchdog or NMI watchdog reset (the reset happens on resume)", .exception = .watchdog_reset },
+    };
+
     fn startRun(self: *Server, request: Request, kind: Mode) void {
         if (kind != self.mode) return self.fail(request, switch (self.mode) {
             .launch => "no program on the emulator's command line: use a launch request",
@@ -256,6 +379,7 @@ pub const Server = struct {
         const Arguments = struct { stop_on_entry: bool = false };
         const arguments = request.parseArguments(Arguments, arena.allocator()) catch
             return self.fail(request, "invalid arguments");
+        const paths = self.parseSourceMap(request) catch return self.fail(request, "invalid sourceMap: expected an object of path prefixes, as built to local");
         const ok = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -263,6 +387,7 @@ pub const Server = struct {
             self.phase = .starting;
             self.start = .{ .request = request };
             self.stop_on_entry = arguments.stop_on_entry;
+            self.paths = paths;
             self.changed.broadcast(self.io);
             while (self.phase == .starting) self.changed.waitUncancelable(self.io, &self.mutex);
             break :blk true;
@@ -281,6 +406,23 @@ pub const Server = struct {
                 self.fail(request, message orelse "the run could not start");
             },
         }
+    }
+
+    /// `sourceMap` argument: `{"<build prefix>": "<local prefix>", ...}`.
+    fn parseSourceMap(self: *Server, request: Request) error{ Invalid, OutOfMemory }!sources.PathMap {
+        const arguments = request.arguments orelse return .{};
+        if (arguments != .object) return .{};
+        const value = arguments.object.get("sourceMap") orelse return .{};
+        if (value != .object) return error.Invalid;
+        const arena = self.session_arena.allocator();
+        const pairs = try arena.alloc(sources.PathMap.Pair, value.object.count());
+        var it = value.object.iterator();
+        var k: usize = 0;
+        while (it.next()) |entry| : (k += 1) {
+            if (entry.value_ptr.* != .string) return error.Invalid;
+            pairs[k] = .{ .build = try arena.dupe(u8, entry.key_ptr.*), .local = try arena.dupe(u8, entry.value_ptr.string) };
+        }
+        return .{ .pairs = pairs };
     }
 
     fn configurationDone(self: *Server, request: Request) void {
@@ -395,7 +537,16 @@ pub const Server = struct {
         self.respond(request, null);
     }
 
-    const RunCommand = enum { resume_run, step, step_over, step_out };
+    const RunCommand = enum { resume_run, step_instruction, next_instruction, next_line, step_in_line, step_out };
+
+    /// `next` / `stepIn` asked with the `instruction` granularity.
+    fn byInstruction(request: Request) bool {
+        var buffer: [256]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const arguments = request.parseArguments(struct { granularity: ?[]const u8 = null }, fixed.allocator()) catch return false;
+        const granularity = arguments.granularity orelse return false;
+        return std.mem.eql(u8, granularity, "instruction");
+    }
 
     /// `continue` and steps: answered first, the `stopped` event follows.
     fn runCommand(self: *Server, request: Request, kind: RunCommand) void {
@@ -405,19 +556,28 @@ pub const Server = struct {
         // `send` below.
         if (!target.control.isStopped()) return self.fail(request, "the program is running");
         const Job = struct {
+            server: *Server,
+            program: *const Program,
             kind: RunCommand,
             command: control_mod.Command = .step,
 
             fn run(job: *@This(), control: *Control) void {
                 job.command = switch (job.kind) {
                     .resume_run => .resume_run,
-                    .step => .step,
-                    .step_over => if (control.stepOverTarget()) |to| .{ .run_to = to } else .step,
-                    .step_out => .{ .run_to = control.stepOutTarget() },
+                    .step_instruction => .step,
+                    .next_instruction => if (control.stepOverTarget()) |to| .{ .run_to = to } else .step,
+                    .step_out => .{ .run_to = stepping.stepOutTarget(job.program, control) },
+                    .next_line, .step_in_line => blk: {
+                        // The CPU is stopped and only this thread sends
+                        // commands: the previous step is over.
+                        const line_step = &job.server.line_step;
+                        line_step.* = .init(job.program, if (job.kind == .next_line) .over else .into, control.cpu);
+                        break :blk .{ .step_with = line_step.stepper() };
+                    },
                 };
             }
         };
-        var job: Job = .{ .kind = kind };
+        var job: Job = .{ .server = self, .program = target.program, .kind = kind };
         target.inspect(&job);
         if (kind == .resume_run) self.respond(request, .{ .allThreadsContinued = true }) else self.respond(request, null);
         _ = target.control.send(job.command);
@@ -425,20 +585,226 @@ pub const Server = struct {
 
     // Breakpoints (DAP thread).
 
+    /// DAP `Breakpoint`.
+    const BreakpointResult = struct {
+        id: ?u32 = null,
+        verified: bool,
+        message: ?[]const u8 = null,
+        source: ?sources.Source = null,
+        line: ?u32 = null,
+        instructionReference: ?[]const u8 = null,
+    };
+
+    /// Options common to every kind of breakpoint.
+    const BreakpointOptions = struct {
+        condition: ?[]const u8 = null,
+        hitCondition: ?[]const u8 = null,
+        logMessage: ?[]const u8 = null,
+    };
+
+    /// New breakpoint at `addresses` (copied) with `options`; null, with
+    /// `result` unverified, when the options are invalid.
+    fn newBreakpoint(self: *Server, kind: Breakpoint.Kind, addresses: []const u32, options: BreakpointOptions, result: *BreakpointResult) error{OutOfMemory}!?Breakpoint {
+        const hit_condition: ?HitCondition = if (options.hitCondition) |text| blk: {
+            if (std.mem.trim(u8, text, " ").len == 0) break :blk null;
+            break :blk HitCondition.parse(text) orelse {
+                result.verified = false;
+                result.message = "invalid hit condition: expected N, >= N, > N, == N, < N, <= N or % N";
+                return null;
+            };
+        } else null;
+        const gpa = self.gpa;
+        const owned = try gpa.dupe(u32, addresses);
+        errdefer gpa.free(owned);
+        const condition = if (nonEmpty(options.condition)) |text| try gpa.dupe(u8, text) else null;
+        errdefer if (condition) |text| gpa.free(text);
+        const log_message = if (nonEmpty(options.logMessage)) |text| try gpa.dupe(u8, text) else null;
+        return .{ .kind = kind, .addresses = owned, .condition = condition, .hit_condition = hit_condition, .log_message = log_message };
+    }
+
+    fn nonEmpty(text: ?[]const u8) ?[]const u8 {
+        const value = text orelse return null;
+        return if (std.mem.trim(u8, value, " ").len == 0) null else value;
+    }
+
+    /// Replaces the breakpoints of `kind` (of source `source` for `.source`)
+    /// by `pending` (taken over, freed here), and sets them in the CPU. Fills
+    /// the ids of `results` (one per pending, in order) and marks those with
+    /// unmapped addresses unverified.
+    fn replaceBreakpoints(self: *Server, target: Target, kind: Breakpoint.Kind, source_index: u32, pending: []Breakpoint, results: []*BreakpointResult) bool {
+        const Job = struct {
+            server: *Server,
+            kind: Breakpoint.Kind,
+            source: u32,
+            pending: []Breakpoint,
+            results: []*BreakpointResult,
+            failed: bool = false,
+
+            fn run(job: *@This(), control: *Control) void {
+                const server = job.server;
+                const gpa = server.gpa;
+                server.mutex.lockUncancelable(server.io);
+                defer server.mutex.unlock(server.io);
+                var k: usize = 0;
+                while (k < server.breakpoints.items.len) {
+                    const point = &server.breakpoints.items[k];
+                    if (point.kind == job.kind and (job.kind != .source or point.source == job.source)) {
+                        point.deinit(gpa);
+                        _ = server.breakpoints.orderedRemove(k);
+                    } else k += 1;
+                }
+                for (job.pending, job.results) |*point, result| {
+                    const mapped = for (point.addresses) |addr| {
+                        _ = control.cpu.mem.peek16(@intCast(addr)) catch break false;
+                    } else true;
+                    if (!mapped or job.failed) {
+                        result.verified = false;
+                        result.message = "unmapped address";
+                        point.deinit(gpa);
+                        continue;
+                    }
+                    point.id = server.next_breakpoint_id;
+                    point.source = job.source;
+                    server.next_breakpoint_id += 1;
+                    result.id = point.id;
+                    server.breakpoints.append(gpa, point.*) catch {
+                        point.deinit(gpa);
+                        job.failed = true;
+                    };
+                }
+                job.failed = !server.installBreakpoints(control) or job.failed;
+            }
+        };
+        var job: Job = .{ .server = self, .kind = kind, .source = source_index, .pending = pending, .results = results };
+        target.inspect(&job);
+        return !job.failed;
+    }
+
+    /// Sets the addresses of `breakpoints` in `control`, clears the others.
+    /// With `mutex` held, from a job. False when out of memory.
+    fn installBreakpoints(self: *Server, control: *Control) bool {
+        var wanted: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        for (self.breakpoints.items) |point| {
+            for (point.addresses) |addr| wanted.put(self.gpa, addr, {}) catch {
+                wanted.deinit(self.gpa);
+                return false;
+            };
+        }
+        for (self.installed.keys()) |addr| {
+            if (!wanted.contains(addr)) control.clearBreakpoint(@intCast(addr));
+        }
+        var ok = true;
+        for (wanted.keys()) |addr| control.setBreakpoint(@intCast(addr)) catch {
+            ok = false;
+        };
+        self.installed.deinit(self.gpa);
+        self.installed = wanted;
+        return ok;
+    }
+
+    fn setBreakpoints(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const SourceBreakpoint = struct {
+            line: u32,
+            condition: ?[]const u8 = null,
+            hitCondition: ?[]const u8 = null,
+            logMessage: ?[]const u8 = null,
+        };
+        const Arguments = struct {
+            source: struct { path: ?[]const u8 = null, name: ?[]const u8 = null },
+            breakpoints: []const SourceBreakpoint = &.{},
+        };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const path = arguments.source.path orelse return self.fail(request, "source without a path");
+        const basename = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |at| path[at + 1 ..] else path;
+        const editor_source: sources.Source = .{ .name = arguments.source.name orelse basename, .path = path };
+        const results = arena.alloc(BreakpointResult, arguments.breakpoints.len) catch return self.fail(request, "out of memory");
+        const build_path = self.paths.toBuild(arena, path) catch return self.fail(request, "out of memory");
+        const source_index = target.program.findSource(build_path);
+
+        var pending: std.ArrayList(Breakpoint) = .empty;
+        var pending_results: std.ArrayList(*BreakpointResult) = .empty;
+        for (arguments.breakpoints, results) |point, *result| {
+            result.* = .{ .verified = true, .source = editor_source, .line = point.line };
+            const index = source_index orelse {
+                result.* = .{ .verified = false, .source = editor_source, .line = point.line, .message = "no code from this file in the program" };
+                continue;
+            };
+            const code = (target.program.lineCode(arena, index, point.line) catch return self.fail(request, "out of memory")) orelse {
+                result.* = .{ .verified = false, .source = editor_source, .line = point.line, .message = "no code at or after this line" };
+                continue;
+            };
+            result.line = code.line;
+            result.instructionReference = views.formatAddress(arena, code.addresses[0]) catch return self.fail(request, "out of memory");
+            const options: BreakpointOptions = .{ .condition = point.condition, .hitCondition = point.hitCondition, .logMessage = point.logMessage };
+            const breakpoint = (self.newBreakpoint(.source, code.addresses, options, result) catch return self.fail(request, "out of memory")) orelse continue;
+            pending.append(arena, breakpoint) catch return self.fail(request, "out of memory");
+            pending_results.append(arena, result) catch return self.fail(request, "out of memory");
+        }
+        // A file the program does not know has no breakpoint to replace.
+        if (source_index) |index| {
+            if (!self.replaceBreakpoints(target, .source, index, pending.items, pending_results.items)) return self.fail(request, "out of memory");
+        }
+        self.respond(request, .{ .breakpoints = results });
+    }
+
+    fn setFunctionBreakpoints(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const FunctionBreakpoint = struct {
+            name: []const u8,
+            condition: ?[]const u8 = null,
+            hitCondition: ?[]const u8 = null,
+        };
+        const arguments = self.argumentsOf(request, struct { breakpoints: []const FunctionBreakpoint }, arena) orelse return;
+        const results = arena.alloc(BreakpointResult, arguments.breakpoints.len) catch return self.fail(request, "out of memory");
+        var pending: std.ArrayList(Breakpoint) = .empty;
+        var pending_results: std.ArrayList(*BreakpointResult) = .empty;
+        for (arguments.breakpoints, results) |point, *result| {
+            const addr = target.program.functionBreakpointByName(std.mem.trim(u8, point.name, " ")) orelse {
+                result.* = .{ .verified = false, .message = "no such function" };
+                continue;
+            };
+            result.* = .{
+                .verified = true,
+                .instructionReference = views.formatAddress(arena, addr) catch return self.fail(request, "out of memory"),
+            };
+            if (target.program.locate(addr)) |location| {
+                result.source = sources.sourceOf(arena, target.program, self.paths, location.source) catch return self.fail(request, "out of memory");
+                result.line = location.line;
+            }
+            const options: BreakpointOptions = .{ .condition = point.condition, .hitCondition = point.hitCondition };
+            const breakpoint = (self.newBreakpoint(.function, &.{addr}, options, result) catch return self.fail(request, "out of memory")) orelse continue;
+            pending.append(arena, breakpoint) catch return self.fail(request, "out of memory");
+            pending_results.append(arena, result) catch return self.fail(request, "out of memory");
+        }
+        if (!self.replaceBreakpoints(target, .function, 0, pending.items, pending_results.items)) return self.fail(request, "out of memory");
+        self.respond(request, .{ .breakpoints = results });
+    }
+
     fn setInstructionBreakpoints(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
         defer self.release();
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const Arguments = struct {
-            breakpoints: []const struct { instructionReference: []const u8, offset: i64 = 0 },
+        const InstructionBreakpoint = struct {
+            instructionReference: []const u8,
+            offset: i64 = 0,
+            condition: ?[]const u8 = null,
+            hitCondition: ?[]const u8 = null,
         };
-        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
-
-        const Result = struct { id: ?u32 = null, verified: bool, instructionReference: ?[]const u8 = null, message: ?[]const u8 = null };
-        const results = arena.alloc(Result, arguments.breakpoints.len) catch return self.fail(request, "out of memory");
-        var addresses: std.ArrayList(u32) = .empty;
+        const arguments = self.argumentsOf(request, struct { breakpoints: []const InstructionBreakpoint }, arena) orelse return;
+        const results = arena.alloc(BreakpointResult, arguments.breakpoints.len) catch return self.fail(request, "out of memory");
+        var pending: std.ArrayList(Breakpoint) = .empty;
+        var pending_results: std.ArrayList(*BreakpointResult) = .empty;
         for (arguments.breakpoints, results) |point, *result| {
             const base = target.program.resolve(point.instructionReference) orelse {
                 result.* = .{ .verified = false, .message = "unknown address or symbol" };
@@ -446,53 +812,121 @@ pub const Server = struct {
             };
             // Offsets count words, as addresses do.
             const addr: u32 = @truncate(@as(u64, @bitCast(@as(i64, base.addr) +% point.offset)) & 0x3F_FFFF);
-            addresses.append(arena, addr) catch return self.fail(request, "out of memory");
             result.* = .{ .verified = true, .instructionReference = views.formatAddress(arena, addr) catch return self.fail(request, "out of memory") };
+            const options: BreakpointOptions = .{ .condition = point.condition, .hitCondition = point.hitCondition };
+            const breakpoint = (self.newBreakpoint(.instruction, &.{addr}, options, result) catch return self.fail(request, "out of memory")) orelse continue;
+            pending.append(arena, breakpoint) catch return self.fail(request, "out of memory");
+            pending_results.append(arena, result) catch return self.fail(request, "out of memory");
         }
+        if (!self.replaceBreakpoints(target, .instruction, 0, pending.items, pending_results.items)) return self.fail(request, "out of memory");
+        self.respond(request, .{ .breakpoints = results });
+    }
 
+    fn setExceptionBreakpoints(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const arguments = self.argumentsOf(request, struct { filters: []const []const u8 }, arena) orelse return;
+        var exceptions: points.Exceptions = .empty;
+        const results = arena.alloc(BreakpointResult, arguments.filters.len) catch return self.fail(request, "out of memory");
+        for (arguments.filters, results) |name, *result| {
+            for (exception_filters) |filter| {
+                if (!std.mem.eql(u8, filter.filter, name)) continue;
+                exceptions.insert(filter.exception);
+                result.* = .{ .verified = true };
+                break;
+            } else result.* = .{ .verified = false, .message = "unknown exception filter" };
+        }
         const Job = struct {
-            server: *Server,
-            addresses: []const u32,
-            mapped: []bool,
-            failed: bool = false,
-
+            exceptions: points.Exceptions,
             fn run(job: *@This(), control: *Control) void {
-                const server = job.server;
-                for (server.instruction_breakpoints.items) |point| control.clearBreakpoint(@intCast(point.addr));
-                for (job.addresses, job.mapped) |addr, *mapped| {
-                    mapped.* = if (control.cpu.mem.peek16(@intCast(addr))) |_| true else |_| false;
-                    if (!mapped.*) continue;
-                    control.setBreakpoint(@intCast(addr)) catch {
-                        job.failed = true;
-                        return;
-                    };
-                }
+                control.setExceptions(job.exceptions);
             }
         };
-        var job: Job = .{
-            .server = self,
-            .addresses = addresses.items,
-            .mapped = arena.alloc(bool, addresses.items.len) catch return self.fail(request, "out of memory"),
-        };
+        var job: Job = .{ .exceptions = exceptions };
         target.inspect(&job);
-        if (job.failed) return self.fail(request, "out of memory");
+        self.respond(request, .{ .breakpoints = results });
+    }
 
+    /// Emulation thread, on a user breakpoint hit: whether it stops.
+    /// Conditions and hit counts are applied; log points print their message
+    /// and do not stop. A condition that does not evaluate stops, with a
+    /// message.
+    fn breakpointStops(ctx: *anyopaque, control: *Control, pc: u22) bool {
+        const self: *Server = @ptrCast(@alignCast(ctx));
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         self.mutex.lockUncancelable(self.io);
-        self.instruction_breakpoints.clearRetainingCapacity();
-        var k: usize = 0;
-        for (results) |*result| {
-            if (!result.verified) continue;
-            defer k += 1;
-            if (!job.mapped[k]) {
-                result.* = .{ .verified = false, .instructionReference = result.instructionReference, .message = "unmapped address" };
+        defer self.mutex.unlock(self.io);
+        const program = self.program orelse return true;
+        var frame: expression.FrameNames = .{ .program = program, .cpu = control.cpu, .arena = arena };
+        const names = frame.names();
+        self.hit_addr = pc;
+        self.hit_len = 0;
+        var stops = false;
+        for (self.breakpoints.items) |*point| {
+            if (std.mem.indexOfScalar(u32, point.addresses, pc) == null) continue;
+            if (point.condition) |condition| {
+                const value = expression.evaluate(condition, names) catch |err| blk: {
+                    self.sendEvent("output", .{
+                        .category = "console",
+                        .output = std.fmt.allocPrint(arena, "breakpoint {d}: condition `{s}`: {t}\n", .{ point.id, condition, err }) catch "",
+                    });
+                    break :blk 1;
+                };
+                if (value == 0) continue;
+            }
+            point.hits +|= 1;
+            if (point.hit_condition) |hit_condition| if (!hit_condition.matches(point.hits)) continue;
+            if (point.log_message) |message| {
+                var text: std.Io.Writer.Allocating = .init(arena);
+                expression.interpolate(&text.writer, message, names) catch {};
+                text.writer.writeByte('\n') catch {};
+                self.sendEvent("output", .{ .category = "console", .output = text.written() });
                 continue;
             }
-            result.id = self.next_breakpoint_id;
-            self.next_breakpoint_id += 1;
-            self.instruction_breakpoints.append(self.gpa, .{ .addr = job.addresses[k], .id = result.id.? }) catch {};
+            if (!stops) self.hit_kind = point.kind;
+            stops = true;
+            if (self.hit_len < max_hit_ids) {
+                self.hit_ids[self.hit_len] = point.id;
+                self.hit_len += 1;
+            }
         }
-        self.mutex.unlock(self.io);
-        self.respond(request, .{ .breakpoints = results });
+        return stops;
+    }
+
+    // Sources (DAP thread).
+
+    fn source(self: *Server, request: Request) void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { source: ?struct { path: ?[]const u8 = null } = null };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const path = (arguments.source orelse return self.fail(request, "source not available")).path orelse
+            return self.fail(request, "source not available");
+        const content = Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(max_source_bytes)) catch blk: {
+            const build_path = self.paths.toBuild(arena, path) catch return self.fail(request, "out of memory");
+            break :blk Io.Dir.cwd().readFileAlloc(self.io, build_path, arena, .limited(max_source_bytes)) catch
+                return self.fail(request, "source not available");
+        };
+        self.respond(request, .{ .content = content });
+    }
+
+    const max_source_bytes = 16 << 20;
+
+    fn loadedSources(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const list = arena.alloc(sources.Source, target.program.sources.len) catch return self.fail(request, "out of memory");
+        for (list, 0..) |*item, index| item.* = sources.sourceOf(arena, target.program, self.paths, @intCast(index)) catch return self.fail(request, "out of memory");
+        self.respond(request, .{ .sources = list });
     }
 
     fn dataBreakpointInfo(self: *Server, request: Request) void {
@@ -718,11 +1152,13 @@ pub const Server = struct {
             levels: u32,
             body: ?views.StackTraceBody = null,
 
+            paths: sources.PathMap,
+
             fn run(job: *@This(), control: *Control) void {
-                job.body = views.stackTrace(job.arena, control.cpu, job.program, job.start, job.levels) catch null;
+                job.body = views.stackTrace(job.arena, control.cpu, job.program, job.paths, job.start, job.levels) catch null;
             }
         };
-        var job: Job = .{ .arena = arena, .program = target.program, .start = arguments.startFrame, .levels = arguments.levels };
+        var job: Job = .{ .arena = arena, .program = target.program, .start = arguments.startFrame, .levels = arguments.levels, .paths = self.paths };
         target.inspect(&job);
         self.respond(request, job.body orelse return self.fail(request, "out of memory"));
     }
@@ -828,6 +1264,7 @@ pub const Server = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         control.on_stop = .{ .ctx = self, .call = onStop };
+        control.breakpoint_filter = .{ .ctx = self, .stops = breakpointStops };
         self.control = control;
         self.program = program;
         self.start = null;
@@ -846,7 +1283,10 @@ pub const Server = struct {
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.control) |control| control.on_stop = null;
+        if (self.control) |control| {
+            control.on_stop = null;
+            control.breakpoint_filter = null;
+        }
         self.control = null;
         self.program = null;
         if (self.phase != .closed) self.phase = .ended;
@@ -866,25 +1306,22 @@ pub const Server = struct {
             if (self.terminating) return;
         }
         var description: [48]u8 = undefined;
-        var hit: [1]u32 = undefined;
+        var hit: [max_hit_ids]u32 = undefined;
         const body: StoppedBody = switch (stop) {
             // Reported by `configurationDone` when asked for.
             .entry => return,
             .pause => .{ .reason = "pause" },
             .step => .{ .reason = "step" },
             .breakpoint => |addr| blk: {
-                // The end of `next` / `stepOut` (temporary breakpoint).
-                const owners = control.breakpoints.entries.get(addr) orelse break :blk .{ .reason = "step" };
-                if (!owners.user) break :blk .{ .reason = "step" };
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                for (self.instruction_breakpoints.items) |point| {
-                    if (point.addr == addr) {
-                        hit[0] = point.id;
-                        break :blk .{ .reason = "instruction breakpoint", .hitBreakpointIds = &hit };
-                    }
-                }
-                break :blk .{ .reason = "breakpoint" };
+                const hit_addr = self.hit_addr;
+                self.hit_addr = null;
+                // Else the end of `next` / `stepOut` (temporary breakpoint),
+                // where a user breakpoint did not stop.
+                if (hit_addr != addr or self.hit_len == 0) break :blk .{ .reason = "step" };
+                @memcpy(hit[0..self.hit_len], self.hit_ids[0..self.hit_len]);
+                break :blk .{ .reason = Breakpoint.reason(self.hit_kind), .hitBreakpointIds = hit[0..self.hit_len] };
             },
             .watchpoint => |access| blk: {
                 const text = std.fmt.bufPrint(&description, "{s} at 0x{x:0>6}", .{ @tagName(access.access), access.addr }) catch unreachable;
@@ -892,11 +1329,19 @@ pub const Server = struct {
                 defer self.mutex.unlock(self.io);
                 if (access.index < self.data_breakpoints.items.len) {
                     hit[0] = self.data_breakpoints.items[access.index].id;
-                    break :blk .{ .reason = "data breakpoint", .description = text, .hitBreakpointIds = &hit };
+                    break :blk .{ .reason = "data breakpoint", .description = text, .hitBreakpointIds = hit[0..1] };
                 }
                 break :blk .{ .reason = "data breakpoint", .description = text };
             },
             .software_breakpoint => .{ .reason = "breakpoint", .description = "ESTOP" },
+            .exception => |exception| blk: {
+                const text = switch (exception) {
+                    .illegal_instruction => "illegal instruction",
+                    .nmi => "NMI",
+                    .watchdog_reset => "watchdog reset",
+                };
+                break :blk .{ .reason = "exception", .description = text, .text = text };
+            },
         };
         self.sendEvent("stopped", body);
     }
@@ -904,6 +1349,7 @@ pub const Server = struct {
     const StoppedBody = struct {
         reason: []const u8,
         description: ?[]const u8 = null,
+        text: ?[]const u8 = null,
         threadId: u32 = thread_id,
         allThreadsStopped: bool = true,
         hitBreakpointIds: ?[]const u32 = null,
@@ -1316,6 +1762,136 @@ test "scripted client: instruction breakpoint, registers, memory, disassembly, s
     const watched = (try client.event("stopped")).get("body").?.object;
     try testing.expectEqualStrings("data breakpoint", watched.get("reason").?.string);
     try testing.expectEqual(data_point.get("id").?.integer, watched.get("hitBreakpointIds").?.array.items[0].integer);
+
+    const disconnect_seq = try client.request("disconnect", null);
+    _ = try client.event("exited");
+    _ = try client.event("terminated");
+    _ = try successBody(&client, disconnect_seq);
+    try session.finish();
+}
+
+/// First frame of a `stackTrace` answer.
+fn topFrame(client: *Client) !json.ObjectMap {
+    const trace = try successBody(client, try client.request("stackTrace", .{ .threadId = 1 }));
+    return trace.get("stackFrames").?.array.items[0].object;
+}
+
+/// Runs a step request and returns the top frame where it stopped.
+fn stepAndLocate(client: *Client, command: []const u8) !json.ObjectMap {
+    _ = try successBody(client, try client.request(command, .{ .threadId = 1 }));
+    try testing.expectEqualStrings("step", (try client.event("stopped")).get("body").?.object.get("reason").?.string);
+    return topFrame(client);
+}
+
+test "scripted client: source breakpoints, conditions and log points, line steps, backtrace" {
+    // Build directory of `main.c`, mapped to another one for the editor.
+    var image = try @import("../../elf.zig").Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
+    defer image.deinit(testing.allocator);
+    var program = try Program.init(testing.allocator, &.{&image});
+    defer program.deinit(testing.allocator);
+    const build_main = program.sources[program.findSource("main.c").?];
+    const build_dir = build_main[0 .. std.mem.lastIndexOfScalar(u8, build_main, '/').?];
+    const local_main = "/local/led_blink/main.c";
+
+    var session: Session = undefined;
+    session.emulation_result = {};
+    const port = try session.start();
+    var client: Client = undefined;
+    try client.connect(port);
+    defer client.deinit();
+
+    const capabilities = try successBody(&client, try client.request("initialize", .{ .adapterID = "c2kemu" }));
+    try testing.expect(capabilities.get("supportsConditionalBreakpoints").?.bool);
+    try testing.expect(capabilities.get("supportsFunctionBreakpoints").?.bool);
+    try testing.expectEqual(3, capabilities.get("exceptionBreakpointFilters").?.array.items.len);
+    var source_map: json.ObjectMap = .empty;
+    try source_map.put(client.arena.allocator(), build_dir, .{ .string = "/local/led_blink" });
+    _ = try successBody(&client, try client.request("launch", .{
+        .program = "led_blink.out",
+        .max_cycles = 100_000_000,
+        .sourceMap = json.Value{ .object = source_map },
+    }));
+    _ = try client.event("initialized");
+
+    // Line 20: second hit only (never). Line 21: log point. Line 22 (blank):
+    // moved to line 23.
+    const set = try successBody(&client, try client.request("setBreakpoints", .{
+        .source = .{ .path = local_main },
+        .breakpoints = .{
+            .{ .line = 20, .hitCondition = "2" },
+            .{ .line = 21, .logMessage = "clock {$sp > 0}" },
+            .{ .line = 22 },
+        },
+    }));
+    const placed = set.get("breakpoints").?.array.items;
+    try testing.expectEqual(3, placed.len);
+    for (placed) |item| try testing.expect(item.object.get("verified").?.bool);
+    const line_23 = placed[2].object;
+    try testing.expectEqual(23, line_23.get("line").?.integer);
+    try testing.expectEqualStrings(local_main, line_23.get("source").?.object.get("path").?.string);
+    const unknown_file = try successBody(&client, try client.request("setBreakpoints", .{
+        .source = .{ .path = "/local/absent.c" },
+        .breakpoints = .{.{ .line = 1 }},
+    }));
+    try testing.expect(!unknown_file.get("breakpoints").?.array.items[0].object.get("verified").?.bool);
+
+    // `SysCtl_delay` runs during `SysCtl_setClock` (line 21), with short delays.
+    const functions = try successBody(&client, try client.request("setFunctionBreakpoints", .{
+        .breakpoints = .{ .{ .name = "SysCtl_delay", .condition = "$acc > 1000000" }, .{ .name = "no_such_function" } },
+    }));
+    const function_points = functions.get("breakpoints").?.array.items;
+    try testing.expect(function_points[0].object.get("verified").?.bool);
+    try testing.expect(!function_points[1].object.get("verified").?.bool);
+    const exceptions = try successBody(&client, try client.request("setExceptionBreakpoints", .{ .filters = .{ "illegal_instruction", "bogus" } }));
+    try testing.expect(exceptions.get("breakpoints").?.array.items[0].object.get("verified").?.bool);
+    try testing.expect(!exceptions.get("breakpoints").?.array.items[1].object.get("verified").?.bool);
+
+    _ = try successBody(&client, try client.request("configurationDone", null));
+    const logged = (try client.event("output")).get("body").?.object;
+    try testing.expectEqualStrings("console", logged.get("category").?.string);
+    try testing.expectEqualStrings("clock 1\n", logged.get("output").?.string);
+    const stopped = (try client.event("stopped")).get("body").?.object;
+    try testing.expectEqualStrings("breakpoint", stopped.get("reason").?.string);
+    try testing.expectEqual(line_23.get("id").?.integer, stopped.get("hitBreakpointIds").?.array.items[0].integer);
+
+    var top = try topFrame(&client);
+    try testing.expectEqualStrings("main", top.get("name").?.string);
+    try testing.expectEqualStrings(local_main, top.get("source").?.object.get("path").?.string);
+    try testing.expectEqual(23, top.get("line").?.integer);
+
+    // Into `GPIO_setPadConfig` (gpio.c), past its prologue; main below it,
+    // on the call.
+    top = try stepAndLocate(&client, "stepIn");
+    try testing.expectEqualStrings("GPIO_setPadConfig", top.get("name").?.string);
+    try testing.expectEqualStrings("gpio.c", top.get("source").?.object.get("name").?.string);
+    try testing.expectEqual(150, top.get("line").?.integer);
+    const trace = try successBody(&client, try client.request("stackTrace", .{ .threadId = 1 }));
+    const caller = trace.get("stackFrames").?.array.items[1].object;
+    try testing.expectEqualStrings("main", caller.get("name").?.string);
+    try testing.expectEqual(23, caller.get("line").?.integer);
+
+    // Out, back in main after the call.
+    top = try stepAndLocate(&client, "stepOut");
+    try testing.expectEqualStrings("main", top.get("name").?.string);
+    const after_call = top.get("line").?.integer;
+    try testing.expect(after_call == 23 or after_call == 24);
+
+    // Over the calls of lines 24 and 25, to the loop.
+    if (after_call == 23) top = try stepAndLocate(&client, "next");
+    try testing.expectEqual(24, top.get("line").?.integer);
+    top = try stepAndLocate(&client, "next");
+    try testing.expectEqual(25, top.get("line").?.integer);
+    top = try stepAndLocate(&client, "next");
+    try testing.expectEqualStrings("main", top.get("name").?.string);
+    try testing.expectEqual(29, top.get("line").?.integer);
+
+    // Instruction granularity: one instruction, still on line 29.
+    const before = top.get("instructionPointerReference").?.string;
+    _ = try successBody(&client, try client.request("stepIn", .{ .threadId = 1, .granularity = "instruction" }));
+    _ = try client.event("stopped");
+    top = try topFrame(&client);
+    try testing.expect(!std.mem.eql(u8, before, top.get("instructionPointerReference").?.string));
+    try testing.expectEqual(29, top.get("line").?.integer);
 
     const disconnect_seq = try client.request("disconnect", null);
     _ = try client.event("exited");

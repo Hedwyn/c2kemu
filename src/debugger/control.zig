@@ -10,6 +10,12 @@
 //! runs on the emulation thread or while it waits: other threads go through
 //! `exclusive`.
 //!
+//! Source-level steps are driven by a `Stepper` (`stepping.zig`), asked
+//! before each instruction whether to step, run to an address or stop; the
+//! instructions it steps through run in slices too, so halt requests and
+//! other threads' jobs are served during long steps. User breakpoints may be
+//! conditional: a `BreakpointFilter` decides whether a hit stops.
+//!
 //! Peripherals freeze while the CPU is stopped: devices only advance with
 //! emulated time. Per-peripheral emulation modes (FREE / SOFT bits keeping a
 //! timer running on halt) are not modelled.
@@ -40,6 +46,8 @@ pub const Stop = union(enum) {
     watchpoint: points.Hit,
     /// ESTOP0 / ESTOP1 at the given address; PC already past it.
     software_breakpoint: Address,
+    /// Caught exception (`setExceptions`).
+    exception: points.Exception,
 };
 
 /// What the front end asks a stopped CPU to do.
@@ -52,8 +60,35 @@ pub const Command = union(enum) {
     /// Run until PC reaches `pc` with SP at most `max_sp` (step over a call,
     /// step out of a function), or until another stop.
     run_to: RunTo,
+    /// Step as `stepper` says until it stops (ends with `Stop.step`) or
+    /// another stop. The stepper must stay valid until the CPU stops.
+    step_with: Stepper,
     /// Stop the run (end of the debug session).
     terminate,
+};
+
+/// Drives a `Command.step_with`.
+pub const Stepper = struct {
+    ctx: *anyopaque,
+    /// Called on the emulation thread, the CPU between two instructions:
+    /// what to do next.
+    next: *const fn (ctx: *anyopaque, control: *Control) StepAction,
+};
+
+pub const StepAction = union(enum) {
+    /// Execute the instruction at PC.
+    step,
+    /// Run until PC reaches the address (or another stop), then ask again.
+    run_to: RunTo,
+    /// End the command: `Stop.step`.
+    stop,
+};
+
+/// Decides whether a user breakpoint hit stops the CPU (conditions, hit
+/// counts, log points). Called on the emulation thread.
+pub const BreakpointFilter = struct {
+    ctx: *anyopaque,
+    stops: *const fn (ctx: *anyopaque, control: *Control, pc: Address) bool,
 };
 
 pub const RunTo = struct {
@@ -62,6 +97,8 @@ pub const RunTo = struct {
     /// SP and do not stop.
     max_sp: u16 = std.math.maxInt(u16),
 };
+
+pub const RunError = cpu_mod.Error || std.mem.Allocator.Error;
 
 /// Called on the emulation thread.
 pub const Hook = struct {
@@ -84,6 +121,12 @@ pub const Control = struct {
     watches: points.Watches = .{},
     /// SP bound of the pending `run_to`.
     run_to_max_sp: ?u16 = null,
+    /// Pending `step_with`.
+    stepper: ?Stepper = null,
+    /// The stepper's `run_to` is under way: the CPU runs freely meanwhile.
+    stepper_running: bool = false,
+    /// Null: every user breakpoint hit stops.
+    breakpoint_filter: ?BreakpointFilter = null,
     /// Set by any thread, taken between slices.
     halt_requested: std.atomic.Value(bool) = .init(false),
     /// Jobs posted by `exclusive`, taken between slices.
@@ -181,14 +224,62 @@ pub const Control = struct {
         self.cpu.mem.applyWatches(self.gpa, null) catch unreachable;
     }
 
+    /// Exceptions the CPU stops on.
+    pub fn setExceptions(self: *Control, exceptions: points.Exceptions) void {
+        self.cpu.mem.catch_exceptions = exceptions;
+    }
+
     // Running: emulation thread.
 
     /// Runs the CPU until `max_cycles` or a stop. Debugger stops are returned
     /// (the CPU then waits for `execute`); other CPU events cannot happen.
-    pub fn runSlice(self: *Control, max_cycles: u64) cpu_mod.Error!?Stop {
+    pub fn runSlice(self: *Control, max_cycles: u64) RunError!?Stop {
+        if (self.stepper != null and !self.stepper_running) return self.continueStepping(max_cycles, false);
         const cpu = self.cpu;
         const event = try cpu.run(max_cycles);
         return self.stopOf(event);
+    }
+
+    /// Steps under the stepper until it stops, another stop, `max_cycles`
+    /// (null: the CPU runs on) or a `run_to` of the stepper (null too: the
+    /// CPU runs freely until its breakpoint). `off_breakpoint`: PC is where
+    /// the CPU stopped, a breakpoint there is not hit again.
+    fn continueStepping(self: *Control, max_cycles: u64, off_breakpoint: bool) RunError!?Stop {
+        const cpu = self.cpu;
+        var bypass = off_breakpoint;
+        while (true) {
+            if (!bypass) if (self.breakpoints.entries.get(cpu.pc)) |owners| {
+                if (owners.user and self.userBreakpointStops(cpu.pc)) {
+                    self.clearTemporary();
+                    return .{ .breakpoint = cpu.pc };
+                }
+            };
+            bypass = false;
+            const stepper = self.stepper orelse return .step;
+            switch (stepper.next(stepper.ctx, self)) {
+                .stop => {
+                    self.clearTemporary();
+                    return .step;
+                },
+                .step => if (try self.stopOf(try cpu.stepBypassing())) |stop| return stop,
+                .run_to => |target| {
+                    try self.addTemporary(target);
+                    self.stepper_running = true;
+                    return self.stopOf(try cpu.stepBypassing());
+                },
+            }
+            if (cpu.cycles >= max_cycles) return null;
+        }
+    }
+
+    fn addTemporary(self: *Control, target: RunTo) !void {
+        if (try self.breakpoints.add(self.gpa, target.pc, .temporary)) self.cpu.mem.invalidateCode(target.pc);
+        self.run_to_max_sp = target.max_sp;
+    }
+
+    fn userBreakpointStops(self: *Control, pc: Address) bool {
+        const filter = self.breakpoint_filter orelse return true;
+        return filter.stops(filter.ctx, self, pc);
     }
 
     /// The stop `event` (from `Cpu.run` or `Cpu.step`) amounts to, null for
@@ -211,15 +302,28 @@ pub const Control = struct {
                 cpu.mem.watch_hit = null;
                 return .{ .watchpoint = hit };
             },
+            .exception => {
+                self.clearTemporary();
+                const exception = cpu.mem.caught.?;
+                cpu.mem.caught = null;
+                return .{ .exception = exception };
+            },
             .breakpoint => {
                 const owners = self.breakpoints.entries.get(cpu.pc).?;
-                if (!owners.user) {
-                    if (cpu.sp > self.run_to_max_sp orelse std.math.maxInt(u16)) {
-                        // Recursive call: not the awaited frame yet.
-                        return self.stopOf(try cpu.stepBypassing());
-                    }
+                if (owners.user and self.userBreakpointStops(cpu.pc)) {
+                    self.clearTemporary();
+                    return .{ .breakpoint = cpu.pc };
                 }
+                // A `run_to` deeper than its frame (recursive call) or a
+                // user breakpoint that does not stop: go on past it.
+                if (!owners.temporary or cpu.sp > self.run_to_max_sp orelse std.math.maxInt(u16))
+                    return self.stopOf(try cpu.stepBypassing());
                 self.clearTemporary();
+                if (self.stepper != null) {
+                    // The stepper's `run_to` is over: it decides what follows.
+                    self.stepper_running = false;
+                    return null;
+                }
                 return .{ .breakpoint = cpu.pc };
             },
         }
@@ -230,17 +334,31 @@ pub const Control = struct {
     /// (then through `runSlice`).
     pub fn execute(self: *Control, command: Command) !?Stop {
         const cpu = self.cpu;
+        // A reset held by a caught watchdog reset happens first.
+        cpu.releaseHeldReset();
         switch (command) {
             .resume_run => {},
             .step => return try self.stopOf(try cpu.stepBypassing()) orelse .step,
-            .run_to => |target| {
-                if (try self.breakpoints.add(self.gpa, target.pc, .temporary)) cpu.mem.invalidateCode(target.pc);
-                self.run_to_max_sp = target.max_sp;
+            .run_to => |target| try self.addTemporary(target),
+            .step_with => |stepper| {
+                self.stepper = stepper;
+                return self.continueStepping(cpu.cycles +| stepping_slice_cycles, true);
             },
             .terminate => return null,
         }
         // Off the breakpoint the CPU stopped on, if any.
         return self.stopOf(try cpu.stepBypassing());
+    }
+
+    /// Cycles a `step_with` runs before the CPU is handed to the run loop.
+    const stepping_slice_cycles = 100_000;
+
+    /// The command under way is over: its temporary breakpoint and stepper
+    /// go.
+    fn endCommand(self: *Control) void {
+        self.clearTemporary();
+        self.stepper = null;
+        self.stepper_running = false;
     }
 
     /// `run_to` target stepping over the instruction at PC when it is a call:
@@ -300,6 +418,7 @@ pub const Control = struct {
     pub fn waitResume(self: *Control, first: Stop) !bool {
         var stop = first;
         while (true) {
+            self.endCommand();
             const command = blk: {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
@@ -612,4 +731,142 @@ test "halt request from another thread stops between slices; exclusive access wh
     try testing.expect(b.control.send(.terminate));
     thread.join();
     try testing.expectEqual(Control.State.exited, b.control.state);
+}
+
+/// Runs `control` until it stops, at most `max_cycles` from now.
+fn runToStop(control: *Control, max_cycles: u64) !Stop {
+    const limit = control.cpu.cycles + max_cycles;
+    while (control.cpu.cycles < limit) {
+        if (try control.runSlice(@min(limit, control.cpu.cycles + 100_000))) |stop| return stop;
+    }
+    return error.NoStop;
+}
+
+/// Counts its calls; stops at the `stop_at`th, runs to `run_to` at the first.
+const TestStepper = struct {
+    calls: u32 = 0,
+    stop_at: u32,
+    run_to: ?RunTo = null,
+
+    fn stepper(self: *TestStepper) Stepper {
+        return .{ .ctx = self, .next = next };
+    }
+
+    fn next(ctx: *anyopaque, _: *Control) StepAction {
+        const self: *TestStepper = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.calls == self.stop_at) return .stop;
+        if (self.calls == 1) if (self.run_to) |target| return .{ .run_to = target };
+        return .step;
+    }
+};
+
+test "step_with: steps and runs as the stepper says, then stops" {
+    // LCR 0x8010; NOP; NOP; ESTOP0 ... 0x8010: NOP; LRETR.
+    var code: [0x12]u16 = @splat(0x7700);
+    code[0] = 0x7640;
+    code[1] = 0x8010;
+    code[4] = 0x7625;
+    code[0x11] = 0x0006;
+    var b = try Bench.init(&code);
+    defer b.deinit();
+    try b.control.setBreakpoint(0x8000);
+    _ = try runToStop(&b.control, 1_000);
+
+    // Over the call (run_to), then two steps: past both NOPs.
+    var over: TestStepper = .{ .stop_at = 4, .run_to = b.control.stepOverTarget().? };
+    const first = try b.control.execute(.{ .step_with = over.stepper() });
+    const stop = first orelse try runToStop(&b.control, 1_000);
+    try testing.expectEqual(Stop.step, stop);
+    try testing.expectEqual(0x8004, b.cpu.pc);
+    try testing.expectEqual(4, over.calls);
+    try testing.expect(!b.control.breakpoints.contains(0x8002));
+
+    // A user breakpoint met while stepping stops the step.
+    b.control.endCommand();
+    try b.control.setBreakpoint(0x8000);
+    b.cpu.pc = 0x8002;
+    try b.control.setBreakpoint(0x8003);
+    var steps: TestStepper = .{ .stop_at = 100 };
+    try testing.expectEqual(Stop{ .breakpoint = 0x8003 }, (try b.control.execute(.{ .step_with = steps.stepper() })).?);
+}
+
+test "breakpoint filter: hits it rejects run on" {
+    var b = try Bench.init(&loop_program);
+    defer b.deinit();
+    const Filter = struct {
+        hits: u32 = 0,
+        fn stops(ctx: *anyopaque, _: *Control, _: Address) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.hits += 1;
+            return self.hits == 3;
+        }
+    };
+    var filter: Filter = .{};
+    b.control.breakpoint_filter = .{ .ctx = &filter, .stops = Filter.stops };
+    // Loop start: the third pass stops.
+    try b.control.setBreakpoint(0x8003);
+    try testing.expectEqual(Stop{ .breakpoint = 0x8003 }, try runToStop(&b.control, 1_000));
+    try testing.expectEqual(3, filter.hits);
+    try testing.expectEqual(8, b.cpu.acc);
+}
+
+test "exception: illegal instruction stops in the trap handler, resume returns from it" {
+    // Unassigned opcode, then ESTOP0 at the return address. 0x8100: IRET.
+    var code: [0x101]u16 = @splat(0x7700);
+    code[0] = 0xE5FF;
+    code[1] = 0x7625;
+    code[0x100] = 0x7602;
+    var b = try Bench.init(&code);
+    defer b.deinit();
+    b.cpu.st1.vmap = false;
+    try b.mem.write32(2 * cpu_mod.illegal_vector, 0x8100);
+    b.control.setExceptions(.initOne(.illegal_instruction));
+    try testing.expectEqual(Stop{ .exception = .illegal_instruction }, try runToStop(&b.control, 1_000));
+    try testing.expectEqual(0x8100, b.cpu.pc);
+    const resumed = try b.control.execute(.resume_run) orelse try runToStop(&b.control, 1_000);
+    try testing.expectEqual(Stop{ .software_breakpoint = 0x8001 }, resumed);
+}
+
+test "exception: NMI stops in its handler, the NMI watchdog reset waits for resume" {
+    const elf_mod = @import("../elf.zig");
+    const loader = @import("../loader.zig");
+    const trace = @import("../trace.zig");
+    const Peripherals = @import("../peripherals.zig").Peripherals;
+    const TimeBase = @import("../timebase.zig").TimeBase;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("nmi_watchdog_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try bus.begin(arena);
+    var control: Control = .init(arena, testing.io, &cpu);
+    try control.attach();
+    control.setExceptions(.initMany(&.{ .nmi, .watchdog_reset }));
+
+    // Both NMIs of the example (vector 18), then the NMI watchdog reset.
+    for (0..2) |_| {
+        const stop = if (cpu.cycles == 0) try runToStop(&control, 2_000_000) else try control.execute(.resume_run) orelse try runToStop(&control, 2_000_000);
+        try testing.expectEqual(Stop{ .exception = .nmi }, stop);
+        try testing.expectEqual(18, cpu.int_vector);
+        try testing.expectEqual(1, cpu.int_depth);
+    }
+    const reset_stop = try control.execute(.resume_run) orelse try runToStop(&control, 2_000_000);
+    try testing.expectEqual(Stop{ .exception = .watchdog_reset }, reset_stop);
+    const resets = periph.reset_controller.reset_count;
+    try testing.expectEqual(.nmiwdrs, cpu.held_reset.?);
+    // Resumed: the reset happens first.
+    try testing.expectEqual(Stop.step, (try control.execute(.step)).?);
+    try testing.expectEqual(resets + 1, periph.reset_controller.reset_count);
+    try testing.expectEqual(null, cpu.held_reset);
 }

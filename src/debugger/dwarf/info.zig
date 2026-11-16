@@ -71,9 +71,20 @@ pub const Function = struct {
     }
 };
 
+/// Compilation unit of `.debug_info`, as far as source paths need it.
+pub const Unit = struct {
+    /// Offset of the unit's line program in `.debug_line` (`DW_AT_stmt_list`).
+    line_offset: ?u32 = null,
+    /// Directory relative source paths of the unit start from
+    /// (`DW_AT_comp_dir`).
+    comp_dir: ?[]const u8 = null,
+};
+
 pub const Symbols = struct {
     /// Sorted by `low_pc`.
     functions: []Function,
+    /// Indexed by `Function.unit`; empty for the symbol table.
+    units: []Unit = &.{},
 
     /// DWARF functions of `image`, or its symbol table when it has no (or an
     /// empty) `.debug_info`.
@@ -84,7 +95,8 @@ pub const Symbols = struct {
             const str = if (image.findSection(".debug_str")) |section| section.data else &.{};
             const symbols = try fromDwarf(gpa, info.?.data, abbrev.?.data, str);
             if (symbols.functions.len != 0) return symbols;
-            gpa.free(symbols.functions);
+            var empty = symbols;
+            empty.deinit(gpa);
         }
         return fromSymbolTable(gpa, image);
     }
@@ -94,6 +106,8 @@ pub const Symbols = struct {
     pub fn fromDwarf(gpa: std.mem.Allocator, info: []const u8, abbrev: []const u8, str: []const u8) ParseError!Symbols {
         var functions: std.ArrayList(Function) = .empty;
         errdefer functions.deinit(gpa);
+        var units: std.ArrayList(Unit) = .empty;
+        errdefer units.deinit(gpa);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
 
@@ -101,10 +115,12 @@ pub const Symbols = struct {
         var unit_index: u32 = 0;
         while (reader.pos < info.len) : (unit_index += 1) {
             _ = arena.reset(.retain_capacity);
-            try parseUnit(gpa, arena.allocator(), &reader, abbrev, str, unit_index, &functions);
+            try units.append(gpa, try parseUnit(gpa, arena.allocator(), &reader, abbrev, str, unit_index, &functions));
         }
         std.mem.sort(Function, functions.items, {}, functionLessThan);
-        return .{ .functions = try functions.toOwnedSlice(gpa) };
+        const sorted = try functions.toOwnedSlice(gpa);
+        errdefer gpa.free(sorted);
+        return .{ .functions = sorted, .units = try units.toOwnedSlice(gpa) };
     }
 
     /// Functions rebuilt from the `func` symbols of the ELF symbol table. A symbol
@@ -158,6 +174,7 @@ pub const Symbols = struct {
 
     pub fn deinit(self: *Symbols, gpa: std.mem.Allocator) void {
         gpa.free(self.functions);
+        gpa.free(self.units);
         self.* = undefined;
     }
 
@@ -198,6 +215,8 @@ const tag_compile_unit = 0x11;
 const tag_subprogram = 0x2e;
 
 const at_name = 0x03;
+const at_stmt_list = 0x10;
+const at_comp_dir = 0x1b;
 const at_low_pc = 0x11;
 const at_high_pc = 0x12;
 const at_decl_file = 0x3a;
@@ -249,7 +268,8 @@ fn parseUnit(
     str: []const u8,
     unit_index: u32,
     functions: *std.ArrayList(Function),
-) ParseError!void {
+) ParseError!Unit {
+    var unit_info: Unit = .{};
     const unit_length = try reader.u32le();
     if (unit_length == 0xffff_ffff) return error.Unsupported64BitFormat;
     if (unit_length > reader.bytes.len - reader.pos) return error.Truncated;
@@ -268,7 +288,7 @@ fn parseUnit(
     while (unit.pos < unit_end) {
         const code = try unit.uleb();
         if (code == 0) {
-            if (depth <= 1) return;
+            if (depth <= 1) return unit_info;
             depth -= 1;
             continue;
         }
@@ -299,6 +319,12 @@ fn parseUnit(
                 at_decl_line => if (value == .number) {
                     decl_line = value.number;
                 },
+                at_stmt_list => if (depth == 0 and value == .number) {
+                    unit_info.line_offset = std.math.cast(u32, value.number);
+                },
+                at_comp_dir => if (depth == 0 and value == .text) {
+                    unit_info.comp_dir = value.text;
+                },
                 else => {},
             }
         }
@@ -321,8 +347,9 @@ fn parseUnit(
         }
         if (abbrev.has_children) depth += 1;
         // A unit DIE without children ends the unit.
-        if (depth == 0) return;
+        if (depth == 0) return unit_info;
     }
+    return unit_info;
 }
 
 fn readForm(reader: *Reader, form: u64, address_size: u8, str: []const u8) ParseError!Value {

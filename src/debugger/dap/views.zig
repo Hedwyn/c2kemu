@@ -1,6 +1,7 @@
-//! Machine-level views of a stopped target, as DAP response bodies: CPU
-//! registers (`scopes`, `variables`, `setVariable`), memory (`readMemory`,
-//! `writeMemory`), disassembly (`disassemble`) and call stack (`stackTrace`).
+//! Views of a stopped target, as DAP response bodies: CPU registers
+//! (`scopes`, `variables`, `setVariable`), memory (`readMemory`,
+//! `writeMemory`), disassembly (`disassemble`) and call stack with source
+//! positions (`stackTrace`).
 //!
 //! These functions read the CPU and memory directly: the server calls them
 //! with exclusive access to the target (`Control.exclusive`). Memory is read
@@ -20,6 +21,7 @@ const memory = @import("../../memory.zig");
 const state = @import("../state.zig");
 const unwind = @import("../unwind.zig");
 const program_mod = @import("../program.zig");
+const sources = @import("sources.zig");
 
 const Cpu = cpu_mod.Cpu;
 const Memory = memory.Memory;
@@ -349,6 +351,7 @@ fn boundariesBefore(arena: Allocator, mem: *Memory, program: *const Program, bas
 pub const StackFrame = struct {
     id: u32,
     name: []const u8,
+    source: ?sources.Source = null,
     line: u32 = 0,
     column: u32 = 0,
     instructionPointerReference: []const u8,
@@ -362,24 +365,27 @@ pub const StackTraceBody = struct {
 
 /// Frames of the stopped CPU, innermost first (frame ids from 1), from the
 /// call frame information when the program has some for PC; else PC alone.
-pub fn stackTrace(arena: Allocator, cpu: *Cpu, program: *const Program, start: u32, levels: u32) Allocator.Error!StackTraceBody {
+/// Frames in code with line information carry their source position (of the
+/// call, for callers), with the editor path of `paths`.
+pub fn stackTrace(arena: Allocator, cpu: *Cpu, program: *const Program, paths: sources.PathMap, start: u32, levels: u32) Allocator.Error!StackTraceBody {
     const registers: unwind.Registers = .{ .pc = cpu.pc, .rpc = cpu.rpc, .sp = cpu.sp, .spa = cpu.st1.spa };
-    const frames: []const unwind.Frame = if (program.imageAt(cpu.pc)) |image| blk: {
-        const unwinder: unwind.Unwinder = .{
-            .symbols = &image.symbols,
-            .cfi = &image.cfi,
-            .memory_context = cpu.mem,
-            .read_word = readWord,
-        };
-        break :blk try unwinder.backtrace(arena, registers, max_frames);
-    } else &.{.{ .pc = cpu.pc, .sp = cpu.sp, .function = null, .return_address = false, .interrupt_handler = false }};
+    const frames: []const unwind.Frame = if (program.unwinder(cpu.pc, cpu.mem, readWord)) |unwinder|
+        try unwinder.backtrace(arena, registers, max_frames)
+    else
+        &.{.{ .pc = cpu.pc, .sp = cpu.sp, .function = null, .return_address = false, .interrupt_handler = false }};
 
     const first = @min(start, frames.len);
     const last = if (levels == 0) frames.len else @min(frames.len, first + levels);
     const result = try arena.alloc(StackFrame, last - first);
     for (result, frames[first..last], first..) |*out, frame, index| {
+        const location = program.locate(frame.lookupPc());
         var name: std.Io.Writer.Allocating = .init(arena);
-        const named = program.writeName(&name.writer, frame.lookupPc()) catch return error.OutOfMemory;
+        // With a source line, the function name alone (the line tells where);
+        // else `function+offset`.
+        const named = if (location != null and frame.function != null) blk: {
+            name.writer.writeAll(frame.function.?.name) catch return error.OutOfMemory;
+            break :blk true;
+        } else program.writeName(&name.writer, frame.lookupPc()) catch return error.OutOfMemory;
         if (!named) name.writer.print("0x{x:0>6}", .{frame.pc}) catch return error.OutOfMemory;
         if (frame.interrupt_handler) name.writer.writeAll(" (interrupt)") catch return error.OutOfMemory;
         out.* = .{
@@ -388,6 +394,11 @@ pub fn stackTrace(arena: Allocator, cpu: *Cpu, program: *const Program, start: u
             .instructionPointerReference = try formatAddress(arena, frame.pc),
             .presentationHint = if (frame.function == null) "subtle" else null,
         };
+        if (location) |where| {
+            out.source = try sources.sourceOf(arena, program, paths, where.source);
+            out.line = where.line;
+            out.column = @max(1, where.column);
+        }
     }
     return .{ .stackFrames = result, .totalFrames = @intCast(frames.len) };
 }

@@ -40,7 +40,10 @@
 //! the fast paths: a breakpoint address decodes to a `.breakpoint` instruction
 //! (only looked up on decode-cache misses), watched pages leave the memory fast
 //! path. Both stop the CPU through `Memory.debug_halt`, looked at in
-//! `finishSlow`; `run` and `step` then return `.debug_halt`.
+//! `finishSlow`; `run` and `step` then return `.debug_halt`. So do the
+//! exceptions the debugger catches (`Memory.catch_exceptions`), on their own
+//! cold paths: illegal-instruction trap and NMI once entered, watchdog resets
+//! before they happen (`held_reset`).
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -401,6 +404,9 @@ pub const Cpu = struct {
     /// Optional instruction set extensions of the device; instructions of the
     /// others are illegal instructions.
     extensions: decode_mod.Extensions = .full,
+    /// Watchdog reset held by a caught `.watchdog_reset`, applied by
+    /// `releaseHeldReset` when execution resumes.
+    held_reset: ?reset_mod.Cause = null,
 
     /// Elapsed CPU cycles.
     cycles: u64 = 0,
@@ -788,7 +794,19 @@ pub const Cpu = struct {
             error.InterruptVectorUnavailable, error.InvalidInterruptVector => error.IllegalInstruction,
             else => err,
         };
+        if (self.mem.catch_exceptions.contains(.illegal_instruction)) self.catchIllegalInstruction();
         return .{ .pc = pc, .cycles = software_interrupt_cycles };
+    }
+
+    /// The debugger catches the illegal-instruction trap: the CPU stops at
+    /// the end of this instruction (`finishSlow`), in the handler.
+    noinline fn catchIllegalInstruction(self: *Cpu) void {
+        @branchHint(.cold);
+        self.mem.caught = .illegal_instruction;
+        self.mem.debug_halt = .exception;
+        self.mem.exit_at = 0;
+        self.mem.device_activity = true;
+        self.attention = true;
     }
 
     /// Data operand of the C2xLP data moves (`DMOV`, `MOVAD`, `MOVDL`, `XMACD`):
@@ -1308,10 +1326,7 @@ pub const Cpu = struct {
         _ = self.mem.takeDeviceActivity();
         if (self.pie) |pie| self.ifr |= pie.takeRequests();
         self.attention = self.rptb != null;
-        if (self.reset_controller) |ctl| if (ctl.request) |cause| {
-            self.reset(cause);
-            return false;
-        };
+        if (self.reset_controller) |ctl| if (ctl.request) |cause| return self.applyReset(ctl, cause);
         if (self.pie) |pie| if (pie.nmi_request) {
             // Not between RPT and the instruction it repeats either.
             if (self.rptc != null) {
@@ -1319,8 +1334,7 @@ pub const Cpu = struct {
                 return false;
             }
             _ = pie.takeNmi();
-            try self.takeNmi();
-            return false;
+            return self.takeNmi();
         };
         if (self.st1.intm or self.ifr & self.ier == 0) return false;
         // Not between RPT and the instruction it repeats: taken after it.
@@ -1357,6 +1371,35 @@ pub const Cpu = struct {
         return true;
     }
 
+    /// Device reset requested by `ctl`, unless the debugger catches it
+    /// (true: the CPU stops, the reset is held until it resumes).
+    fn applyReset(self: *Cpu, ctl: *reset_mod.Controller, cause: reset_mod.Cause) bool {
+        @branchHint(.cold);
+        if ((cause == .wdrs or cause == .nmiwdrs) and self.mem.catch_exceptions.contains(.watchdog_reset)) {
+            ctl.request = null;
+            self.held_reset = cause;
+            return self.haltOnException(.watchdog_reset);
+        }
+        self.reset(cause);
+        return false;
+    }
+
+    /// `finishSlow` stopping on a caught exception.
+    fn haltOnException(self: *Cpu, exception: points.Exception) bool {
+        @branchHint(.cold);
+        self.mem.caught = exception;
+        self.mem.debug_halt = .exception;
+        return self.finishHalted();
+    }
+
+    /// Applies the watchdog reset held by a caught `.watchdog_reset`, if any:
+    /// called by the debugger before execution resumes.
+    pub fn releaseHeldReset(self: *Cpu) void {
+        const cause = self.held_reset orelse return;
+        self.held_reset = null;
+        self.reset(cause);
+    }
+
     /// Hardware entry of the highest-priority interrupt pending and enabled:
     /// IFR bit cleared, then as INTR, the PC being the return address.
     fn takeInterrupt(self: *Cpu) Error!void {
@@ -1372,13 +1415,17 @@ pub const Cpu = struct {
     }
 
     /// Hardware entry of the NMI: as INTR NMI, whatever INTM, the PC being the
-    /// return address.
-    fn takeNmi(self: *Cpu) Error!void {
+    /// return address. True when the debugger catches it: the CPU stops in
+    /// the handler.
+    fn takeNmi(self: *Cpu) Error!bool {
+        @branchHint(.cold);
         const return_pc = if (self.idle_waiting) self.pc +% 1 else self.pc;
         self.idle_waiting = false;
         self.pc = try self.enterInterrupt(decode_mod.nmi_vector, return_pc, false);
         self.cycles += interrupt_latency;
         self.mem.advance(interrupt_latency);
+        if (self.mem.catch_exceptions.contains(.nmi)) return self.haltOnException(.nmi);
+        return false;
     }
 
     /// Interrupt entry common to hardware interrupts, INTR, TRAP and the

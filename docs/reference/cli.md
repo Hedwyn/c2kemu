@@ -56,13 +56,35 @@ Without a program on the command line, the debugger starts the run with a
 (`max_cycles`, `board`, `can`, ...), plus `program`, `load` and `export` (lists
 of strings for the last two), `cwd` (directory relative paths are taken from)
 and `stop_on_entry`. With a program, the run is configured by the command line
-and the debugger sends `attach` instead.
+and the debugger sends `attach` instead. Both requests take `sourceMap`, an
+object of path prefixes, as built to as seen by the editor
+(`{"/build/src": "/home/me/project/src"}`), for programs built elsewhere.
 
-Debugging is at the instruction level: one thread (`CPU1`), pause, continue,
-instruction steps (`next` steps over calls, `stepOut` runs to the return
-address held in RPC), instruction breakpoints, data breakpoints (read, write or
-both, on a word range), CPU registers (core, status flags, FPU) as variables,
-memory reads and writes, disassembly in TI syntax and the call stack.
+Supported debugging:
+
+* Run control: one thread (`CPU1`), pause, continue. `next`, `stepIn` and
+  `stepOut` follow the source lines (`next` steps over calls, `stepIn` stops
+  in called functions that have line information, past their prologue,
+  `stepOut` returns to the caller); with the `instruction` granularity, and
+  `stepInstruction`, they step by instruction. Interrupts taken during a step
+  run without stopping.
+* Breakpoints: on source lines (a line without code moves to the next one
+  with code), on functions (`main`, assembly routines by their symbol), on
+  instructions, on data (read, write or both, on a word range), and on
+  exceptions: `illegal_instruction` and `nmi` stop in the handler, entered;
+  `watchdog_reset` stops before a watchdog or NMI watchdog reset, which
+  happens when the run resumes.
+* Breakpoint options (source, function and instruction breakpoints):
+  conditions, hit conditions (`N` or `>= N`: from the Nth hit on, `> N`,
+  `== N`, `< N`, `<= N`, `% N`: every Nth) and log points (source breakpoints;
+  `{expression}` is replaced by its value, the run does not stop). Conditions
+  and log point expressions are C integer expressions over numbers, integer
+  variables visible at the stop (locals and parameters, then globals) and
+  registers (`$acc`, `$xar4`, `$pc`). A condition that cannot be evaluated
+  stops the run, with a message.
+* Views: CPU registers (core, status flags, FPU) as variables, memory reads
+  and writes, disassembly in TI syntax, the call stack with source positions,
+  loaded sources and source contents (`source`).
 
 Addresses are word addresses, as in TI's tools (`0x008000`). Memory and
 instruction references are an address, a symbol of the program (`main`,

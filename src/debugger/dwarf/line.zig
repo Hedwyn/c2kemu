@@ -10,8 +10,10 @@
 //! `led_blink.out`).
 //!
 //! Each compilation unit of the section is decoded into rows; all units are merged
-//! into one address-sorted table. Source files are shared between units by
-//! directory and name.
+//! into one address-sorted table. Source files with an absolute path are shared
+//! between units by directory and name; relative ones are relative to the
+//! compilation directory of their unit (`.debug_info`), so each unit keeps its
+//! own (`SourceFile.unit_offset`).
 //!
 //! @date: 13.11.2026
 //! @author: Baptiste Pestourie
@@ -36,7 +38,22 @@ pub const SourceFile = struct {
     dir: []const u8,
     /// File name as written in the line program; may be absolute.
     name: []const u8,
+    /// Offset in `.debug_line` of the unit that defined the file: its
+    /// compilation directory (`DW_AT_stmt_list` of the unit in `.debug_info`)
+    /// completes relative paths.
+    unit_offset: u32,
+
+    pub fn isRelative(self: SourceFile) bool {
+        return !isAbsolute(self.name) and !isAbsolute(self.dir);
+    }
 };
+
+/// Unix (`/src`) or Windows (`C:\src`, `\\host`) absolute path.
+pub fn isAbsolute(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return true;
+    return path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/');
+}
 
 pub const Row = struct {
     /// Word address.
@@ -119,15 +136,92 @@ pub const LineTable = struct {
 
     /// Index of the first file whose name matches `path`: either the file name
     /// itself, or `dir/name` for a file with a directory. Matching is done on
-    /// whole path components, so `main.c` matches `/src/main.c`.
+    /// whole path components, either way: `main.c` matches `/src/main.c`, and
+    /// `/src/main.c` matches `main.c`.
     pub fn fileIndex(self: LineTable, path: []const u8) ?u32 {
         for (self.files, 0..) |file, index| {
-            if (endsWithComponent(path, file.name)) return @intCast(index);
+            if (endsWithComponent(path, file.name) or endsWithComponent(file.name, path)) return @intCast(index);
             if (file.dir.len != 0 and path.len == file.dir.len + 1 + file.name.len and
                 std.mem.startsWith(u8, path, file.dir) and path[file.dir.len] == '/' and
                 std.mem.endsWith(u8, path, file.name)) return @intCast(index);
         }
         return null;
+    }
+
+    /// Word addresses where `line` of file `file` starts: statement rows not
+    /// preceded by a row of the same line (a line split in several rows by
+    /// column changes starts once). Ascending; caller frees the slice.
+    pub fn lineStarts(self: LineTable, gpa: std.mem.Allocator, file: u32, line: u32) std.mem.Allocator.Error![]u32 {
+        var addresses: std.ArrayList(u32) = .empty;
+        errdefer addresses.deinit(gpa);
+        for (self.rows, 0..) |row, index| {
+            if (row.end_sequence or !row.is_stmt or row.file != file or row.line != line) continue;
+            if (index > 0) {
+                const previous = self.rows[index - 1];
+                if (!previous.end_sequence and previous.file == file and previous.line == line) continue;
+            }
+            try addresses.append(gpa, row.address);
+        }
+        return addresses.toOwnedSlice(gpa);
+    }
+
+    /// Smallest line at or after `line` of file `file` that has code, null
+    /// when none does.
+    pub fn nextLineWithCode(self: LineTable, file: u32, line: u32) ?u32 {
+        var best: ?u32 = null;
+        for (self.rows) |row| {
+            if (row.end_sequence or !row.is_stmt or row.file != file or row.line < line) continue;
+            if (best == null or row.line < best.?) best = row.line;
+        }
+        return best;
+    }
+
+    /// Code of the source line at `address`: the consecutive rows of the same
+    /// file and line around it, as `[low, high)`. Null when no sequence covers
+    /// it.
+    pub fn blockAt(self: LineTable, address: u32) ?Block {
+        var low: usize = 0;
+        var high: usize = self.rows.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.rows[middle].address <= address) low = middle + 1 else high = middle;
+        }
+        if (low == 0) return null;
+        const at = low - 1;
+        const row = self.rows[at];
+        if (row.end_sequence) return null;
+        var first = at;
+        while (first > 0) {
+            const previous = self.rows[first - 1];
+            if (previous.end_sequence or previous.file != row.file or previous.line != row.line) break;
+            first -= 1;
+        }
+        var last = at + 1;
+        while (last < self.rows.len and !self.rows[last].end_sequence and
+            self.rows[last].file == row.file and self.rows[last].line == row.line) last += 1;
+        const end = if (last < self.rows.len) self.rows[last].address else address + 1;
+        return .{
+            .low = self.rows[first].address,
+            .high = @max(end, address + 1),
+            .file = row.file,
+            .line = row.line,
+            .starts_line = row.is_stmt and self.rows[first].address == address,
+        };
+    }
+};
+
+/// Code of one source line (`LineTable.blockAt`).
+pub const Block = struct {
+    low: u32,
+    high: u32,
+    file: u32,
+    line: u32,
+    /// The line starts at the address looked up (a statement row of the line,
+    /// first of the block, is there).
+    starts_line: bool,
+
+    pub fn contains(self: Block, address: u32) bool {
+        return address >= self.low and address < self.high;
     }
 };
 
@@ -223,6 +317,7 @@ fn parseUnit(
     files: *std.ArrayList(SourceFile),
     rows: *std.ArrayList(Row),
 ) ParseError!void {
+    const unit_offset: u32 = @intCast(reader.pos);
     const unit_length = try reader.u32le();
     if (unit_length == 0xffff_ffff) return error.Unsupported64BitFormat;
     if (unit_length > reader.bytes.len - reader.pos) return error.Truncated;
@@ -273,11 +368,11 @@ fn parseUnit(
         const directory_index = try unit.uleb();
         _ = try unit.uleb(); // modification time
         _ = try unit.uleb(); // length
-        try defineFile(gpa, files, &unit_files, directories.items, name, directory_index);
+        try defineFile(gpa, files, &unit_files, directories.items, name, directory_index, unit_offset);
     }
 
     unit.pos = program_start;
-    try runProgram(gpa, &unit, program, files, &unit_files, directories.items, rows);
+    try runProgram(gpa, &unit, program, files, &unit_files, directories.items, unit_offset, rows);
 }
 
 fn defineFile(
@@ -287,6 +382,7 @@ fn defineFile(
     directories: []const []const u8,
     name: []const u8,
     directory_index: u64,
+    unit_offset: u32,
 ) ParseError!void {
     const directory: []const u8 = if (directory_index == 0)
         ""
@@ -295,13 +391,14 @@ fn defineFile(
     else
         return error.BadHeader;
 
-    for (files.items, 0..) |file, index| {
-        if (std.mem.eql(u8, file.dir, directory) and std.mem.eql(u8, file.name, name)) {
-            try unit_files.append(gpa, @intCast(index));
-            return;
-        }
+    const file: SourceFile = .{ .dir = directory, .name = name, .unit_offset = unit_offset };
+    for (files.items, 0..) |known, index| {
+        if (!std.mem.eql(u8, known.dir, directory) or !std.mem.eql(u8, known.name, name)) continue;
+        if (file.isRelative() and known.unit_offset != unit_offset) continue;
+        try unit_files.append(gpa, @intCast(index));
+        return;
     }
-    try files.append(gpa, .{ .dir = directory, .name = name });
+    try files.append(gpa, file);
     try unit_files.append(gpa, @intCast(files.items.len - 1));
 }
 
@@ -312,6 +409,7 @@ fn runProgram(
     files: *std.ArrayList(SourceFile),
     unit_files: *std.ArrayList(u32),
     directories: []const []const u8,
+    unit_offset: u32,
     rows: *std.ArrayList(Row),
 ) ParseError!void {
     const min_inst: u32 = program.min_inst_length;
@@ -351,7 +449,7 @@ fn runProgram(
                         var operand_reader: Reader = .{ .bytes = operands, .pos = 0 };
                         const name = try operand_reader.cstring();
                         const directory_index = try operand_reader.uleb();
-                        try defineFile(gpa, files, unit_files, directories, name, directory_index);
+                        try defineFile(gpa, files, unit_files, directories, name, directory_index, unit_offset);
                     },
                     else => {}, // DW_LNE_set_discriminator and vendor extensions carry no location data
                 }
@@ -469,6 +567,37 @@ test "led_blink line table: file list keeps names and directories" {
     try testing.expectEqual(@as(?u32, null), table.fileIndex("absent.c"));
     // Addresses past the last sequence are not covered by any row.
     try testing.expectEqual(@as(?Location, null), table.locate(0xFFFF));
+}
+
+test "led_blink line table: line blocks, line starts and the next line with code" {
+    const gpa = testing.allocator;
+    var image = try elf.Elf.parse(gpa, @embedFile("led_blink_elf"));
+    defer image.deinit(gpa);
+    const debug_line = image.findSection(".debug_line") orelse return error.MissingSection;
+    var table = try LineTable.parse(gpa, debug_line.data);
+    defer table.deinit(gpa);
+    const main_file = table.fileIndex("main.c") orelse return error.MissingFile;
+
+    // `SysCtl_setClock(SYSCLK_CFG);` (line 21) runs up to the first word of line 23.
+    const starts = try table.lineStarts(gpa, main_file, 21);
+    defer gpa.free(starts);
+    try testing.expectEqual(1, starts.len);
+    const call_line = table.blockAt(starts[0]).?;
+    try testing.expect(call_line.starts_line);
+    try testing.expectEqual(21, call_line.line);
+    const next_starts = try table.lineStarts(gpa, main_file, 23);
+    defer gpa.free(next_starts);
+    try testing.expectEqual(next_starts[0], call_line.high);
+    const inside = table.blockAt(starts[0] + 1).?;
+    try testing.expect(!inside.starts_line);
+    try testing.expectEqual(call_line.low, inside.low);
+
+    // Line 22 is empty: breakpoints there move to line 23.
+    try testing.expectEqual(23, table.nextLineWithCode(main_file, 22));
+    try testing.expectEqual(null, table.nextLineWithCode(main_file, 1000));
+    // The file of a file table entry with a full path is found by its name.
+    try testing.expect(table.fileIndex("/somewhere/else/main.c") != null);
+    try testing.expect(isAbsolute("/src/a.c") and isAbsolute("C:\\src\\a.c") and !isAbsolute("a.c"));
 }
 
 test "rejects unsupported DWARF versions" {

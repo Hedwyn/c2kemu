@@ -11,7 +11,8 @@ kanban-plugin: board
 - [ ] Step with interrupts masked (debugger option, as CCS "step over interrupts") #M13 #later
 - [ ] DAP: `disconnect` with `terminateDebuggee: false` after `attach` (detach and let the run go on); every disconnect ends the run for now #M13 #later
 - [ ] DAP: `continued` event when the run resumes without a client request (none exists yet) #M13 #later
-- [ ] DAP: conditions and hit counts on instruction / data breakpoints (ignored), registers of outer stack frames (only the innermost frame has scopes) #M13 #later
+- [ ] DAP: conditions and hit counts on data breakpoints (ignored), registers of outer stack frames (only the innermost frame has scopes) #M13 #later
+- [ ] DAP: DWARF register numbers of the TI compiler beyond ACC (0), SP (20) and RPC (26): variables held in other registers are unreadable in conditions and log points (and in [[M13.10 DAP variables and expressions]]) #M13
 - [ ] CLI: the real-time report (drift, real-time load) is printed in `fast` mode too, without `--can` #later
 
 - [ ] Flash wait states, prefetch and cache timing #later
@@ -80,7 +81,6 @@ kanban-plugin: board
 
 - [ ] [[M13.11 Neovim integration and docs]] #M13
 - [ ] [[M13.10 DAP variables and expressions]] #M13
-- [ ] [[M13.9 DAP source-level debugging]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
@@ -122,6 +122,7 @@ kanban-plugin: board
 
 **Complete**
 
+- [x] [[M13.9 DAP source-level debugging]] #M13
 - [x] [[M13.8 DAP instruction-level debugging]] #M13
 - [x] [[M13.7 DAP transport and session]] #M13
 - [x] [[M13.6 Debug run control]] #M13

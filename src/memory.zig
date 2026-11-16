@@ -258,6 +258,10 @@ pub const Memory = struct {
     debug_halt: points.Halt = .none,
     /// The access that set `debug_halt` to `.watchpoint`.
     watch_hit: ?points.Hit = null,
+    /// Exceptions the CPU stops on for the debugger (`Cpu.finishSlow`).
+    catch_exceptions: points.Exceptions = .empty,
+    /// The exception that set `debug_halt` to `.exception`.
+    caught: ?points.Exception = null,
     /// Stand-ins of watched devices, by device index (see `WatchedDevice`).
     watched_devices: []WatchedDevice = &.{},
 

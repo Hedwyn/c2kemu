@@ -26,7 +26,23 @@ pub const Halt = enum(u8) {
     /// The last instruction accessed a watched range: it completed, PC points
     /// to the next one.
     watchpoint,
+    /// A caught exception (`Cpu.caught`).
+    exception,
 };
+
+/// Device events the debugger may stop on instead of letting the program
+/// handle them.
+pub const Exception = enum {
+    /// Illegal-instruction trap: stops in its handler, entered.
+    illegal_instruction,
+    /// Non-maskable interrupt: stops in its handler, entered.
+    nmi,
+    /// Watchdog or NMI watchdog reset: stops before the reset, which happens
+    /// when execution resumes.
+    watchdog_reset,
+};
+
+pub const Exceptions = std.EnumSet(Exception);
 
 /// Breakpoint addresses. A user breakpoint and a temporary one (set by step
 /// over / step out) may share an address.
