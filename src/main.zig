@@ -494,6 +494,17 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     var control: emu.debug_control.Control = .init(std.heap.smp_allocator, io, &cpu);
     defer control.deinit();
     if (session.dap != null) try control.attach();
+    // Debug information of every executable image, for the debugger.
+    var program: emu.debug_program.Program = .{};
+    defer program.deinit(arena);
+    if (session.dap != null) {
+        var elfs: std.ArrayList(*const emu.elf.Elf) = .empty;
+        for (images) |*image| if (image.elf) |*e| try elfs.append(arena, e);
+        program = emu.debug_program.Program.init(arena, elfs.items) catch |err| blk: {
+            try out.print("debug information unreadable ({t}): symbols and call stack unavailable\n", .{err});
+            break :blk .{};
+        };
+    }
 
     var resets: emu.board.ResetSchedule = if (board) |b| b.resetSchedule() else .{ .stimuli = &.{} };
     var pacer: emu.pacing.Pacer = undefined;
@@ -550,7 +561,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.ended(exit_code);
     };
     if (session.dap) |server| {
-        server.started(&control);
+        server.started(&control, &program);
         session.started = true;
     }
     if (paced) try spool_thread.start();

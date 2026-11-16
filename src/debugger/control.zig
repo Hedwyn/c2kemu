@@ -344,6 +344,14 @@ pub const Control = struct {
         return true;
     }
 
+    /// Other threads: whether the CPU waits for a command (and none is sent
+    /// yet).
+    pub fn isStopped(self: *Control) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.state == .stopped and self.command == null;
+    }
+
     /// Other threads: waits until the CPU is stopped or the run is over.
     pub fn waitStopped(self: *Control) State {
         self.mutex.lockUncancelable(self.io);

@@ -13,7 +13,8 @@ device of its `preset`; default F28P65x):
 
 Instruction set: every instruction form of the C28x CPU and of the extensions of each device (F28P65x: FPU32,
 FPU64, TMU type 0 and 1, IDIV, VCRC; F28004x: FPU32, TMU type 0, VCRC), checked against TI's disassembler over
-the whole encoding space (`zig build isa-sweep`). Invalid encodings (unassigned opcodes, reserved bits set) trap as
+the whole encoding space (`zig build isa-sweep`); the debugger's disassembly matches its text on every swept encoding
+(`zig build disasm-check`). Invalid encodings (unassigned opcodes, reserved bits set) trap as
 illegal instructions, as on the device. Not supported:
 
 * VCU0 / VCU2 instructions: on none of the supported devices, they trap as illegal instructions.

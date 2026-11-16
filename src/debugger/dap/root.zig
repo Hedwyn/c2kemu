@@ -1,6 +1,7 @@
 //! Debug Adapter Protocol backend: lets editors (Neovim through nvim-dap, VS
 //! Code) drive an emulator run. `transport.zig` carries the messages,
-//! `protocol.zig` frames and encodes them, `server.zig` runs the session.
+//! `protocol.zig` frames and encodes them, `server.zig` runs the session,
+//! `views.zig` shows registers, memory, code and the call stack.
 //!
 //! @date: 16.11.2026
 //! @author: Baptiste Pestourie
@@ -11,6 +12,7 @@ const std = @import("std");
 pub const protocol = @import("protocol.zig");
 pub const transport = @import("transport.zig");
 pub const server = @import("server.zig");
+pub const views = @import("views.zig");
 
 pub const Server = server.Server;
 

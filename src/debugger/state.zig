@@ -1,5 +1,6 @@
 //! CPU registers and disassembly as the debugger shows them: register access
-//! by name, and decoding of the instructions in an address range.
+//! by name, and decoding of the instructions in an address range (text from
+//! `disasm.zig`).
 //!
 //! Only used while the CPU is stopped (see `control.zig`). Memory is read with
 //! `Memory.peek16`, which has no side effects on devices, and written with
@@ -13,6 +14,7 @@ const std = @import("std");
 const cpu_mod = @import("../cpu.zig");
 const memory = @import("../memory.zig");
 const decode_mod = @import("../decode.zig");
+const disasm = @import("../disasm.zig");
 
 const Cpu = cpu_mod.Cpu;
 const Memory = memory.Memory;
@@ -50,6 +52,15 @@ pub const Register = enum {
     r5h,
     r6h,
     r7h,
+    /// FPU64 low halves (zero on FPU32 devices).
+    r0l,
+    r1l,
+    r2l,
+    r3l,
+    r4l,
+    r5l,
+    r6l,
+    r7l,
     stf,
 
     /// Width in bits.
@@ -70,11 +81,17 @@ pub const Register = enum {
         const index = @intFromEnum(self) -% @intFromEnum(Register.r0h);
         return if (index < 8) @intCast(index) else null;
     }
+
+    fn rlIndex(self: Register) ?u3 {
+        const index = @intFromEnum(self) -% @intFromEnum(Register.r0l);
+        return if (index < 8) @intCast(index) else null;
+    }
 };
 
 pub fn get(cpu: *const Cpu, reg: Register) u32 {
     if (reg.xarIndex()) |i| return cpu.xar[i];
     if (reg.rhIndex()) |i| return cpu.rh[i];
+    if (reg.rlIndex()) |i| return cpu.rl[i];
     return switch (reg) {
         .acc => cpu.acc,
         .p => cpu.p,
@@ -115,6 +132,10 @@ pub fn set(cpu: *Cpu, reg: Register, value: u32) SetError!void {
         cpu.rh[i] = value;
         return;
     }
+    if (reg.rlIndex()) |i| {
+        cpu.rl[i] = value;
+        return;
+    }
     switch (reg) {
         .acc => cpu.acc = value,
         .p => cpu.p = value,
@@ -141,10 +162,23 @@ pub const Line = struct {
     words: [2]u16,
     size: u2,
     /// Null for an invalid encoding (one word).
-    op: ?decode_mod.Op,
+    instr: ?decode_mod.Instruction,
 
     pub fn mnemonic(self: Line) []const u8 {
-        return if (self.op) |op| op.mnemonic() else ".word";
+        return if (self.instr) |instr| instr.op.mnemonic() else ".word";
+    }
+
+    /// Instruction text (`disasm.zig`), branch targets named by `symbolizer`
+    /// when given; `.word 0x....` for an invalid encoding.
+    pub fn write(self: Line, w: *std.Io.Writer, symbolizer: ?disasm.Symbolizer) std.Io.Writer.Error!void {
+        const instr = self.instr orelse return w.print(".word 0x{x:0>4}", .{self.words[0]});
+        try disasm.write(w, instr, .{ .pc = self.addr, .symbolizer = symbolizer });
+    }
+
+    /// Branch or call target, if any (`disasm.branchTarget`).
+    pub fn target(self: Line) ?Address {
+        const instr = self.instr orelse return null;
+        return @intCast(disasm.branchTarget(instr, self.addr) orelse return null);
     }
 };
 
@@ -158,7 +192,7 @@ pub fn disassemble(mem: *Memory, addr: Address, lines: []Line) usize {
         const w1 = mem.peek16(at +% 1) catch 0;
         const instr = decode_mod.decode(w0, w1);
         const size: u2 = if (instr) |i| i.size else 1;
-        line.* = .{ .addr = at, .words = .{ w0, w1 }, .size = size, .op = if (instr) |i| i.op else null };
+        line.* = .{ .addr = at, .words = .{ w0, w1 }, .size = size, .instr = instr };
         at +%= size;
     }
     return lines.len;
@@ -195,5 +229,10 @@ test "disassemble: sizes and mnemonics, stops at unmapped memory" {
     try testing.expectEqual(0x8002, lines[1].addr);
     try testing.expectEqualStrings("NOP", lines[1].mnemonic());
     try testing.expectEqualStrings("ESTOP0", lines[2].mnemonic());
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try lines[0].write(&w, null);
+    try testing.expectEqualStrings("LCR 0x008100", w.buffered());
+    try testing.expectEqual(0x8100, lines[0].target());
     try testing.expectEqual(0, disassemble(&mem, 0x026000, &lines));
 }

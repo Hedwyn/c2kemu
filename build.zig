@@ -197,6 +197,21 @@ pub fn build(b: *std.Build) void {
     sweep_cmd.addPassthruArgs();
     sweep_step.dependOn(&sweep_cmd.step);
 
+    // Disassembler text against dis2000, on the ISA sweep objects: `zig build disasm-check`.
+    const disasm_check_mod = b.createModule(.{
+        .root_source_file = b.path("tools/disasm_check.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "disasm", .module = b.createModule(.{ .root_source_file = b.path("src/disasm.zig") }) }},
+    });
+    const disasm_check_exe = b.addExecutable(.{ .name = "disasm_check", .root_module = disasm_check_mod });
+    const disasm_check_step = b.step("disasm-check", "Compare the debugger's disassembly with dis2000 on the ISA sweep objects");
+    const disasm_check_cmd = b.addRunArtifact(disasm_check_exe);
+    disasm_check_cmd.setCwd(b.path("."));
+    disasm_check_cmd.has_side_effects = true;
+    disasm_check_cmd.addPassthruArgs();
+    disasm_check_step.dependOn(&disasm_check_cmd.step);
+
     // Throughput benchmark, always optimized: `zig build bench [-- [--cycles <n>] <image.out>...]`.
     const bench_lib = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

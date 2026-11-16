@@ -58,6 +58,19 @@ of strings for the last two), `cwd` (directory relative paths are taken from)
 and `stop_on_entry`. With a program, the run is configured by the command line
 and the debugger sends `attach` instead.
 
+Debugging is at the instruction level: one thread (`CPU1`), pause, continue,
+instruction steps (`next` steps over calls, `stepOut` runs to the return
+address held in RPC), instruction breakpoints, data breakpoints (read, write or
+both, on a word range), CPU registers (core, status flags, FPU) as variables,
+memory reads and writes, disassembly in TI syntax and the call stack.
+
+Addresses are word addresses, as in TI's tools (`0x008000`). Memory and
+instruction references are an address, a symbol of the program (`main`,
+`counter`, with or without the `_` prefix of COFF names), either followed by
+`+n` / `-n`. Memory requests count bytes, two per word, low byte first;
+instruction breakpoint offsets count words. A data breakpoint on a symbol
+covers the whole object.
+
 ## Output
 
 | Option | Value | Default | Description |
