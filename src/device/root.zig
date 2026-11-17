@@ -168,7 +168,7 @@ pub const PeripheralSet = struct {
             .i2c, .i2c_fifo => |i| std.debug.assert(i < self.i2c.len),
             .mcan0, .mcan1 => |i| std.debug.assert(i < self.mcan.len),
             .dcan0, .dcan1 => |i| std.debug.assert(i < self.dcan.len),
-            .epwm => |i| std.debug.assert(i < self.epwm.modules.len),
+            .epwm, .epwm_tz => |i| std.debug.assert(i < self.epwm.modules.len),
         };
         // Board files name buses `can.<name>` for MCAN and DCAN alike.
         inline for (.{ self.i2c, self.mcan ++ self.dcan }) |list| {
@@ -192,6 +192,15 @@ pub fn epwmRoutes(comptime count: usize) [count]pie.Route {
     var routes: [count]pie.Route = undefined;
     for (&routes, 0..) |*route, i| {
         route.* = .{ .source = .{ .epwm = @intCast(i) }, .group = 3, .channel = @intCast(i + 1) };
+    }
+    return routes;
+}
+
+/// ePWM trip zone interrupts of the first `count` modules, in group 2.
+pub fn epwmTzRoutes(comptime count: usize) [count]pie.Route {
+    var routes: [count]pie.Route = undefined;
+    for (&routes, 0..) |*route, i| {
+        route.* = .{ .source = .{ .epwm_tz = @intCast(i) }, .group = 2, .channel = @intCast(i + 1) };
     }
     return routes;
 }

@@ -124,6 +124,8 @@ pub const Source = union(enum) {
     dcan1: u8,
     /// ePWM module interrupt (EPWMxINT).
     epwm: u8,
+    /// ePWM trip zone interrupt (EPWMx_TZINT).
+    epwm_tz: u8,
 };
 
 /// PIE channel driven by a source.

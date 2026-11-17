@@ -94,7 +94,10 @@ pub const Peripherals = struct {
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
         self.epwm_bank = .init(&self.clocks, set.epwm.sync, @intCast(set.epwm.modules.len));
         self.epwm_bank.bind();
-        for (self.epwms(), 0..) |*module, i| module.interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm = @intCast(i) });
+        for (self.epwms(), 0..) |*module, i| {
+            module.interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm = @intCast(i) });
+            module.tz_interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm_tz = @intCast(i) });
+        }
         self.epwm_gate = .{ .bank = &self.epwm_bank };
         for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
         for (self.i2cs(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .interrupts = .{

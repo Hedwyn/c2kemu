@@ -48,7 +48,7 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .flash_semaphore = null,
             .lpmcr = 0x05D376,
             // C2000Ware `hw_ints.h`.
-            .pie_routes = &(base_routes ++ device_mod.epwmRoutes(8)),
+            .pie_routes = &(base_routes ++ device_mod.epwmRoutes(8) ++ device_mod.epwmTzRoutes(8)),
             .variants = .{ .clocks = .f28004x, .reset = .f28004x, .watchdog = .f28004x, .dcc = .f28004x, .flash = .f28004x },
         },
         .default_preset = "LAUNCHXL-F280049C",

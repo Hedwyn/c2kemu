@@ -16,11 +16,19 @@
 //! Modelled: time base (up, down, up-down, period and phase, shadow load,
 //! TBCLK prescalers, TBCLKSYNC gate), phase synchronisation, counter compare
 //! A to D with shadow load, action qualifier with software forcing, event
-//! trigger (interrupt and SOC with prescalers). Trip zone, digital compare,
-//! dead band and chopper registers are plain storage. TBCLK faster than SYSCLK
+//! trigger (interrupt and SOC with prescalers), trip zone (one-shot and
+//! cycle-by-cycle latches, software forcing, output actions, interrupt) and the
+//! digital compare events that feed it. Dead band and chopper registers are
+//! plain storage. TBCLK faster than SYSCLK
 //! (EPWMCLK taken from a divided-down PLL output) is limited to one TBCLK per
 //! SYSCLK cycle, and the 2 TBCLK latency of a synchronisation input is not
-//! modelled.
+//! modelled. Trip zone covers the TZCTL layout (TZA/TZB and the four digital
+//! compare event actions); the TZCTL2 early-trip actions, the filtered digital
+//! compare path and the CBC clear on period are not modelled. A high-impedance
+//! trip action is published as a low level.
+//!
+//! Trip inputs come from outside the module: `Bank.setTzInput` (TZ1 to TZ6)
+//! and `Bank.setTripIn` (TRIPIN1 to TRIPIN15, the digital compare inputs).
 //!
 //! Signals under the scope of each instance (`epwm1`): `A` and `B` (output
 //! levels), `INT` (ETFLG.INT, the interrupt request), `SOCA` and `SOCB`
@@ -86,6 +94,18 @@ const etsel_socaen: u32 = 0x800;
 const etsel_socben: u32 = 0x8000;
 const etps_intpssel: u32 = 0x10;
 const etps_socpssel: u32 = 0x20;
+const tz_int: u32 = 0x1;
+const tz_cbc: u32 = 0x2;
+const tz_ost: u32 = 0x4;
+/// TZSEL bits of the digital compare events.
+const tzsel_dcaevt1: u32 = 0x4000;
+const tzsel_dcaevt2: u32 = 0x40;
+const tzsel_dcbevt1: u32 = 0x8000;
+const tzsel_dcbevt2: u32 = 0x80;
+/// Latch bits of the digital compare events in TZCBCFLG (event 2, cycle by
+/// cycle) and TZOSTFLG (event 1, one-shot).
+const tz_latch_dcaevt: u8 = 0x40;
+const tz_latch_dcbevt: u8 = 0x80;
 const et_int: u32 = 0x1;
 const et_soca: u32 = 0x4;
 const et_socb: u32 = 0x8;
@@ -168,13 +188,13 @@ pub const Regs = mmio.RegisterFile(&.{
     .{ .name = "TZCTLDCA", .offset = 0x86 },
     .{ .name = "TZCTLDCB", .offset = 0x87 },
     .{ .name = "TZEINT", .offset = 0x8D },
-    .{ .name = "TZFLG", .offset = 0x93 },
-    .{ .name = "TZCBCFLG", .offset = 0x94 },
-    .{ .name = "TZOSTFLG", .offset = 0x95 },
-    .{ .name = "TZCLR", .offset = 0x97 },
-    .{ .name = "TZCBCCLR", .offset = 0x98 },
-    .{ .name = "TZOSTCLR", .offset = 0x99 },
-    .{ .name = "TZFRC", .offset = 0x9B },
+    .{ .name = "TZFLG", .offset = 0x93, .read_only = 0xFFFF },
+    .{ .name = "TZCBCFLG", .offset = 0x94, .read_only = 0xFFFF },
+    .{ .name = "TZOSTFLG", .offset = 0x95, .read_only = 0xFFFF },
+    .{ .name = "TZCLR", .offset = 0x97, .write_only = 0xFFFF },
+    .{ .name = "TZCBCCLR", .offset = 0x98, .write_only = 0xFFFF },
+    .{ .name = "TZOSTCLR", .offset = 0x99, .write_only = 0xFFFF },
+    .{ .name = "TZFRC", .offset = 0x9B, .write_only = 0xFFFF },
     .{ .name = "TZTRIPOUTSEL", .offset = 0x9D },
     .{ .name = "ETCNTINITCTL", .offset = 0xB2 },
     .{ .name = "ETCNTINIT", .offset = 0xB4 },
@@ -254,6 +274,15 @@ pub const Pwm = struct {
     et_count: [3]u8 = @splat(0),
     soc_level: [2]bool = @splat(false),
     interrupt: ?pie.Line = null,
+    /// Trip zone interrupt (EPWMx_TZINT).
+    tz_interrupt: ?pie.Line = null,
+    /// Trip inputs as asserted: TZ1 to TZ6 (bit 0 to 5) and TRIPIN1 to
+    /// TRIPIN15 (bit 0 to 14). Owned by the outside world, kept over resets.
+    tz_input: u8 = 0,
+    trip_in: u16 = 0,
+    /// TZFRC.CBC and TZFRC.OST: trips without a latch bit of their own.
+    force_cbc: bool = false,
+    force_ost: bool = false,
     signals: Signals = .{},
 
     const Signals = struct {
@@ -474,7 +503,7 @@ pub const Pwm = struct {
     fn updatePins(self: *Pwm, bank: *Bank, t: u64) void {
         for (0..2) |channel| {
             const force: u2 = @truncate(self.force_active >> @intCast(2 * channel));
-            const level = switch (force) {
+            const level = self.tripLevel(channel) orelse switch (force) {
                 1 => false,
                 2 => true,
                 else => self.aq_level[channel],
@@ -482,6 +511,185 @@ pub const Pwm = struct {
             if (level == self.pin[channel]) continue;
             self.pin[channel] = level;
             bank.publish(if (channel == 0) self.signals.a else self.signals.b, @intFromBool(level), t);
+        }
+    }
+
+    // Trip zone.
+
+    /// Whether a trip zone input (TZ1 to TZ6, or a forced trip) holds a
+    /// cycle-by-cycle or one-shot latch.
+    fn tzTripped(self: *const Pwm) bool {
+        return self.force_cbc or self.force_ost or
+            (self.regs.get("TZCBCFLG") | self.regs.get("TZOSTFLG")) & 0x3F != 0;
+    }
+
+    /// Level a trip zone action imposes on output `channel` (0 A, 1 B), null
+    /// when none applies. Priority: TZ inputs, then DCxEVT1, then DCxEVT2.
+    fn tripLevel(self: *const Pwm, channel: usize) ?bool {
+        const tzctl = self.regs.get("TZCTL");
+        const cbc = self.regs.get("TZCBCFLG");
+        const ost = self.regs.get("TZOSTFLG");
+        const dc_bit: u32 = if (channel == 0) tz_latch_dcaevt else tz_latch_dcbevt;
+        const shift: u5 = @intCast(2 * channel);
+        const action = if (self.tzTripped())
+            (tzctl >> shift) & 3
+        else if (ost & dc_bit != 0)
+            (tzctl >> (4 + shift * 2)) & 3
+        else if (cbc & dc_bit != 0)
+            (tzctl >> (6 + shift * 2)) & 3
+        else
+            return null;
+        return switch (action) {
+            0, 2 => false,
+            1 => true,
+            else => null,
+        };
+    }
+
+    /// Whether the trip inputs selected by `comp` (DCTRIPSEL field) and
+    /// `mask` (DCxxTRIPSEL) are asserted.
+    fn dcInput(self: *const Pwm, mask: u32, comp: u32) bool {
+        var selected = mask & 0x7FFF;
+        if (comp < 15) selected |= @as(u32, 1) << @intCast(comp);
+        return self.trip_in & selected != 0;
+    }
+
+    /// A digital compare event from its TZDCSEL condition on the DCxH and
+    /// DCxL levels.
+    fn dcCondition(select: u32, high: bool, low: bool) bool {
+        return switch (select & 7) {
+            1 => !high,
+            2 => high,
+            3 => !low,
+            4 => low,
+            5 => high and !low,
+            6 => !high and low,
+            else => false,
+        };
+    }
+
+    /// DCAEVT1, DCAEVT2, DCBEVT1, DCBEVT2.
+    fn dcEvents(self: *const Pwm) [4]bool {
+        const trip = self.regs.get("DCTRIPSEL");
+        const dcah = self.dcInput(self.regs.get("DCAHTRIPSEL"), trip & 0xF);
+        const dcal = self.dcInput(self.regs.get("DCALTRIPSEL"), (trip >> 4) & 0xF);
+        const dcbh = self.dcInput(self.regs.get("DCBHTRIPSEL"), (trip >> 8) & 0xF);
+        const dcbl = self.dcInput(self.regs.get("DCBLTRIPSEL"), (trip >> 12) & 0xF);
+        const sel = self.regs.get("TZDCSEL");
+        return .{
+            dcCondition(sel, dcah, dcal),
+            dcCondition(sel >> 3, dcah, dcal),
+            dcCondition(sel >> 6, dcbh, dcbl),
+            dcCondition(sel >> 9, dcbh, dcbl),
+        };
+    }
+
+    /// Latches the trips the inputs and digital compare events currently
+    /// request: a latch holds as long as it is not cleared, and sets again at
+    /// once while its input stays asserted.
+    fn evaluateTrips(self: *Pwm, bank: *Bank, t: u64) void {
+        const sel = self.regs.get("TZSEL");
+        const ev = self.dcEvents();
+        var cbc: u8 = self.tz_input & @as(u8, @truncate(sel)) & 0x3F;
+        var ost: u8 = self.tz_input & @as(u8, @truncate(sel >> 8)) & 0x3F;
+        if (ev[0] and sel & tzsel_dcaevt1 != 0) ost |= tz_latch_dcaevt;
+        if (ev[2] and sel & tzsel_dcbevt1 != 0) ost |= tz_latch_dcbevt;
+        if (ev[1] and sel & tzsel_dcaevt2 != 0) cbc |= tz_latch_dcaevt;
+        if (ev[3] and sel & tzsel_dcbevt2 != 0) cbc |= tz_latch_dcbevt;
+        self.latch(bank, t, .{ .cbc = cbc, .ost = ost });
+    }
+
+    const Trips = struct { cbc: u8 = 0, ost: u8 = 0, force_cbc: bool = false, force_ost: bool = false };
+
+    /// Sets latches. A latch that was clear is a trip event: it sets TZFLG
+    /// and, when enabled in TZEINT and TZFLG.INT is clear, raises the
+    /// interrupt.
+    fn latch(self: *Pwm, bank: *Bank, t: u64, trips: Trips) void {
+        const cbc_old: u8 = @truncate(self.regs.get("TZCBCFLG"));
+        const ost_old: u8 = @truncate(self.regs.get("TZOSTFLG"));
+        self.regs.set("TZCBCFLG", cbc_old | trips.cbc);
+        self.regs.set("TZOSTFLG", ost_old | trips.ost);
+        const new_cbc = trips.cbc & ~cbc_old;
+        const new_ost = trips.ost & ~ost_old;
+        var events: u32 = 0;
+        if (new_cbc & 0x3F != 0 or (trips.force_cbc and !self.force_cbc)) events |= tz_cbc;
+        if (new_ost & 0x3F != 0 or (trips.force_ost and !self.force_ost)) events |= tz_ost;
+        if (new_ost & tz_latch_dcaevt != 0) events |= 0x8;
+        if (new_cbc & tz_latch_dcaevt != 0) events |= 0x10;
+        if (new_ost & tz_latch_dcbevt != 0) events |= 0x20;
+        if (new_cbc & tz_latch_dcbevt != 0) events |= 0x40;
+        self.force_cbc = self.force_cbc or trips.force_cbc;
+        self.force_ost = self.force_ost or trips.force_ost;
+        self.refreshTz(bank, t);
+        if (events & self.regs.get("TZEINT") == 0) return;
+        const flg = self.regs.get("TZFLG");
+        if (flg & tz_int != 0) return;
+        self.regs.set("TZFLG", flg | tz_int);
+        if (self.tz_interrupt) |line| line.raise();
+    }
+
+    /// TZFLG summary bits from the latches, and the pins from the actions.
+    fn refreshTz(self: *Pwm, bank: *Bank, t: u64) void {
+        const cbc = self.regs.get("TZCBCFLG");
+        const ost = self.regs.get("TZOSTFLG");
+        var flg = self.regs.get("TZFLG") & tz_int;
+        if (cbc != 0 or self.force_cbc) flg |= tz_cbc;
+        if (ost != 0 or self.force_ost) flg |= tz_ost;
+        if (ost & tz_latch_dcaevt != 0) flg |= 0x8;
+        if (cbc & tz_latch_dcaevt != 0) flg |= 0x10;
+        if (ost & tz_latch_dcbevt != 0) flg |= 0x20;
+        if (cbc & tz_latch_dcbevt != 0) flg |= 0x40;
+        self.regs.set("TZFLG", flg);
+        self.updatePins(bank, t);
+    }
+
+    /// Clears latches, then sets again those whose input is still asserted.
+    fn clearTrips(self: *Pwm, bank: *Bank, t: u64, cbc: u8, ost: u8) void {
+        self.regs.set("TZCBCFLG", self.regs.get("TZCBCFLG") & ~@as(u32, cbc));
+        self.regs.set("TZOSTFLG", self.regs.get("TZOSTFLG") & ~@as(u32, ost));
+        self.evaluateTrips(bank, t);
+    }
+
+    fn writeTripZone(self: *Pwm, bank: *Bank, offset: mmio.Offset, new: u32, t: u64) void {
+        switch (offset) {
+            Regs.offsetOf("TZCLR") => {
+                if (new & tz_int != 0) self.regs.set("TZFLG", self.regs.get("TZFLG") & ~tz_int);
+                var cbc: u8 = 0;
+                var ost: u8 = 0;
+                if (new & tz_cbc != 0) {
+                    cbc = 0xFF;
+                    self.force_cbc = false;
+                }
+                if (new & tz_ost != 0) {
+                    ost = 0xFF;
+                    self.force_ost = false;
+                }
+                if (new & 0x8 != 0) ost |= tz_latch_dcaevt;
+                if (new & 0x10 != 0) cbc |= tz_latch_dcaevt;
+                if (new & 0x20 != 0) ost |= tz_latch_dcbevt;
+                if (new & 0x40 != 0) cbc |= tz_latch_dcbevt;
+                self.clearTrips(bank, t, cbc, ost);
+                self.regs.set("TZCLR", 0);
+            },
+            Regs.offsetOf("TZCBCCLR") => {
+                self.clearTrips(bank, t, @truncate(new), 0);
+                self.regs.set("TZCBCCLR", 0);
+            },
+            Regs.offsetOf("TZOSTCLR") => {
+                self.clearTrips(bank, t, 0, @truncate(new));
+                self.regs.set("TZOSTCLR", 0);
+            },
+            Regs.offsetOf("TZFRC") => {
+                var trips: Trips = .{ .force_cbc = new & tz_cbc != 0, .force_ost = new & tz_ost != 0 };
+                if (new & 0x8 != 0) trips.ost |= tz_latch_dcaevt;
+                if (new & 0x10 != 0) trips.cbc |= tz_latch_dcaevt;
+                if (new & 0x20 != 0) trips.ost |= tz_latch_dcbevt;
+                if (new & 0x40 != 0) trips.cbc |= tz_latch_dcbevt;
+                self.latch(bank, t, trips);
+                self.regs.set("TZFRC", 0);
+            },
+            // Selections and actions: the trips they request may change.
+            else => self.evaluateTrips(bank, t),
         }
     }
 
@@ -616,6 +824,10 @@ pub const Pwm = struct {
         if (ev.zero and self.regs.get("TBCTL") & tbctl_prdld == 0) self.period_active = @intCast(self.regs.get("TBPRD"));
         ev.period = self.counter == self.period_active;
         self.loadShadows(ev);
+        if (ev.zero) {
+            self.force_cbc = false;
+            self.clearTrips(bank, t, 0xFF, 0);
+        }
         for (self.compare_active, 0..) |value, k| {
             if (self.counter != value) continue;
             ev.compare[k] = true;
@@ -630,6 +842,8 @@ pub const Pwm = struct {
     // CPU writes.
 
     fn write(self: *Pwm, bank: *Bank, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        // Register lookups by name in the switch below walk the whole table.
+        @setEvalBranchQuota(100_000);
         if (width == .w32) {
             self.write(bank, offset, value & 0xFFFF, .w16);
             self.write(bank, offset + 1, value >> 16, .w16);
@@ -689,6 +903,22 @@ pub const Pwm = struct {
                 self.regs.set("ETFRC", 0);
             },
             Regs.offsetOf("ETPS"), Regs.offsetOf("ETINTPS"), Regs.offsetOf("ETSOCPS") => self.refreshEtCounters(),
+            Regs.offsetOf("TZSEL"),
+            Regs.offsetOf("TZSEL2"),
+            Regs.offsetOf("TZDCSEL"),
+            Regs.offsetOf("TZCTL"),
+            Regs.offsetOf("TZCTL2"),
+            Regs.offsetOf("TZEINT"),
+            Regs.offsetOf("TZCLR"),
+            Regs.offsetOf("TZCBCCLR"),
+            Regs.offsetOf("TZOSTCLR"),
+            Regs.offsetOf("TZFRC"),
+            Regs.offsetOf("DCTRIPSEL"),
+            Regs.offsetOf("DCAHTRIPSEL"),
+            Regs.offsetOf("DCALTRIPSEL"),
+            Regs.offsetOf("DCBHTRIPSEL"),
+            Regs.offsetOf("DCBLTRIPSEL"),
+            => self.writeTripZone(bank, offset, new, t),
             else => {},
         }
     }
@@ -871,6 +1101,27 @@ pub const Bank = struct {
         if (self.sync_model == .select and pwm.regs.get("SYNCOUTEN") & syncouten_sw != 0) self.pulseSyncOut(index);
     }
 
+    /// Asserts or releases trip zone input TZ`input + 1` of module `index`.
+    pub fn setTzInput(self: *Bank, index: usize, input: u3, active: bool) void {
+        std.debug.assert(input < 6);
+        const pwm = &self.pwms[index];
+        const bit = @as(u8, 1) << input;
+        pwm.tz_input = if (active) pwm.tz_input | bit else pwm.tz_input & ~bit;
+        self.anchor();
+        pwm.evaluateTrips(self, self.now);
+    }
+
+    /// Asserts or releases digital compare input TRIPIN`input + 1` of module
+    /// `index`.
+    pub fn setTripIn(self: *Bank, index: usize, input: u4, active: bool) void {
+        std.debug.assert(input < 15);
+        const pwm = &self.pwms[index];
+        const bit = @as(u16, 1) << input;
+        pwm.trip_in = if (active) pwm.trip_in | bit else pwm.trip_in & ~bit;
+        self.anchor();
+        pwm.evaluateTrips(self, self.now);
+    }
+
     /// TBCLKSYNC changed: the modules start counting together.
     fn setTbclkEnabled(self: *Bank, enabled: bool) void {
         if (enabled == self.tbclk_enabled) return;
@@ -886,10 +1137,13 @@ pub const Bank = struct {
         const pwm = &self.pwms[index];
         const signals = pwm.signals;
         const interrupt = pwm.interrupt;
+        const tz_interrupt = pwm.tz_interrupt;
+        const tz_input = pwm.tz_input;
+        const trip_in = pwm.trip_in;
         const pin = pwm.pin;
         const soc_level = pwm.soc_level;
         const flag = pwm.regs.get("ETFLG") & et_int != 0;
-        pwm.* = .{ .index = pwm.index, .signals = signals, .interrupt = interrupt, .pin = pin, .soc_level = soc_level };
+        pwm.* = .{ .index = pwm.index, .signals = signals, .interrupt = interrupt, .tz_interrupt = tz_interrupt, .tz_input = tz_input, .trip_in = trip_in, .pin = pin, .soc_level = soc_level };
         self.anchor();
         pwm.updatePins(self, self.now);
         if (flag) self.publish(signals.int, 0, self.now);
@@ -1243,4 +1497,69 @@ test "software forcing overrides the action qualifier until released" {
     try testing.expect(f.bank.pwms[0].pin[0]);
     f.poke(0, "AQCSFRC", 0);
     try testing.expect(!f.bank.pwms[0].pin[0]);
+}
+
+test "software OST force drives the outputs to the TZ state until cleared" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 9);
+    f.poke(0, "AQCTLA", 0x2); // ZRO: set
+    f.poke(0, "TZCTL", 0x2 | 0x1 << 2); // A low, B high
+    f.poke(0, "TBCTL", 0);
+    f.run(12);
+    try testing.expect(f.bank.pwms[0].pin[0]);
+    f.poke(0, "TZFRC", tz_ost);
+    try testing.expect(!f.bank.pwms[0].pin[0]);
+    try testing.expect(f.bank.pwms[0].pin[1]);
+    try testing.expectEqual(tz_ost, f.port(0).read(Regs.offsetOf("TZFLG"), .w16));
+    f.run(30); // zeros pass: OST holds
+    try testing.expect(!f.bank.pwms[0].pin[0]);
+    f.poke(0, "TZCLR", tz_ost);
+    f.run(10);
+    try testing.expect(f.bank.pwms[0].pin[0]);
+    try testing.expect(!f.bank.pwms[0].pin[1]);
+    try testing.expectEqual(0, f.port(0).read(Regs.offsetOf("TZFLG"), .w16));
+}
+
+test "CBC trip clears at the next zero once the input is released" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 9);
+    f.poke(0, "AQCTLA", 0x2);
+    f.poke(0, "TZCTL", 0x2);
+    f.poke(0, "TZSEL", 0x1); // CBC1
+    f.poke(0, "TBCTL", 0);
+    f.run(12);
+    f.bank.setTzInput(0, 0, true);
+    try testing.expect(!f.bank.pwms[0].pin[0]);
+    try testing.expectEqual(0x1, f.port(0).read(Regs.offsetOf("TZCBCFLG"), .w16));
+    f.run(8); // zero at 20 with the input still asserted
+    try testing.expectEqual(0x1, f.port(0).read(Regs.offsetOf("TZCBCFLG"), .w16));
+    f.bank.setTzInput(0, 0, false);
+    try testing.expectEqual(0x1, f.port(0).read(Regs.offsetOf("TZCBCFLG"), .w16));
+    f.run(10); // zero at 30
+    try testing.expectEqual(0, f.port(0).read(Regs.offsetOf("TZCBCFLG"), .w16));
+    try testing.expect(f.bank.pwms[0].pin[0]);
+}
+
+test "digital compare event DCAEVT1 latches a one-shot trip" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 9);
+    f.poke(0, "AQCTLA", 0x2);
+    f.poke(0, "TBCTL", 0);
+    f.poke(0, "TZCTL", 0x1 << 4); // DCAEVT1: A high
+    f.poke(0, "TZSEL", tzsel_dcaevt1);
+    f.poke(0, "DCTRIPSEL", 0x2); // DCAH: TRIPIN3
+    f.poke(0, "TZDCSEL", 0x2); // DCAEVT1: DCAH high
+    f.bank.setTripIn(0, 2, true);
+    try testing.expectEqual(0x40, f.port(0).read(Regs.offsetOf("TZOSTFLG"), .w16));
+    try testing.expect(f.bank.pwms[0].pin[0]);
+    f.bank.setTripIn(0, 2, false);
+    try testing.expectEqual(0x40, f.port(0).read(Regs.offsetOf("TZOSTFLG"), .w16));
+    f.poke(0, "TZOSTCLR", 0x40);
+    try testing.expectEqual(0, f.port(0).read(Regs.offsetOf("TZOSTFLG"), .w16));
 }

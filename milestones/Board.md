@@ -103,7 +103,6 @@ kanban-plugin: board
 ## In progress
 
 - [ ] [[M11.5 ePWM model]] #M11
-- [ ] [[M11.5.1 ePWM trip zone and digital compare]] #M11
 - [ ] [[M11.5.2 ePWM dead band and GPIO routing]] #M11
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
 - [ ] [[M12.2 Platform wake-up layer]] #M12
@@ -119,6 +118,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.5.1 ePWM trip zone and digital compare]] #M11
 - [x] [[M12.6 Windows test and CI]] #M12
 - [x] [[M12.5 CLI, files and tooling portability]] #M12
 - [x] [[M12.4 CAN host backend on Windows]] #M12
