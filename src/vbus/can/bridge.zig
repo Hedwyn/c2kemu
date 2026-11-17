@@ -77,13 +77,13 @@ pub const Host = struct {
         /// Next frame received by the host interface, null when none is
         /// waiting. Never blocks.
         receive_handler: *const fn (ctx: *anyopaque) anyerror!?Received,
-        /// File descriptor the I/O thread waits readable on, null when the
+        /// Handle the I/O thread waits readable on, null when the
         /// interface has none (the thread then polls it).
-        fd_handler: *const fn (ctx: *anyopaque) ?std.posix.fd_t,
+        handle_handler: *const fn (ctx: *anyopaque) ?util.platform.Handle,
     };
 
     /// Wraps `ptr`, whose type provides public `send(*T, *const Frame) !void`
-    /// and `receive(*T) !?Received`, and optionally `pollFd(*T) ?fd_t`.
+    /// and `receive(*T) !?Received`, and optionally `waitHandle(*T) ?Handle`.
     pub fn of(comptime T: type, ptr: *T) Host {
         const gen = struct {
             fn sendFn(ctx: *anyopaque, frame: *const Frame) anyerror!void {
@@ -96,13 +96,13 @@ pub const Host = struct {
                 return self.receive();
             }
 
-            fn fdFn(ctx: *anyopaque) ?std.posix.fd_t {
-                if (!@hasDecl(T, "pollFd")) return null;
+            fn handleFn(ctx: *anyopaque) ?util.platform.Handle {
+                if (!@hasDecl(T, "waitHandle")) return null;
                 const self: *T = @ptrCast(@alignCast(ctx));
-                return self.pollFd();
+                return self.waitHandle();
             }
 
-            const vtable: VTable = .{ .send_handler = sendFn, .receive_handler = receiveFn, .fd_handler = fdFn };
+            const vtable: VTable = .{ .send_handler = sendFn, .receive_handler = receiveFn, .handle_handler = handleFn };
         };
         return .{ .ctx = ptr, .vtable = &gen.vtable };
     }

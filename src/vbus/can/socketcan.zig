@@ -29,7 +29,7 @@ pub const HostCan = struct {
     }
 
     /// Descriptor the host I/O thread waits readable on.
-    pub fn pollFd(self: *HostCan) ?std.posix.fd_t {
+    pub fn waitHandle(self: *HostCan) ?std.posix.fd_t {
         return self.fd;
     }
 

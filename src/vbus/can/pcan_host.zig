@@ -4,7 +4,7 @@
 //! it has no bit rate set by the host.
 //!
 //! Windows has no file descriptor to wait on here, so the host I/O thread polls
-//! this interface (`pollFd` is absent).
+//! this interface (`waitHandle` is absent).
 //!
 //! @date: 17.11.2026
 //! @author: Baptiste Pestourie

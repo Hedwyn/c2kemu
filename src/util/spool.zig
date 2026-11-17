@@ -1,4 +1,4 @@
-//! Output written by a background thread (Linux).
+//! Output written by a background thread.
 //!
 //! In runs paced to real time, the emulation thread must not block on stdout,
 //! files or pipes: a slow terminal or a viewer reading a live export would
@@ -17,8 +17,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Ring = @import("ring.zig").Ring;
-const waker_mod = @import("waker.zig");
-const Waker = waker_mod.Waker;
+const Waker = @import("waker.zig").Waker;
 
 pub const Spool = struct {
     /// Producer side.
@@ -85,7 +84,7 @@ pub const Spool = struct {
     }
 };
 
-/// Writes the rings of its spools out. Sleeps on an eventfd while they are
+/// Writes the rings of its spools out. Sleeps on an event while they are
 /// empty.
 pub const SpoolThread = struct {
     spools: std.ArrayList(*Spool) = .empty,
@@ -97,13 +96,13 @@ pub const SpoolThread = struct {
     const idle_timeout_ns = 100 * std.time.ns_per_ms;
 
     pub fn init() !SpoolThread {
-        return .{ .waker = .{ .fd = try waker_mod.openEventFd() } };
+        return .{ .waker = try .init() };
     }
 
     /// Stops the thread if running.
     pub fn deinit(self: *SpoolThread, gpa: std.mem.Allocator) void {
         self.stop();
-        waker_mod.closeEventFd(self.waker.fd);
+        self.waker.deinit();
         self.spools.deinit(gpa);
     }
 
@@ -129,7 +128,7 @@ pub const SpoolThread = struct {
     pub fn stop(self: *SpoolThread) void {
         const thread = self.thread orelse return;
         self.stop_requested.store(true, .release);
-        if (self.waker.fd) |fd| waker_mod.signalEventFd(fd);
+        self.waker.wakeAlways();
         thread.join();
         self.thread = null;
         self.stop_requested.store(false, .monotonic);
@@ -169,7 +168,7 @@ pub const SpoolThread = struct {
         // Bytes pushed before `sleeping` was seen would not wake the thread.
         for (self.spools.items) |spool| if (spool.ring.readableShared().len != 0) return;
         if (self.stop_requested.load(.acquire)) return;
-        waker_mod.awaitEventFd(self.waker.fd, idle_timeout_ns);
+        _ = self.waker.event.wait(idle_timeout_ns);
     }
 };
 

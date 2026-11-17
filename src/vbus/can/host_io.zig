@@ -10,10 +10,10 @@
 //! at the end of each pacer wait (`pacing.ReadBarrier`), so that the frames
 //! received before it are taken in the slice that follows.
 //!
-//! The thread sleeps in `ppoll` on the host interfaces and a wake-up eventfd,
+//! The thread sleeps on the host interfaces' handles and a wake-up event,
 //! until the next frame is due (it keeps polling for a short while after
 //! traffic); it busy-waits the last `spin_margin_ns`, as the pacer does.
-//! Interfaces without a file descriptor are polled. In `accurate` mode it
+//! Interfaces without a handle are polled. In `accurate` mode it
 //! never sleeps, and takes a core: a frame can be pushed microseconds before
 //! its due time, less than a wake-up takes.
 //!
@@ -27,8 +27,9 @@ const Io = std.Io;
 const linux = std.os.linux;
 const bridge_mod = @import("bridge.zig");
 const affinity = @import("../../affinity.zig");
-const waker_mod = @import("../../util/waker.zig");
-const Waker = waker_mod.Waker;
+const util = @import("../../util/root.zig");
+const platform = util.platform;
+const Waker = util.Waker;
 const pacing = @import("../../pacing.zig");
 
 const HostBridge = bridge_mod.HostBridge;
@@ -57,10 +58,9 @@ pub const HostIo = struct {
     gpa: std.mem.Allocator,
     bridges: []const *HostBridge,
     waker: Waker,
-    /// Eventfd and host descriptors, for `ppoll`. Off Linux, no host has a
-    /// descriptor to poll, see `init`.
-    poll_fds: []waker_mod.PollFd,
-    /// Some host has no file descriptor.
+    /// Wake-up event and host handles, waited on together.
+    wait_handles: []platform.Handle,
+    /// Some host has no handle.
     polled_hosts: bool,
     /// Last time a frame was read or waiting to be sent.
     last_activity: Io.Timestamp = .zero,
@@ -75,16 +75,16 @@ pub const HostIo = struct {
     planned_request_ns: i64 = 0,
 
     pub fn init(io: Io, gpa: std.mem.Allocator, bridges: []const *HostBridge) !HostIo {
-        const wake_fd = try waker_mod.openEventFd();
-        errdefer waker_mod.closeEventFd(wake_fd);
-        const poll_fds = try gpa.alloc(waker_mod.PollFd, bridges.len + 1);
-        // Unused off Linux: the wait then only times out.
-        poll_fds[0] = .{ .fd = wake_fd orelse undefined, .events = waker_mod.poll_in, .revents = 0 };
+        if (bridges.len + 1 > platform.max_handles) return error.TooManyBridges;
+        var waker: Waker = try .init();
+        errdefer waker.deinit();
+        const wait_handles = try gpa.alloc(platform.Handle, bridges.len + 1);
+        wait_handles[0] = waker.event.handle;
         var polled_hosts = false;
         var len: usize = 1;
         for (bridges) |bridge| {
-            if (bridge.host.vtable.fd_handler(bridge.host.ctx)) |fd| {
-                poll_fds[len] = .{ .fd = fd, .events = waker_mod.poll_in, .revents = 0 };
+            if (bridge.host.vtable.handle_handler(bridge.host.ctx)) |handle| {
+                wait_handles[len] = handle;
                 len += 1;
             } else polled_hosts = true;
         }
@@ -92,8 +92,8 @@ pub const HostIo = struct {
             .io = io,
             .gpa = gpa,
             .bridges = bridges,
-            .waker = .{ .fd = wake_fd },
-            .poll_fds = poll_fds[0..len],
+            .waker = waker,
+            .wait_handles = wait_handles[0..len],
             .polled_hosts = polled_hosts,
         };
     }
@@ -101,8 +101,8 @@ pub const HostIo = struct {
     /// Stops the thread if running.
     pub fn deinit(self: *HostIo) void {
         self.stop();
-        waker_mod.closeEventFd(self.waker.fd);
-        self.gpa.free(self.poll_fds.ptr[0 .. self.bridges.len + 1]);
+        self.waker.deinit();
+        self.gpa.free(self.wait_handles.ptr[0 .. self.bridges.len + 1]);
     }
 
     /// Starts the thread. `self` and the bridges must not move until `stop`.
@@ -125,7 +125,7 @@ pub const HostIo = struct {
     }
 
     fn wakeUp(self: *HostIo) void {
-        if (self.waker.fd) |fd| waker_mod.signalEventFd(fd);
+        self.waker.wakeAlways();
     }
 
     fn run(self: *HostIo) void {
@@ -209,7 +209,7 @@ pub const HostIo = struct {
             timeout_ns = @min(timeout_ns, @as(i64, @intCast(until_ns)));
         }
         // `accurate` (read barrier): frames are pushed between 0 and one slice
-        // before their due time, often closer than a wake-up from `ppoll`
+        // before their due time, often closer than a wake-up from the wait
         // (5-15 us), which made 4-6 % of them late.
         if (self.barrier != null or self.last_activity.durationTo(now).nanoseconds < hot_period_ns) return self.spin(now, next_due);
         self.waker.announceSleep();
@@ -220,8 +220,8 @@ pub const HostIo = struct {
         if (next_due == null) for (self.bridges) |bridge| if (bridge.link.tx.frontShared() != null) return;
         // Same for a read requested by the pacer.
         if (self.newRequest()) return;
-        waker_mod.pollFds(self.poll_fds, @intCast(timeout_ns));
-        if (self.poll_fds[0].revents != 0) if (self.waker.fd) |fd| waker_mod.consumeEventFd(fd);
+        const ready = platform.waitAny(self.wait_handles, @intCast(timeout_ns));
+        if (ready & 1 != 0) self.waker.event.consume();
     }
 };
 
@@ -229,43 +229,56 @@ const testing = std.testing;
 const can = @import("bus.zig");
 const Frame = can.Frame;
 
-/// Host interface with a file descriptor: frames fed through `incoming`
-/// (eventfd-like pipe), sends recorded with their wall time.
+/// Host interface with a wait handle: frames fed through `feed` (a queue and
+/// an event), sends recorded with their wall time.
 const ThreadHost = struct {
     io: Io,
-    pipe: [2]std.posix.fd_t,
+    /// Ready while `queue` holds frames.
+    event: platform.Event,
+    queue: [4096]u8 = undefined,
+    queue_head: std.atomic.Value(usize) = .init(0),
+    queue_tail: std.atomic.Value(usize) = .init(0),
     sent: [64]Frame = undefined,
     sent_at: [64]Io.Timestamp = undefined,
     sent_len: std.atomic.Value(usize) = .init(0),
 
     fn init(io: Io) !ThreadHost {
-        if (builtin.os.tag != .linux) return error.SkipZigTest;
-        var fds: [2]i32 = undefined;
-        if (linux.errno(linux.pipe2(&fds, .{ .NONBLOCK = true })) != .SUCCESS) return error.PipeFailed;
-        return .{ .io = io, .pipe = fds };
+        return .{ .io = io, .event = try .init() };
     }
 
     fn deinit(self: *ThreadHost) void {
-        if (builtin.os.tag != .linux) return;
-        _ = linux.close(self.pipe[0]);
-        _ = linux.close(self.pipe[1]);
+        self.event.deinit();
     }
 
     /// Frame becomes receivable, stamped (CLOCK_REALTIME ns).
     fn feed(self: *ThreadHost, id: u8) void {
-        if (builtin.os.tag != .linux) return;
-        _ = linux.write(self.pipe[1], &.{id}, 1);
+        const tail = self.queue_tail.load(.monotonic);
+        // Full: wait for the reader.
+        while (tail - self.queue_head.load(.acquire) == self.queue.len) std.Thread.yield() catch {};
+        self.queue[tail % self.queue.len] = id;
+        self.queue_tail.store(tail + 1, .release);
+        self.event.signal();
     }
 
-    pub fn pollFd(self: *ThreadHost) ?std.posix.fd_t {
-        return self.pipe[0];
+    pub fn waitHandle(self: *ThreadHost) ?platform.Handle {
+        return self.event.handle;
     }
 
     pub fn receive(self: *ThreadHost) !?bridge_mod.Received {
-        if (builtin.os.tag != .linux) return error.Unsupported;
-        var byte: [1]u8 = undefined;
-        if (linux.errno(linux.read(self.pipe[0], &byte, 1)) != .SUCCESS) return null;
-        return .{ .frame = .classic(byte[0], false, &.{}), .timestamp = .now(self.io, .real) };
+        const head = self.queue_head.load(.monotonic);
+        if (head == self.queue_tail.load(.acquire)) {
+            // Empty: not ready any more. A frame fed meanwhile signals again
+            // if the reset came after its signal.
+            self.event.consume();
+            if (head == self.queue_tail.load(.acquire)) return null;
+            self.event.signal();
+        }
+        const id = self.queue[head % self.queue.len];
+        self.queue_head.store(head + 1, .release);
+        // Windows resets the event when a wait returns: stay ready while
+        // frames remain.
+        if (head + 1 != self.queue_tail.load(.acquire)) self.event.signal();
+        return .{ .frame = .classic(id, false, &.{}), .timestamp = .now(self.io, .real) };
     }
 
     pub fn send(self: *ThreadHost, frame: *const Frame) !void {
@@ -377,7 +390,7 @@ test "bursts are drained by the idle hook during a wait, beyond the ring capacit
     const total = bridge_mod.ring_capacity * 2;
     const feeder = try std.Thread.spawn(.{}, struct {
         fn run(h: *ThreadHost) void {
-            // The pipe holds 64 KiB: pace the feeding.
+            // Pace the feeding.
             for (0..total) |i| {
                 h.feed(@truncate(i));
                 if (i % 256 == 255) h.io.sleep(.fromMilliseconds(1), .awake) catch {};

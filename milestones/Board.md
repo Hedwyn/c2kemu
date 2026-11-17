@@ -88,7 +88,6 @@ kanban-plugin: board
 - [ ] [[M12.5 CLI, files and tooling portability]] #M12
 - [ ] [[M12.4 CAN host backend on Windows]] #M12
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
-- [ ] [[M12.2 Platform wake-up layer]] #M12
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
@@ -107,6 +106,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M12.2 Platform wake-up layer]] #M12
 - [ ] [[M11.4 Full ISA sweep]] #M11
 - [x] [[M11.4.1 ISA sweep tool]] #M11
 - [ ] [[M8.4 Real-time timing validation]] #M8
