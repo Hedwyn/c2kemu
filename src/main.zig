@@ -282,7 +282,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         for (periph.i2cs(), b.i2c_buses) |*controller, *bus| controller.bus = bus;
     }
     var bridges: std.ArrayList(*CanBridge) = .empty;
-    defer for (bridges.items) |bridge| bridge.socket.close();
+    defer for (bridges.items) |bridge| bridge.host.close();
     if (options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
@@ -294,13 +294,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
                     }
                     return failure.fail("--can {s}: unknown module (CAN modules: {f})", .{ spec, emu.device.InstanceList{ .instances = if (set.mcan.len != 0) set.mcan else set.dcan } });
                 },
-                else => return failure.fail("--can {s}: {s}", .{ spec, switch (err) {
-                    error.InvalidSpec => "expected <module>:<interface>, e.g. MCANA:vcan0",
-                    error.ModuleInUse => "module already bridged",
-                    error.InterfaceNotFound => "no such interface",
-                    error.InterfaceDown => "interface down (ip link set <interface> up)",
-                    else => @errorName(err),
-                } }),
+                else => return failure.fail("--can {s}: {s}", .{ spec, canOpenErrorText(err) }),
             };
             try bridges.append(arena, bridge);
         }
@@ -885,7 +879,7 @@ const BridgeDrain = struct {
 const CanBridge = struct {
     bus: emu.vbus.can.Bus,
     interface: []const u8,
-    socket: emu.vbus.can_socketcan.SocketCan,
+    host: emu.vbus.can_host.HostCan,
     node: emu.vbus.can_bridge.HostBridge,
     /// Warnings on frames handled late.
     lag_log: emu.pacing.LagLog,
@@ -917,8 +911,19 @@ const CanBridge = struct {
     }
 };
 
+/// Reason printed for a `--can` bridge that failed to open. Host backends
+/// name their errors differently, so the match is on the error name.
+fn canOpenErrorText(err: anyerror) []const u8 {
+    const name = @errorName(err);
+    if (std.mem.eql(u8, name, "InvalidSpec")) return if (builtin.os.tag == .linux) "expected <module>:<interface>, e.g. MCANA:vcan0" else "expected <module>:<interface>, e.g. MCANA:PCAN_USBBUS1";
+    if (std.mem.eql(u8, name, "ModuleInUse")) return "module already bridged";
+    if (std.mem.eql(u8, name, "InterfaceNotFound")) return "no such interface";
+    if (std.mem.eql(u8, name, "InterfaceDown")) return if (builtin.os.tag == .linux) "interface down (ip link set <interface> up)" else "interface down";
+    return name;
+}
+
 /// Opens the bridge of `spec`, `<module>:<interface>`.
-/// `timestamps`: host frames stamped with their kernel receive time.
+/// `timestamps`: host frames stamped with their receive time (kernel or driver).
 fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
@@ -931,11 +936,11 @@ fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu
     bridge.* = .{
         .bus = .init(bus_name, .{}),
         .interface = interface,
-        .socket = try .open(interface, timestamps),
+        .host = try .open(interface, timestamps),
         .node = undefined,
         .lag_log = .{ .io = io, .out = out, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
     };
-    bridge.node = .init(.of(emu.vbus.can_socketcan.SocketCan, &bridge.socket));
+    bridge.node = .init(.of(emu.vbus.can_host.HostCan, &bridge.host));
     try controller.attachBus(arena, &bridge.bus);
     try bridge.node.attach(arena, &bridge.bus);
     return bridge;

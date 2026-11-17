@@ -15,16 +15,18 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("include/c2k_plugin.zig"),
     });
     const plugin_api_import: std.Build.Module.Import = .{ .name = "c2k_plugin", .module = plugin_api };
-    // Host CAN interfaces.
-    const socketcan_import: std.Build.Module.Import = .{
-        .name = "socketcan",
-        .module = b.dependency("canzig", .{ .target = target, .optimize = optimize }).module("socketcan"),
+    // Host CAN backend, selected by OS: SocketCAN on Linux, PCAN-Basic on Windows.
+    // Imported as `host_can_backend` by the wrappers in src/vbus/can/.
+    const canzig = b.dependency("canzig", .{ .target = target, .optimize = optimize });
+    const host_can_backend_import: std.Build.Module.Import = .{
+        .name = "host_can_backend",
+        .module = canzig.module(if (target.result.os.tag == .linux) "socketcan" else "pcan"),
     };
 
     const mod = b.addModule("c2kemu", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .imports = &.{ plugin_api_import, socketcan_import },
+        .imports = &.{ plugin_api_import, host_can_backend_import },
     });
 
     const plugin_sources = b.option(
@@ -63,7 +65,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ plugin_api_import, socketcan_import },
+        .imports = &.{ plugin_api_import, host_can_backend_import },
     });
     test_mod.addAnonymousImport("led_blink_elf", .{
         .root_source_file = b.path("examples/led_blink/led_blink.out"),
@@ -156,6 +158,9 @@ pub fn build(b: *std.Build) void {
     });
     const mod_tests = b.addTest(.{ .root_module = test_mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // Builds the test executable without running it, e.g. when cross-compiling.
+    const test_build_step = b.step("test-build", "Build the test executable without running it");
+    test_build_step.dependOn(&mod_tests.step);
     // Always rerun: `zig build test` reports results instead of "cached".
     run_mod_tests.has_side_effects = true;
 
@@ -217,7 +222,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        .imports = &.{ plugin_api_import, socketcan_import },
+        .imports = &.{ plugin_api_import, host_can_backend_import },
     });
     const bench_exe = b.addExecutable(.{
         .name = "bench",

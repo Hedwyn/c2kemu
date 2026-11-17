@@ -16,9 +16,9 @@
 
 const std = @import("std");
 const Io = std.Io;
-const linux = std.os.linux;
 const Ring = @import("ring.zig").Ring;
-const Waker = @import("waker.zig").Waker;
+const waker_mod = @import("waker.zig");
+const Waker = waker_mod.Waker;
 
 pub const Spool = struct {
     /// Producer side.
@@ -97,15 +97,13 @@ pub const SpoolThread = struct {
     const idle_timeout_ns = 100 * std.time.ns_per_ms;
 
     pub fn init() !SpoolThread {
-        const result = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
-        if (linux.errno(result) != .SUCCESS) return error.EventFdFailed;
-        return .{ .waker = .{ .fd = @intCast(result) } };
+        return .{ .waker = .{ .fd = try waker_mod.openEventFd() } };
     }
 
     /// Stops the thread if running.
     pub fn deinit(self: *SpoolThread, gpa: std.mem.Allocator) void {
         self.stop();
-        _ = linux.close(self.waker.fd);
+        waker_mod.closeEventFd(self.waker.fd);
         self.spools.deinit(gpa);
     }
 
@@ -131,8 +129,7 @@ pub const SpoolThread = struct {
     pub fn stop(self: *SpoolThread) void {
         const thread = self.thread orelse return;
         self.stop_requested.store(true, .release);
-        const one: u64 = 1;
-        _ = linux.write(self.waker.fd, std.mem.asBytes(&one), @sizeOf(u64));
+        if (self.waker.fd) |fd| waker_mod.signalEventFd(fd);
         thread.join();
         self.thread = null;
         self.stop_requested.store(false, .monotonic);
@@ -172,13 +169,7 @@ pub const SpoolThread = struct {
         // Bytes pushed before `sleeping` was seen would not wake the thread.
         for (self.spools.items) |spool| if (spool.ring.readableShared().len != 0) return;
         if (self.stop_requested.load(.acquire)) return;
-        var poll_fds = [_]std.posix.pollfd{.{ .fd = self.waker.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        var timeout: linux.timespec = .{ .sec = 0, .nsec = idle_timeout_ns };
-        const ready = linux.ppoll(&poll_fds, poll_fds.len, &timeout, null);
-        if (linux.errno(ready) == .SUCCESS and poll_fds[0].revents != 0) {
-            var count: u64 = 0;
-            _ = linux.read(self.waker.fd, std.mem.asBytes(&count), @sizeOf(u64));
-        }
+        waker_mod.awaitEventFd(self.waker.fd, idle_timeout_ns);
     }
 };
 

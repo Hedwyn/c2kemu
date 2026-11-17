@@ -13,6 +13,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 pub const CpuSet = linux.cpu_set_t;
@@ -27,6 +28,7 @@ pub const Placement = struct {
 
 /// CPU the calling thread runs on.
 pub fn currentCpu() usize {
+    if (builtin.os.tag != .linux) return 0;
     var cpu: usize = 0;
     _ = linux.getcpu(&cpu, null);
     return cpu;
@@ -37,6 +39,7 @@ pub fn currentCpu() usize {
 /// siblings; without its siblings only, or every allowed CPU, when nothing
 /// would be left. `error.CpuNotAllowed` when `emulation_cpu` is not allowed.
 pub fn plan(emulation_cpu: usize) !Placement {
+    if (builtin.os.tag != .linux) return error.AffinityUnavailable;
     var allowed: CpuSet = undefined;
     if (linux.errno(linux.sched_getaffinity(0, @sizeOf(CpuSet), &allowed)) != .SUCCESS) return error.AffinityUnavailable;
     if (emulation_cpu >= linux.CPU_SETSIZE * 8 or !isSet(allowed, emulation_cpu)) return error.CpuNotAllowed;
@@ -50,6 +53,7 @@ pub fn plan(emulation_cpu: usize) !Placement {
 
 /// Restricts the calling thread to `set`.
 pub fn pinCurrentThread(set: *const CpuSet) !void {
+    if (builtin.os.tag != .linux) return error.Unsupported;
     try linux.sched_setaffinity(0, set);
 }
 
@@ -77,6 +81,7 @@ fn without(set: CpuSet, removed: CpuSet) CpuSet {
 /// Adds the SMT siblings of `cpu` to `set`; nothing when sysfs does not list
 /// them.
 fn readSiblings(cpu: usize, set: *CpuSet) void {
+    if (builtin.os.tag != .linux) return;
     var path_buffer: [96]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{cpu}, 0) catch return;
     const fd_result = linux.open(path, .{ .CLOEXEC = true }, 0);

@@ -16,6 +16,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const i2c = @import("i2c/bus.zig");
 pub const i2c_controller = @import("i2c/controller.zig");
@@ -29,7 +30,9 @@ pub const can_scripted = @import("can/scripted.zig");
 pub const can_taps = @import("can/taps.zig");
 pub const can_bridge = @import("can/bridge.zig");
 pub const can_host_io = @import("can/host_io.zig");
-pub const can_socketcan = @import("can/socketcan.zig");
+/// Host CAN interface of the OS: SocketCAN on Linux, PCAN-Basic on Windows.
+/// Both export `HostCan`.
+pub const can_host = if (builtin.os.tag == .linux) @import("can/socketcan.zig") else @import("can/pcan_host.zig");
 
 test {
     std.testing.refAllDecls(@This());

@@ -27,7 +27,8 @@ const Io = std.Io;
 const linux = std.os.linux;
 const bridge_mod = @import("bridge.zig");
 const affinity = @import("../../affinity.zig");
-const Waker = @import("../../util/root.zig").Waker;
+const waker_mod = @import("../../util/waker.zig");
+const Waker = waker_mod.Waker;
 const pacing = @import("../../pacing.zig");
 
 const HostBridge = bridge_mod.HostBridge;
@@ -56,8 +57,9 @@ pub const HostIo = struct {
     gpa: std.mem.Allocator,
     bridges: []const *HostBridge,
     waker: Waker,
-    /// Eventfd and host descriptors, for `ppoll`.
-    poll_fds: []std.posix.pollfd,
+    /// Eventfd and host descriptors, for `ppoll`. Off Linux, no host has a
+    /// descriptor to poll, see `init`.
+    poll_fds: []waker_mod.PollFd,
     /// Some host has no file descriptor.
     polled_hosts: bool,
     /// Last time a frame was read or waiting to be sent.
@@ -73,17 +75,16 @@ pub const HostIo = struct {
     planned_request_ns: i64 = 0,
 
     pub fn init(io: Io, gpa: std.mem.Allocator, bridges: []const *HostBridge) !HostIo {
-        const result = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
-        if (linux.errno(result) != .SUCCESS) return error.EventFdFailed;
-        const wake_fd: std.posix.fd_t = @intCast(result);
-        errdefer _ = linux.close(wake_fd);
-        const poll_fds = try gpa.alloc(std.posix.pollfd, bridges.len + 1);
-        poll_fds[0] = .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 };
+        const wake_fd = try waker_mod.openEventFd();
+        errdefer waker_mod.closeEventFd(wake_fd);
+        const poll_fds = try gpa.alloc(waker_mod.PollFd, bridges.len + 1);
+        // Unused off Linux: the wait then only times out.
+        poll_fds[0] = .{ .fd = wake_fd orelse undefined, .events = waker_mod.poll_in, .revents = 0 };
         var polled_hosts = false;
         var len: usize = 1;
         for (bridges) |bridge| {
             if (bridge.host.vtable.fd_handler(bridge.host.ctx)) |fd| {
-                poll_fds[len] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+                poll_fds[len] = .{ .fd = fd, .events = waker_mod.poll_in, .revents = 0 };
                 len += 1;
             } else polled_hosts = true;
         }
@@ -100,7 +101,7 @@ pub const HostIo = struct {
     /// Stops the thread if running.
     pub fn deinit(self: *HostIo) void {
         self.stop();
-        _ = linux.close(self.waker.fd);
+        waker_mod.closeEventFd(self.waker.fd);
         self.gpa.free(self.poll_fds.ptr[0 .. self.bridges.len + 1]);
     }
 
@@ -124,8 +125,7 @@ pub const HostIo = struct {
     }
 
     fn wakeUp(self: *HostIo) void {
-        const one: u64 = 1;
-        _ = linux.write(self.waker.fd, std.mem.asBytes(&one), @sizeOf(u64));
+        if (self.waker.fd) |fd| waker_mod.signalEventFd(fd);
     }
 
     fn run(self: *HostIo) void {
@@ -220,12 +220,8 @@ pub const HostIo = struct {
         if (next_due == null) for (self.bridges) |bridge| if (bridge.link.tx.frontShared() != null) return;
         // Same for a read requested by the pacer.
         if (self.newRequest()) return;
-        var timeout: linux.timespec = .{ .sec = @divTrunc(timeout_ns, std.time.ns_per_s), .nsec = @rem(timeout_ns, std.time.ns_per_s) };
-        const ready = linux.ppoll(self.poll_fds.ptr, self.poll_fds.len, &timeout, null);
-        if (linux.errno(ready) == .SUCCESS and self.poll_fds[0].revents != 0) {
-            var count: u64 = 0;
-            _ = linux.read(self.waker.fd, std.mem.asBytes(&count), @sizeOf(u64));
-        }
+        waker_mod.pollFds(self.poll_fds, @intCast(timeout_ns));
+        if (self.poll_fds[0].revents != 0) if (self.waker.fd) |fd| waker_mod.consumeEventFd(fd);
     }
 };
 
@@ -243,18 +239,21 @@ const ThreadHost = struct {
     sent_len: std.atomic.Value(usize) = .init(0),
 
     fn init(io: Io) !ThreadHost {
+        if (builtin.os.tag != .linux) return error.SkipZigTest;
         var fds: [2]i32 = undefined;
         if (linux.errno(linux.pipe2(&fds, .{ .NONBLOCK = true })) != .SUCCESS) return error.PipeFailed;
         return .{ .io = io, .pipe = fds };
     }
 
     fn deinit(self: *ThreadHost) void {
+        if (builtin.os.tag != .linux) return;
         _ = linux.close(self.pipe[0]);
         _ = linux.close(self.pipe[1]);
     }
 
     /// Frame becomes receivable, stamped (CLOCK_REALTIME ns).
     fn feed(self: *ThreadHost, id: u8) void {
+        if (builtin.os.tag != .linux) return;
         _ = linux.write(self.pipe[1], &.{id}, 1);
     }
 
@@ -263,6 +262,7 @@ const ThreadHost = struct {
     }
 
     pub fn receive(self: *ThreadHost) !?bridge_mod.Received {
+        if (builtin.os.tag != .linux) return error.Unsupported;
         var byte: [1]u8 = undefined;
         if (linux.errno(linux.read(self.pipe[0], &byte, 1)) != .SUCCESS) return null;
         return .{ .frame = .classic(byte[0], false, &.{}), .timestamp = .now(self.io, .real) };
