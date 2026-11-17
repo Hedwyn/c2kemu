@@ -657,6 +657,8 @@ fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, spec_text: [
             try out.print("debugger: waiting on 127.0.0.1:{d}\n", .{listener.port()});
             try out.flush();
             connection.initTcp(io, try listener.accept(io));
+            try out.writeAll("debugger: client connected\n");
+            try out.flush();
         },
     }
     defer connection.close(io);
@@ -690,6 +692,11 @@ fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, spec_text: [
             // Errors of the run itself were reported as output.
             if (!session.started) server.startFailed(startError(err, &failure));
         };
+    }
+    // With stdio the terminal output is the protocol stream: no messages.
+    if (spec == .tcp) {
+        try out.writeAll("debugger: client disconnected\n");
+        try out.flush();
     }
 }
 

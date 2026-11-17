@@ -14,215 +14,200 @@
 // @author: Baptiste Pestourie
 //
 
-#include <string.h>
 #include "board.h"
+#include <string.h>
 
 #define MCAN_BASE MCANA_DRIVER_BASE
 
 // Message RAM layout, byte offsets from the start of the message RAM. Classic
 // CAN elements: 8-byte payload, 2 header words + 2 data words = 16 bytes.
-#define ELEM_BYTES           16U
-#define EXT_FILTER_NUM       2U
-#define RX_FIFO0_NUM         8U
-#define TX_FIFO_NUM          8U
-#define EXT_FILTER_START     0x0U
-#define RX_FIFO0_START       (EXT_FILTER_START + EXT_FILTER_NUM * MCANSS_EXT_ID_FILTER_SIZE_WORDS * 4U)
-#define TX_BUF_START         (RX_FIFO0_START + RX_FIFO0_NUM * ELEM_BYTES)
+#define ELEM_BYTES 16U
+#define EXT_FILTER_NUM 2U
+#define RX_FIFO0_NUM 8U
+#define TX_FIFO_NUM 8U
+#define EXT_FILTER_START 0x0U
+#define RX_FIFO0_START                                                         \
+  (EXT_FILTER_START + EXT_FILTER_NUM * MCANSS_EXT_ID_FILTER_SIZE_WORDS * 4U)
+#define TX_BUF_START (RX_FIFO0_START + RX_FIFO0_NUM * ELEM_BYTES)
 
-#define EXT_ID_MASK          0x1FFFFFFFUL
+#define EXT_ID_MASK 0x1FFFFFFFUL
 
 // M_CAN filter element encodings.
-#define EFT_RANGE            0U    // EFID1 <= ID <= EFID2
-#define EFT_CLASSIC          2U    // ID & EFID2 == EFID1
-#define EFEC_RX_FIFO0        1U
-#define GFC_REJECT           2U
+#define EFT_RANGE 0U   // EFID1 <= ID <= EFID2
+#define EFT_CLASSIC 2U // ID & EFID2 == EFID1
+#define EFEC_RX_FIFO0 1U
+#define GFC_REJECT 2U
 
 // Counters, inspected from the debugger.
-volatile uint32_t rxCount;      // frames read from RX FIFO 0
-volatile uint32_t txCount;      // echoes queued in the TX FIFO
-volatile uint32_t txDropped;    // echoes lost because the TX FIFO was full
-volatile uint32_t rxLost;       // RX FIFO 0 overflow events (RF0L)
-volatile uint32_t busOffCount;  // bus-off events, recovered by leaving INIT
-volatile uint32_t txErrCount;   // ECR.TEC snapshot
-volatile uint32_t rxErrCount;   // ECR.REC snapshot
+volatile uint32_t rxCount;     // frames read from RX FIFO 0
+volatile uint32_t txCount;     // echoes queued in the TX FIFO
+volatile uint32_t txDropped;   // echoes lost because the TX FIFO was full
+volatile uint32_t rxLost;      // RX FIFO 0 overflow events (RF0L)
+volatile uint32_t busOffCount; // bus-off events, recovered by leaving INIT
+volatile uint32_t txErrCount;  // ECR.TEC snapshot
+volatile uint32_t rxErrCount;  // ECR.REC snapshot
 
 // Last received frame.
 MCAN_RxBufElement lastRx;
 
 static MCAN_TxBufElement txElem;
 
-static void MCAN_setup(void)
-{
-    MCAN_InitParams initParams;
-    MCAN_ConfigParams configParams;
-    MCAN_MsgRAMConfigParams ramParams;
-    MCAN_BitTimingParams bitTimes;
-    MCAN_ExtMsgIDFilterElement filter;
+static void MCAN_setup(void) {
+  MCAN_InitParams initParams;
+  MCAN_ConfigParams configParams;
+  MCAN_MsgRAMConfigParams ramParams;
+  MCAN_BitTimingParams bitTimes;
+  MCAN_ExtMsgIDFilterElement filter;
 
-    memset(&initParams, 0, sizeof(initParams));
-    memset(&configParams, 0, sizeof(configParams));
-    memset(&ramParams, 0, sizeof(ramParams));
-    memset(&bitTimes, 0, sizeof(bitTimes));
+  memset(&initParams, 0, sizeof(initParams));
+  memset(&configParams, 0, sizeof(configParams));
+  memset(&ramParams, 0, sizeof(ramParams));
+  memset(&bitTimes, 0, sizeof(bitTimes));
 
-    // Classic CAN, automatic retransmission on, no FD / BRS.
-    initParams.wdcPreload = 0xFFU;
+  // Classic CAN, automatic retransmission on, no FD / BRS.
+  initParams.wdcPreload = 0xFFU;
 
-    // Internal timestamp counter, one tick per 16 bit times. Non-matching
-    // frames and all remote frames rejected.
-    configParams.tsPrescalar = 0xFU;
-    configParams.tsSelect = 1U;
-    configParams.timeoutSelect = MCAN_TIMEOUT_SELECT_CONT;
-    configParams.timeoutPreload = 0xFFFFU;
-    configParams.filterConfig.anfs = GFC_REJECT;
-    configParams.filterConfig.anfe = GFC_REJECT;
-    configParams.filterConfig.rrfs = 1U;
-    configParams.filterConfig.rrfe = 1U;
+  // Internal timestamp counter, one tick per 16 bit times. Non-matching
+  // frames and all remote frames rejected.
+  configParams.tsPrescalar = 0xFU;
+  configParams.tsSelect = 1U;
+  configParams.timeoutSelect = MCAN_TIMEOUT_SELECT_CONT;
+  configParams.timeoutPreload = 0xFFFFU;
+  configParams.filterConfig.anfs = GFC_REJECT;
+  configParams.filterConfig.anfe = GFC_REJECT;
+  configParams.filterConfig.rrfs = 1U;
+  configParams.filterConfig.rrfe = 1U;
 
-    ramParams.flesa = EXT_FILTER_START;
-    ramParams.lse = EXT_FILTER_NUM;
-    ramParams.rxFIFO0startAddr = RX_FIFO0_START;
-    ramParams.rxFIFO0size = RX_FIFO0_NUM;
-    ramParams.rxFIFO0waterMark = 0U;
-    ramParams.rxFIFO0OpMode = 0U;                       // blocking
-    ramParams.rxFIFO0ElemSize = MCAN_ELEM_SIZE_8BYTES;
-    ramParams.txStartAddr = TX_BUF_START;
-    ramParams.txBufNum = 0U;                            // FIFO only
-    ramParams.txFIFOSize = TX_FIFO_NUM;
-    ramParams.txBufMode = 0U;                           // FIFO, not queue
-    ramParams.txBufElemSize = MCAN_ELEM_SIZE_8BYTES;
+  ramParams.flesa = EXT_FILTER_START;
+  ramParams.lse = EXT_FILTER_NUM;
+  ramParams.rxFIFO0startAddr = RX_FIFO0_START;
+  ramParams.rxFIFO0size = RX_FIFO0_NUM;
+  ramParams.rxFIFO0waterMark = 0U;
+  ramParams.rxFIFO0OpMode = 0U; // blocking
+  ramParams.rxFIFO0ElemSize = MCAN_ELEM_SIZE_8BYTES;
+  ramParams.txStartAddr = TX_BUF_START;
+  ramParams.txBufNum = 0U; // FIFO only
+  ramParams.txFIFOSize = TX_FIFO_NUM;
+  ramParams.txBufMode = 0U; // FIFO, not queue
+  ramParams.txBufElemSize = MCAN_ELEM_SIZE_8BYTES;
 
-    // MCAN clock 40 MHz: bit = 4 * (1 + 15 + 4) clocks = 500 kbit/s, sample
-    // point at 80 %. Fields hold the value minus one.
-    bitTimes.nomRatePrescalar = 3U;
-    bitTimes.nomTimeSeg1 = 14U;
-    bitTimes.nomTimeSeg2 = 3U;
-    bitTimes.nomSynchJumpWidth = 3U;
+  // MCAN clock 40 MHz: bit = 4 * (1 + 15 + 4) clocks = 500 kbit/s, sample
+  // point at 80 %. Fields hold the value minus one.
+  bitTimes.nomRatePrescalar = 3U;
+  bitTimes.nomTimeSeg1 = 14U;
+  bitTimes.nomTimeSeg2 = 3U;
+  bitTimes.nomSynchJumpWidth = 3U;
 
-    while(MCAN_isMemInitDone(MCAN_BASE) == 0U)
-    {
-    }
+  while (MCAN_isMemInitDone(MCAN_BASE) == 0U) {
+  }
 
-    MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_SW_INIT);
-    while(MCAN_getOpMode(MCAN_BASE) != MCAN_OPERATION_MODE_SW_INIT)
-    {
-    }
+  MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_SW_INIT);
+  while (MCAN_getOpMode(MCAN_BASE) != MCAN_OPERATION_MODE_SW_INIT) {
+  }
 
-    MCAN_init(MCAN_BASE, &initParams);
-    MCAN_config(MCAN_BASE, &configParams);
-    MCAN_setBitTime(MCAN_BASE, &bitTimes);
-    MCAN_msgRAMConfig(MCAN_BASE, &ramParams);
-    MCAN_setExtIDAndMask(MCAN_BASE, EXT_ID_MASK);
+  MCAN_init(MCAN_BASE, &initParams);
+  MCAN_config(MCAN_BASE, &configParams);
+  MCAN_setBitTime(MCAN_BASE, &bitTimes);
+  MCAN_msgRAMConfig(MCAN_BASE, &ramParams);
+  MCAN_setExtIDAndMask(MCAN_BASE, EXT_ID_MASK);
 
-    filter.eft = EFT_RANGE;
-    filter.efec = EFEC_RX_FIFO0;
-    filter.efid1 = 0x12345600UL;
-    filter.efid2 = 0x123456FFUL;
-    MCAN_addExtMsgIDFilter(MCAN_BASE, 0U, &filter);
+  filter.eft = EFT_RANGE;
+  filter.efec = EFEC_RX_FIFO0;
+  filter.efid1 = 0x12345600UL;
+  filter.efid2 = 0x123456FFUL;
+  MCAN_addExtMsgIDFilter(MCAN_BASE, 0U, &filter);
 
-    filter.eft = EFT_CLASSIC;
-    filter.efec = EFEC_RX_FIFO0;
-    filter.efid1 = 0x18FF0000UL;
-    filter.efid2 = 0x1FFF0000UL;
-    MCAN_addExtMsgIDFilter(MCAN_BASE, 1U, &filter);
+  filter.eft = EFT_CLASSIC;
+  filter.efec = EFEC_RX_FIFO0;
+  filter.efid1 = 0x18FF0000UL;
+  filter.efid2 = 0x1FFF0000UL;
+  MCAN_addExtMsgIDFilter(MCAN_BASE, 1U, &filter);
 
-    MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_NORMAL);
-    while(MCAN_getOpMode(MCAN_BASE) != MCAN_OPERATION_MODE_NORMAL)
-    {
-    }
+  MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_NORMAL);
+  while (MCAN_getOpMode(MCAN_BASE) != MCAN_OPERATION_MODE_NORMAL) {
+  }
 }
 
 // Queues `rx` back with ID + 1. Returns false when the TX FIFO is full.
-static bool echo(const MCAN_RxBufElement *rx)
-{
-    MCAN_TxFIFOStatus txStatus;
-    uint16_t i;
+static bool echo(const MCAN_RxBufElement *rx) {
+  MCAN_TxFIFOStatus txStatus;
+  uint16_t i;
 
-    MCAN_getTxFIFOQueStatus(MCAN_BASE, &txStatus);
-    if(txStatus.fifoFull != 0U)
-    {
-        return false;
-    }
+  MCAN_getTxFIFOQueStatus(MCAN_BASE, &txStatus);
+  if (txStatus.fifoFull != 0U) {
+    return false;
+  }
 
-    txElem.id = (rx->id + 1U) & EXT_ID_MASK;
-    txElem.xtd = 1U;
-    txElem.dlc = rx->dlc;
-    for(i = 0U; i < 8U; i++)
-    {
-        txElem.data[i] = rx->data[i];
-    }
+  txElem.id = (rx->id + 1U) & EXT_ID_MASK;
+  txElem.xtd = 1U;
+  txElem.dlc = rx->dlc;
+  for (i = 0U; i < 8U; i++) {
+    txElem.data[i] = rx->data[i];
+  }
 
-    // Written at the FIFO put index, then requested at that same index.
-    MCAN_writeMsgRam(MCAN_BASE, MCAN_MEM_TYPE_FIFO, 0U, &txElem);
-    MCAN_txBufAddReq(MCAN_BASE, txStatus.putIdx);
-    return true;
+  // Written at the FIFO put index, then requested at that same index.
+  MCAN_writeMsgRam(MCAN_BASE, MCAN_MEM_TYPE_FIFO, 0U, &txElem);
+  MCAN_txBufAddReq(MCAN_BASE, txStatus.putIdx);
+  return true;
 }
 
-static void pollErrors(void)
-{
-    MCAN_ErrCntStatus errCnt;
-    MCAN_ProtocolStatus protStatus;
+static void pollErrors(void) {
+  MCAN_ErrCntStatus errCnt;
+  MCAN_ProtocolStatus protStatus;
 
-    MCAN_getErrCounters(MCAN_BASE, &errCnt);
-    txErrCount = errCnt.transErrLogCnt;
-    rxErrCount = errCnt.recErrCnt;
+  MCAN_getErrCounters(MCAN_BASE, &errCnt);
+  txErrCount = errCnt.transErrLogCnt;
+  rxErrCount = errCnt.recErrCnt;
 
-    // Bus-off sets CCCR.INIT; clearing it starts the recovery sequence
-    // (128 x 11 recessive bits).
-    MCAN_getProtocolStatus(MCAN_BASE, &protStatus);
-    if(protStatus.busOffStatus != 0U &&
-       MCAN_getOpMode(MCAN_BASE) == MCAN_OPERATION_MODE_SW_INIT)
-    {
-        busOffCount++;
-        MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_NORMAL);
-    }
+  // Bus-off sets CCCR.INIT; clearing it starts the recovery sequence
+  // (128 x 11 recessive bits).
+  MCAN_getProtocolStatus(MCAN_BASE, &protStatus);
+  if (protStatus.busOffStatus != 0U &&
+      MCAN_getOpMode(MCAN_BASE) == MCAN_OPERATION_MODE_SW_INIT) {
+    busOffCount++;
+    MCAN_setOpMode(MCAN_BASE, MCAN_OPERATION_MODE_NORMAL);
+  }
 }
 
-void main(void)
-{
-    MCAN_RxFIFOStatus rxStatus;
+void main(void) {
+  MCAN_RxFIFOStatus rxStatus;
 
-    Board_init();
-    Board_initLed();
+  Board_init();
+  Board_initLed();
 
-    // MCAN bit clock: SYSCLK (200 MHz) / 5 = 40 MHz.
-    MCAN_selectClockSource(MCAN_BASE, MCAN_CLOCK_SOURCE_SYS);
-    SysCtl_setMCANClk(SYSCTL_MCANA, SYSCTL_MCANCLK_DIV_5);
-    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_MCANA);
+  // MCAN bit clock: SYSCLK (200 MHz) / 5 = 40 MHz.
+  MCAN_selectClockSource(MCAN_BASE, MCAN_CLOCK_SOURCE_SYS);
+  SysCtl_setMCANClk(SYSCTL_MCANA, SYSCTL_MCANCLK_DIV_5);
+  SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_MCANA);
 
-    // GPIO4/5 to the on-board TCAN332 transceiver (switch S4 down).
-    GPIO_setPinConfig(DEVICE_GPIO_CFG_MCANRXA);
-    GPIO_setPinConfig(DEVICE_GPIO_CFG_MCANTXA);
+  // GPIO4/5 to the on-board TCAN332 transceiver (switch S4 down).
+  GPIO_setPinConfig(DEVICE_GPIO_CFG_MCANRXA);
+  GPIO_setPinConfig(DEVICE_GPIO_CFG_MCANTXA);
 
-    MCAN_setup();
+  MCAN_setup();
 
-    rxStatus.num = MCAN_RX_FIFO_NUM_0;
-    for(;;)
-    {
-        MCAN_getRxFIFOStatus(MCAN_BASE, &rxStatus);
-        if(rxStatus.msgLost != 0U)
-        {
-            rxLost++;
-            MCAN_clearIntrStatus(MCAN_BASE, MCAN_INTR_SRC_RX_FIFO0_MSG_LOST);
-        }
-
-        if(rxStatus.fillLvl != 0U)
-        {
-            MCAN_readMsgRam(MCAN_BASE, MCAN_MEM_TYPE_FIFO, 0U,
-                            MCAN_RX_FIFO_NUM_0, &lastRx);
-            MCAN_writeRxFIFOAck(MCAN_BASE, MCAN_RX_FIFO_NUM_0, rxStatus.getIdx);
-            rxCount++;
-
-            if(echo(&lastRx))
-            {
-                txCount++;
-                GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
-            }
-            else
-            {
-                txDropped++;
-            }
-        }
-
-        pollErrors();
+  rxStatus.num = MCAN_RX_FIFO_NUM_0;
+  for (;;) {
+    MCAN_getRxFIFOStatus(MCAN_BASE, &rxStatus);
+    if (rxStatus.msgLost != 0U) {
+      rxLost++;
+      MCAN_clearIntrStatus(MCAN_BASE, MCAN_INTR_SRC_RX_FIFO0_MSG_LOST);
     }
+
+    if (rxStatus.fillLvl != 0U) {
+      MCAN_readMsgRam(MCAN_BASE, MCAN_MEM_TYPE_FIFO, 0U, MCAN_RX_FIFO_NUM_0,
+                      &lastRx);
+      MCAN_writeRxFIFOAck(MCAN_BASE, MCAN_RX_FIFO_NUM_0, rxStatus.getIdx);
+      rxCount++;
+
+      if (echo(&lastRx)) {
+        txCount++;
+        GPIO_togglePin(DEVICE_GPIO_PIN_LED1);
+      } else {
+        txDropped++;
+      }
+    }
+
+    pollErrors();
+  }
 }
