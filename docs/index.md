@@ -68,4 +68,4 @@ F280041; LAUNCHXL-F280049C board preset), CPU1.
    run it, watch the LED toggle in GTKWave.
 
 The how-to guides then cover one topic each (board file, plugins, CAN,
-real-time profiles), and the reference lists every option.
+real-time profiles, debugging), and the reference lists every option.

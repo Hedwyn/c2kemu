@@ -26,6 +26,7 @@ nav = [
   ] },
   { "How-to guides" = [
     { "Control a run" = "how-to/run-control.md" },
+    { "Debug firmware" = "how-to/debug.md" },
     { "Describe your board" = "how-to/board-file.md" },
     { "Model a peripheral with a plugin" = "how-to/plugins.md" },
     { "Choose a real-time profile" = "how-to/real-time.md" },

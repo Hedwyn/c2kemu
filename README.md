@@ -11,6 +11,8 @@ Devices: F28P650DK and F28004x (F280049, F280041), CPU1 only (no CLA)
 To run the documentation locally (requires `uvx`):
 `uvx zensical serve`
 
+Debugging from Neovim or VS Code (`--dap`): `docs/how-to/debug.md`.
+
 ## Status
 
 The emulator loads an executable (or an Intel hex image, along with other

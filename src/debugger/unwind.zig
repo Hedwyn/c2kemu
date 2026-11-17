@@ -117,10 +117,14 @@ pub const Unwinder = struct {
 
         if (interrupt) {
             // Interrupt entry aligned SP with ASP, which the CFI does not see.
-            if (current.spa and lookup > known.low_pc) cfa -= 1;
-            // Return PC is the last word of the hardware context.
+            // The context starts at the interrupted SP rounded up to even; with
+            // SPA (odd SP at entry) its last word lies one below the CFA, so
+            // the return PC and the interrupted SP both move down by one.
+            const aligned = current.spa and lookup > known.low_pc;
+            if (aligned) cfa -= 2;
+            // Return PC is the last pair of the hardware context.
             const interrupted = self.readLong(cfa) orelse return null;
-            const sp = cfa - (context_words - 1);
+            const sp = cfa - (context_words - 1) + @intFromBool(aligned);
             if (sp < 0) return null;
             return .{
                 .registers = .{ .pc = interrupted & pc_mask, .rpc = current.rpc, .sp = @intCast(sp) },
