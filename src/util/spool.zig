@@ -37,7 +37,7 @@ pub const Spool = struct {
     pub fn init(target: *Io.Writer, buffer: []u8, ring_buffer: []u8) Spool {
         return .{
             .interface = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer },
-            .ring = .init(ring_buffer),
+            .ring = if (ring_buffer.len == 0) .empty else .init(ring_buffer),
             .target = target,
         };
     }

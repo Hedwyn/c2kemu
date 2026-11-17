@@ -22,14 +22,15 @@
 //! or partly decoded, and the encodings `dis2000` rejects but `decode` accepts.
 //!
 //! Usage: `zig build isa-sweep [-- --cgt <dir>] [--work <dir>]`. The TI C2000
-//! code generation tools default to `$HOME/ti/ti-cgt-c2000_22.6.1.LTS`, as for
-//! the examples; intermediate files go to `zig-out/isa-sweep`.
+//! code generation tools default to `$HOME/ti/ti-cgt-c2000_22.6.1.LTS`
+//! (`%USERPROFILE%` on Windows), as for the examples; intermediate files go to `zig-out/isa-sweep`.
 //!
 //! @date: 12.11.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
+const builtin = @import("builtin");
 const decode = @import("decode");
 const isa_text = @import("isa_text.zig");
 const semantic = @import("isa_semantic");
@@ -144,6 +145,12 @@ pub fn main(init: std.process.Init) !void {
     const out = &out_file_writer.interface;
 
     const options = try parseArgs(arena, init);
+    // No code generation tools on this machine: nothing to compare against, skip.
+    const cl2000_path = try std.fs.path.join(arena, &.{ options.cgt, "bin", "cl2000" ++ exe_suffix });
+    Io.Dir.cwd().access(io, cl2000_path, .{}) catch {
+        std.log.warn("isa-sweep skipped: {s} not found (use --cgt <dir>)", .{cl2000_path});
+        return;
+    };
     try Io.Dir.cwd().createDirPath(io, options.work);
 
     // Stage 1: every first word.
@@ -199,7 +206,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn parseArgs(arena: Allocator, init: std.process.Init) !Options {
     const args = try init.minimal.args.toSlice(arena);
-    const home = init.environ_map.get("HOME") orelse "";
+    const home = init.environ_map.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     var options: Options = .{
         .cgt = try std.fs.path.join(arena, &.{ home, "ti", "ti-cgt-c2000_22.6.1.LTS" }),
         .work = "zig-out/isa-sweep",
@@ -262,6 +269,9 @@ fn denseW1(arena: Allocator) ![]const u16 {
     return values;
 }
 
+/// Executable suffix of the code generation tools.
+const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
+
 /// Assembles and disassembles one stage, returns its encodings in sweep order
 /// (`w0s` outer, `w1s` inner).
 fn runStage(arena: Allocator, io: Io, options: Options, stage: Stage) ![]Encoding {
@@ -280,8 +290,8 @@ fn runStage(arena: Allocator, io: Io, options: Options, stage: Stage) ![]Encodin
     const obj_path = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ options.work, stage.name });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = asm_path, .data = source.written() });
 
-    const cl2000 = try std.fs.path.join(arena, &.{ options.cgt, "bin", "cl2000" });
-    const dis2000 = try std.fs.path.join(arena, &.{ options.cgt, "bin", "dis2000" });
+    const cl2000 = try std.fs.path.join(arena, &.{ options.cgt, "bin", "cl2000" ++ exe_suffix });
+    const dis2000 = try std.fs.path.join(arena, &.{ options.cgt, "bin", "dis2000" ++ exe_suffix });
     _ = try runTool(arena, io, &.{
         cl2000,              "-v28",                 "--abi=eabi", "--float_support=fpu64",
         "--tmu_support=tmu1", "--vcu_support=vcrc", "-q",         "-c",

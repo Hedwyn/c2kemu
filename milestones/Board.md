@@ -85,7 +85,6 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12.6 Windows test and CI]] #M12
-- [ ] [[M12.5 CLI, files and tooling portability]] #M12
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
@@ -118,6 +117,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M12.5 CLI, files and tooling portability]] #M12
 - [x] [[M12.4 CAN host backend on Windows]] #M12
 - [x] [[M12.1 Windows cross-compile baseline]] #M12
 - [x] [[M13.10 DAP variables and expressions]] #M13

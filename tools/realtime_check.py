@@ -6,7 +6,8 @@ Timing of host CAN traffic (M8 real-time modes) can only be observed from the
 host: this script runs the emulator bridged to a virtual CAN interface, captures
 the interface with `candump`, and checks frame timing and the emulator's
 real-time report against thresholds. Requires a `vcan` interface and can-utils
-(`cangen`, `candump`); skipped (exit code 0) when either is missing.
+(`cangen`, `candump`); skipped (exit code 0) when either is missing, and on
+other platforms than Linux.
 
 Scenarios:
 
@@ -401,6 +402,8 @@ def check_passive(args: argparse.Namespace, run: Run) -> list[str]:
 
 
 def missing_requirements(interface: str) -> str | None:
+    if not sys.platform.startswith("linux"):
+        return "Linux only (vcan, can-utils)"
     if not Path(f"/sys/class/net/{interface}").exists():
         return f"interface {interface} not found"
     for tool in ("cangen", "candump"):

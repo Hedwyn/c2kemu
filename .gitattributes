@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# Text files keep LF on every platform: golden files are compared byte for byte
+# and the Intel hex, assembler and Makefile inputs are LF-only on Linux.
+* text=auto eol=lf
+*.cmd text eol=lf
+*.vcd text eol=lf
+*.hex text eol=lf
+*.asm text eol=lf
+Makefile text eol=lf
+*.mk text eol=lf
+
+# Binary images.
+*.out binary
+*.obj binary
+*.bin binary
+*.img binary
+*.pdb binary
