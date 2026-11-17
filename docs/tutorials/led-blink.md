@@ -125,6 +125,8 @@ pane:
 * `gpio.GPIO12`: a square wave with a 1 s period;
 * `marker.GPIO_togglePin`: a pulse just before each edge of GPIO12.
 
+![GTKWave showing GPIO12 and the GPIO_togglePin marker over 10 s](../images/led-blink-gtkwave.png)
+
 Use *Time → Zoom → Zoom Best Fit* to see the whole run. Click two consecutive
 edges of GPIO12 with the left and middle mouse buttons: GTKWave shows 500 ms
 between the markers.
