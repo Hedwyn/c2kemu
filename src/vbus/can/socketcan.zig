@@ -17,7 +17,9 @@ pub const HostCan = struct {
     timestamps: bool,
 
     /// `timestamps`: stamps received frames with their kernel receive time.
-    pub fn open(interface: []const u8, timestamps: bool) !HostCan {
+    /// `bit_rate` is unused: the interface's bit rate is set by the host (`ip link`).
+    pub fn open(interface: []const u8, timestamps: bool, bit_rate: u32) !HostCan {
+        _ = bit_rate;
         return .{
             .fd = try socketcan.openSocketCan(interface, .{ .enable_timestamps = timestamps }),
             .timestamps = timestamps,

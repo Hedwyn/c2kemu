@@ -55,6 +55,21 @@ zig-out/bin/c2kemu fw.out --can MCANA:can0
 
 The emulated device then appears on the physical bus as a node.
 
+## On Windows (PEAK PCAN)
+
+Windows has no SocketCAN. `--can` opens a PEAK PCAN-Basic channel instead; the
+PEAK driver (`PCANBasic.dll`) must be installed, it is loaded at run time. Name
+the channel (`PCAN_USBBUS1`, `PCAN_USBBUS2`...) and set the bus bit rate with
+`--can_bit_rate` (default 500000):
+
+```
+zig-out\bin\c2kemu.exe examples\mcan_echo\mcan_echo.out --can MCANA:PCAN_USBBUS1 --can_bit_rate 250000
+```
+
+Without the driver, `--can` fails with an error naming the missing DLL; runs
+without `--can` (virtual buses, scripted nodes, candump replay) do not need it.
+This backend has not been tested against hardware.
+
 ## DCAN modules
 
 DCAN modules are bridged the same way, by name. `dcan_echo` echoes frames

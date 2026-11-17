@@ -75,6 +75,7 @@ const Options = struct {
     board: ?[]const u8 = null,
     list_plugins: bool = false,
     can: ?[]const u8 = null,
+    can_bit_rate: u32 = 500_000,
     load: ?[]const u8 = null,
     flash_image: ?[]const u8 = null,
     real_time_mode: ?emu.pacing.Mode = null,
@@ -105,6 +106,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "load", .help = "Other program image loaded after the program, executable or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
     .{ .name = "can", .help = "Bridges CAN modules (MCAN, DCAN) to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0, CANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
+    .{ .name = "can_bit_rate", .help = "Windows (PCAN): bit rate of the host CAN channels opened by --can, in bit/s (default: 500000); ignored on Linux, where the interface sets it" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
@@ -286,7 +288,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(io, out, arena, &periph, spec, options.real_time_mode != .fast) catch |err| switch (err) {
+            const bridge = openCanBridge(io, out, arena, &periph, spec, options.real_time_mode != .fast, options.can_bit_rate) catch |err| switch (err) {
                 error.UnknownModule => {
                     const set = &device.peripherals;
                     if (set.mcan.len != 0 and set.dcan.len != 0) {
@@ -923,13 +925,18 @@ fn canOpenErrorText(err: anyerror) []const u8 {
     if (std.mem.eql(u8, name, "InvalidSpec")) return if (builtin.os.tag == .linux) "expected <module>:<interface>, e.g. MCANA:vcan0" else "expected <module>:<interface>, e.g. MCANA:PCAN_USBBUS1";
     if (std.mem.eql(u8, name, "ModuleInUse")) return "module already bridged";
     if (std.mem.eql(u8, name, "InterfaceNotFound")) return "no such interface";
+    if (std.mem.eql(u8, name, "UnsupportedBitRate")) return "unsupported bit rate (PCAN: 1000000, 800000, 500000, 250000, 125000, 100000, 95000, 83000, 50000, 47000, 33000, 20000, 10000, 5000)";
+    if (std.mem.eql(u8, name, "LibraryLoadFailed")) return "PCANBasic.dll not found: install the PEAK PCAN driver (https://www.peak-system.com) or run without --can";
+    if (std.mem.eql(u8, name, "SymbolNotFound")) return "PCANBasic.dll is missing expected functions: update the PEAK PCAN driver";
+    if (std.mem.eql(u8, name, "InitializationFailed")) return "PCAN channel initialization failed (adapter unplugged, channel in use, or bit rate mismatch)";
     if (std.mem.eql(u8, name, "InterfaceDown")) return if (builtin.os.tag == .linux) "interface down (ip link set <interface> up)" else "interface down";
     return name;
 }
 
 /// Opens the bridge of `spec`, `<module>:<interface>`.
 /// `timestamps`: host frames stamped with their receive time (kernel or driver).
-fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool) !*CanBridge {
+/// `bit_rate`: host channel bit rate in bit/s, used by backends that set it (PCAN).
+fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool, bit_rate: u32) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
@@ -941,7 +948,7 @@ fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu
     bridge.* = .{
         .bus = .init(bus_name, .{}),
         .interface = interface,
-        .host = try .open(interface, timestamps),
+        .host = try .open(interface, timestamps, bit_rate),
         .node = undefined,
         .lag_log = .{ .io = io, .out = out, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
     };
