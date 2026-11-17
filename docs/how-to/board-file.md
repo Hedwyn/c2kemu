@@ -73,7 +73,7 @@ Try it with the `i2c_eeprom` example:
 ```
 zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig
 zig-out/bin/c2kemu examples/i2c_eeprom/i2c_eeprom.out \
-    --board board.toml --log_bus 'i2c.*' --log_pins
+    --board board.toml --log_bus 'i2c.*' --log_pins --max_time 2s
 ```
 
 Each transaction is printed on one line:

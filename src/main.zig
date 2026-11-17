@@ -38,10 +38,6 @@ const plugin_registry = @import("plugin_registry");
 // text output of debug builds.
 pub const std_options: std.Options = .{ .log_level = .info };
 
-/// Cycle budget for the run without `--max_cycles` nor `--max_time`, nor host
-/// CAN interface: 2 s of emulated time at 200 MHz.
-const default_max_cycles: u64 = 400_000_000;
-
 /// The run is split in chunks of this many cycles; trace output is written
 /// between chunks (5 ms of emulated time at 200 MHz).
 const slice_cycles: u64 = 1_000_000;
@@ -89,7 +85,7 @@ const arg_doc = [_]easycli.ArgInfo{
 };
 
 const opt_doc = [_]easycli.OptionInfo{
-    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: 400000000 without --max_time nor --can)" },
+    .{ .name = "max_cycles", .help = "Stops the run after this many CPU cycles, 0 for no limit (default: no limit)" },
     .{ .name = "max_time", .help = "Stops the run after this much emulated time, e.g. 10s, 250ms, 50us" },
     .{ .name = "boot", .help = "Start address: flash (device flash entry, 0x80000 on F28P65x: device reset), app (entry point of the image: debugger load, or application started by a bootloader; elf is an alias), an address (e.g. 0x88000), auto (flash when the image programs the flash entry, app otherwise) (default: auto)" },
     .{ .name = "stop_at", .help = "Stops the run when execution reaches this symbol (e.g. main)" },
@@ -237,7 +233,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     }
     const max_cycles: ?u64 = if (options.max_cycles) |count|
         (if (count == 0) null else count)
-    else if (max_time_ps == null and options.can == null) default_max_cycles else null;
+    else null;
     const vcd_signals = if (options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 

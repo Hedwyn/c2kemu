@@ -27,6 +27,17 @@ Before starting:
         sudo pacman -S gtkwave
         ```
 
+    === "Windows"
+
+        Download `gtkwave_gtk3_mingw64_standalone.tgz` from the
+        [GTKWave nightly release](https://github.com/gtkwave/gtkwave/releases/tag/nightly)
+        (a standalone build, extract it anywhere), or install it through
+        MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-gtkwave`, then run `gtkwave`
+        from the UCRT64 shell). If neither works for you, use
+        [Surfer](https://surfer-project.org/) (Windows zip on its download
+        page) and open `blink.vcd` in it; the save file and the live view
+        below are GTKWave-specific.
+
 All commands run from the repository root.
 
 ## 1. The firmware
@@ -67,7 +78,7 @@ probe would load into the device.
 ## 3. Run it
 
 ```
-zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins --max_time 2s
 ```
 
 The emulator first lists what it loaded (entry point, sections, global
@@ -79,7 +90,7 @@ cycle         4398 0.000630230002 s: GPIO12 = 1
 cycle    100004444 0.500630460002 s: GPIO12 = 0
 cycle    200004490 1.000630690002 s: GPIO12 = 1
 cycle    300004536 1.500630920002 s: GPIO12 = 0
-stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
+stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (time_limit)
 ```
 
 `--log_pins` prints one line per pin change: the CPU cycle count, the
@@ -88,7 +99,7 @@ cycles, which is 500 ms at 200 MHz. The first change comes late in emulated
 time for its cycle count (0.63 ms for 4398 cycles): the device starts at
 2.5 MHz and only reaches 200 MHz once `SysCtl_setClock` has run.
 
-The run ends by itself after 2 s of emulated time, the default budget.
+Without `--max_time`, the run goes on until Ctrl-C or an `ESTOP0`.
 
 ## 4. Record a waveform
 

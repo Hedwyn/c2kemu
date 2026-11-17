@@ -5,10 +5,19 @@ frequency, bus activity. They can be exported as a VCD file and opened in a
 waveform viewer such as GTKWave or Surfer. Times are in picoseconds of
 emulated time.
 
+## Install a viewer on Windows
+
+GTKWave: the standalone `gtkwave_gtk3_mingw64_standalone.tgz` of the
+[nightly release](https://github.com/gtkwave/gtkwave/releases/tag/nightly), or
+MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-gtkwave`, run from the UCRT64 shell).
+Alternative: [Surfer](https://surfer-project.org/), which has a Windows binary
+and opens VCD files directly. `shmidcat`, used by the live view below, is a
+Linux tool: on Windows, export to a file and open it after the run.
+
 ## Export to a file
 
 ```
-zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd --max_time 2s
 gtkwave blink.vcd
 ```
 
@@ -23,7 +32,7 @@ the signal name; with a dot, scope and name:
 
 ```
 zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
-    --vcd_signals 'GPIO12,clocks.*,cpu.*'
+    --vcd_signals 'GPIO12,clocks.*,cpu.*' --max_time 2s
 ```
 
 Available signals are listed in
@@ -37,7 +46,7 @@ firmware is relative to the pins, and measure the time between two calls.
 
 ```
 zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
-    --vcd_mark GPIO_togglePin,SysCtl_delay
+    --vcd_mark GPIO_togglePin,SysCtl_delay --max_time 2s
 ```
 
 Each marker costs a comparison per executed instruction.
@@ -79,8 +88,8 @@ emulator prints `reader gone, export stopped` and finishes its run.
 
 !!! tip
 
-    Give `--max_time` for live views: the default budget (2 s of emulated
-    time) is over before GTKWave is up.
+    Give `--max_time` to bound a live view; without it the run goes on until
+    Ctrl-C.
 
 ## Reuse a view
 

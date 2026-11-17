@@ -60,7 +60,7 @@ Two build variants exercise other image layouts:
 ## Run
 
 ```
-zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins --max_time 2s
 ```
 
 The [LED blink tutorial](../tutorials/led-blink.md) walks through this run

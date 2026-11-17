@@ -39,8 +39,8 @@ cansend vcan0 12345678#DEADBEEF
   vcan0  12345679   [4]  DE AD BE EF
 ```
 
-With `--can`, the run has no time budget by default: stop it with Ctrl-C, or
-give `--max_time`.
+The run has no time budget by default: stop it with Ctrl-C, or give
+`--max_time`.
 
 ## With a CAN adapter
 

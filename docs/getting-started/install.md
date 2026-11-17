@@ -13,12 +13,6 @@ The emulator is built from source with Zig.
 * [Zig 0.17.0](https://ziglang.org/download/)
 * git
 
-## Download (Windows)
-
-Each release provides a prebuilt `c2kemu-x86_64-windows.zip`. Unzip it and
-run `c2kemu.exe --help` from a terminal. Building from source is only needed
-to change the emulator or to use `-Dplugin`.
-
 ## Get the sources
 
 Dependencies are fetched by Zig during the build.

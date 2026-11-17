@@ -63,7 +63,7 @@ the state the boot ROM and bootloader leave:
   their reset values.
 
 ```
-zig-out/bin/c2kemu app.hex --boot 0x88000
+zig-out/bin/c2kemu app.hex --boot 0x88000 --max_time 2s
 ```
 
 ## See what the firmware does
@@ -84,7 +84,7 @@ number of device resets, ignored CPU writes to flash, real-time lag.
 Typical use: a bootloader with its application.
 
 ```
-zig-out/bin/c2kemu bootloader.hex --load application.out
+zig-out/bin/c2kemu bootloader.hex --load application.out --max_time 2s
 ```
 
 Ranges written by several images are reported; the last image loaded wins.

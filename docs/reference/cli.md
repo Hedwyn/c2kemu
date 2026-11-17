@@ -17,7 +17,7 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 
 | Option | Value | Default | Description |
 |---|---|---|---|
-| `--max_cycles` | integer | 400000000 without `--max_time` nor `--can` | stops after this many CPU cycles; `0` for no limit |
+| `--max_cycles` | integer | none | stops after this many CPU cycles; `0` for no limit |
 | `--max_time` | duration | none | stops after this much emulated time |
 | `--stop_at` | symbol | none | stops when execution reaches the symbol |
 

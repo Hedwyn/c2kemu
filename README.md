@@ -82,14 +82,13 @@ misses point at the interpreter dispatch.
 the TI tools.
 
 ```
-zig build run -- examples/led_blink/led_blink.out --log_pins
+zig build run -- examples/led_blink/led_blink.out --log_pins --max_time 2s
 # or, after `zig build`:
-zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --log_pins --max_time 2s
 ```
 
-The run stops after a cycle budget (`--max_cycles`, default 400,000,000, 2 s
-at 200 MHz; 0 for no limit), after an emulated time (`--max_time`, e.g. `10s`,
-`250ms`; no cycle budget then unless given), on an `ESTOP0`, or on Ctrl-C,
+The run has no limit by default. It stops after a cycle budget (`--max_cycles`),
+after an emulated time (`--max_time`, e.g. `10s`, `250ms`), on an `ESTOP0`, or on Ctrl-C,
 which finalizes exports before exiting (a second Ctrl-C kills the process).
 `--stop_at <symbol>` stops it when execution reaches that symbol, e.g.
 `--stop_at main`. `--stats` prints the executed instructions and the emulation
@@ -122,7 +121,7 @@ cycle         4398 0.000630230002 s: GPIO12 = 1
 cycle    100004444 0.500630460002 s: GPIO12 = 0
 cycle    200004490 1.000630690002 s: GPIO12 = 1
 cycle    300004536 1.500630920002 s: GPIO12 = 0
-stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
+stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (time_limit)
 ```
 
 Sections and symbols match the linker map, `examples/led_blink/led_blink.map`.
@@ -134,7 +133,7 @@ flash, `-O4`, RAM functions copied at boot by the C runtime. Build it with
 `make -C examples/flash_blink` (TI tools, see `examples/flash_blink/README.md`).
 
 ```
-zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins --max_time 2s
 ```
 
 The image programs flash at 0x80000, so execution starts there, as after a
@@ -165,7 +164,7 @@ cycle         4383 0.000898285002 s: GPIO12 = 0
 cycle    100004405 0.500898395002 s: GPIO12 = 1
 cycle    200004427 1.000898505002 s: GPIO12 = 0
 cycle    300004449 1.500898615002 s: GPIO12 = 1
-stopped at 0x00c091 after 400000000 cycles, 2.000876370002 s (cycle_budget)
+stopped at 0x00c091 after 400000000 cycles, 2.000876370002 s (time_limit)
 ```
 
 Sections are listed at their run address: `.TI.ramfunc` runs from RAMD0 but is
@@ -211,7 +210,7 @@ still there on the next run, e.g. sector 0 of bank 2 after `flash_program`:
 
 ```
 zig-out/bin/c2kemu examples/flash_program/flash_program.out --max_time 30ms --flash_image flash.bin
-zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --flash_image flash.bin
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --flash_image flash.bin --max_time 2s
 ```
 
 Program images loaded in the run are written into the file too. RAM is not
@@ -231,7 +230,7 @@ byte first); `make` in the flash-linked examples produces one
 are reported, the last image loaded wins:
 
 ```
-zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --load examples/led_blink/led_blink.out
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --load examples/led_blink/led_blink.out --max_time 2s
 ```
 
 The program gives the start address (`--boot`): an Intel hex image without
@@ -331,7 +330,6 @@ wall clock, or delivered after it in emulated time in `accurate` mode) have
 wrong timing as seen by the host: they are counted in the run report, and
 warned about as they happen (the first one at once, then at most one summary per
 second while frames stay late).
-Without `--max_cycles` / `--max_time`, a run with `--can` lasts until Ctrl-C.
 
 In `lazy` and `accurate` modes the emulation thread is pinned to one CPU
 (`--real_time_cpu <n>`, default: the CPU it starts on; `none` to leave it to the
@@ -420,7 +418,7 @@ Traced signals (GPIO pin levels) can be exported as a VCD file, for waveform
 viewers such as GTKWave or Surfer:
 
 ```
-zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd
+zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd --max_time 2s
 gtkwave blink.vcd
 ```
 
@@ -448,7 +446,7 @@ scope and name when the pattern has a dot), e.g.:
 
 ```
 zig-out/bin/c2kemu examples/led_blink/led_blink.out --vcd blink.vcd \
-    --vcd_mark GPIO_togglePin --vcd_signals 'GPIO12,marker.*,clocks.*,cpu.*'
+    --vcd_mark GPIO_togglePin --vcd_signals 'GPIO12,marker.*,clocks.*,cpu.*' --max_time 2s
 ```
 
 `--vcd_mark` takes comma-separated symbols. Each marker costs a PC compare per
@@ -474,8 +472,8 @@ zig-out/bin/c2kemu examples/led_blink/led_blink.out --max_time 20s \
     --export vcd:- | shmidcat | gtkwave -v -I examples/led_blink/led_blink.gtkw
 ```
 
-`--max_time 20s` takes about 25 s of wall-clock time; the default budget (2 s)
-ends before GTKWave is up. The
+`--max_time 20s` takes about 25 s of wall-clock time; the run
+is unbounded without it. The
 emulator's own text output goes to stderr since the VCD takes stdout.
 
 `examples/led_blink/led_blink.gtkw` is a GTKWave save file that adds GPIO12 and

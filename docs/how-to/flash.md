@@ -10,7 +10,7 @@ the three cases.
 
 ```
 make -C examples/flash_blink
-zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.out --log_pins --max_time 2s
 ```
 
 The image programs address 0x80000, so execution starts there, as after a
@@ -21,7 +21,7 @@ device. `--boot flash|app` forces the start address when needed.
 The Intel hex image works the same way:
 
 ```
-zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --log_pins
+zig-out/bin/c2kemu examples/flash_blink/flash_blink.hex --log_pins --max_time 2s
 ```
 
 Hex images must be produced with 16-bit words:
@@ -86,7 +86,7 @@ missing.
 zig-out/bin/c2kemu examples/flash_program/flash_program.out \
     --max_time 30ms --flash_image flash.bin
 zig-out/bin/c2kemu examples/flash_blink/flash_blink.out \
-    --flash_image flash.bin
+    --flash_image flash.bin --max_time 2s
 ```
 
 The sector programmed by the first run is still there in the second. Images
@@ -108,5 +108,5 @@ An application flashed over CAN during one run is found by the bootloader on
 the next. To start from a device already holding both, load them together:
 
 ```
-zig-out/bin/c2kemu bootloader.hex --load application.hex
+zig-out/bin/c2kemu bootloader.hex --load application.hex --max_time 2s
 ```
