@@ -6,6 +6,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const memory = @import("../memory.zig");
+const pie = @import("../pie.zig");
 const Device = device_mod.Device;
 
 const device_mod = @import("root.zig");
@@ -36,6 +37,7 @@ pub const device: Device = .{
         .mcan = &.{ instance("MCANA", 0x059000), instance("MCANB", 0x05B000) },
         .dcan = &.{instance("CANA", 0x048000)},
         // Ports A to H.
+        .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D310, .sync = .select },
         .gpio = .{ .base = 0x007C00, .ports = 0xFF },
         .flash_ctrl = 0x05F800,
         .flash_ecc = 0x05FB00,
@@ -43,23 +45,39 @@ pub const device: Device = .{
         .flash_semaphore = 0x05CE24,
         .lpmcr = 0x05D366,
         // C2000Ware `hw_ints.h`.
-        .pie_routes = &.{
-            .{ .source = .timer0, .group = 1, .channel = 7 },
-            .{ .source = .wake, .group = 1, .channel = 8 },
-            .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
-            .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
-            .{ .source = .{ .i2c = 1 }, .group = 8, .channel = 3 },
-            .{ .source = .{ .i2c_fifo = 1 }, .group = 8, .channel = 4 },
-            .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
-            .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
-            .{ .source = .{ .mcan0 = 0 }, .group = 9, .channel = 9 },
-            .{ .source = .{ .mcan1 = 0 }, .group = 9, .channel = 10 },
-            .{ .source = .{ .mcan0 = 1 }, .group = 11, .channel = 9 },
-            .{ .source = .{ .mcan1 = 1 }, .group = 11, .channel = 10 },
-        },
+        .pie_routes = &(base_routes ++ device_mod.epwmRoutes(16) ++ epwm_17_18_routes),
         .variants = .{ .clocks = .f28p65x, .reset = .f28p65x, .watchdog = .f28p65x, .dcc = .f28p65x, .flash = .f28p65x },
     },
     .default_preset = "LAUNCHXL-F28P65X",
+};
+
+/// ePWM1 to ePWM16 (0x200 words apart, in two blocks), then ePWM17 and ePWM18.
+const epwm_modules = device_mod.epwmModules(&.{
+    0x3000, 0x3200, 0x3400, 0x3600, 0x3800, 0x3A00, 0x3C00, 0x3E00,
+    0x4000, 0x4200, 0x4400, 0x4600, 0x4800, 0x4A00, 0x4C00, 0x4E00,
+    0x2C00, 0x2E00,
+});
+
+/// ePWM17 and ePWM18 interrupts, outside the group 3 numbering.
+const epwm_17_18_routes = [_]pie.Route{
+    .{ .source = .{ .epwm = 16 }, .group = 9, .channel = 7 },
+    .{ .source = .{ .epwm = 17 }, .group = 9, .channel = 8 },
+};
+
+/// PIE routes other than ePWM1 to ePWM16 interrupts.
+const base_routes = [_]pie.Route{
+    .{ .source = .timer0, .group = 1, .channel = 7 },
+    .{ .source = .wake, .group = 1, .channel = 8 },
+    .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
+    .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
+    .{ .source = .{ .i2c = 1 }, .group = 8, .channel = 3 },
+    .{ .source = .{ .i2c_fifo = 1 }, .group = 8, .channel = 4 },
+    .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
+    .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
+    .{ .source = .{ .mcan0 = 0 }, .group = 9, .channel = 9 },
+    .{ .source = .{ .mcan1 = 0 }, .group = 9, .channel = 10 },
+    .{ .source = .{ .mcan0 = 1 }, .group = 11, .channel = 9 },
+    .{ .source = .{ .mcan1 = 1 }, .group = 11, .channel = 10 },
 };
 
 /// F28P65x CPU1 memory map, sorted by address.

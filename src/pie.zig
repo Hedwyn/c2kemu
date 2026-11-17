@@ -122,6 +122,8 @@ pub const Source = union(enum) {
     /// DCAN interrupt lines 0 and 1.
     dcan0: u8,
     dcan1: u8,
+    /// ePWM module interrupt (EPWMxINT).
+    epwm: u8,
 };
 
 /// PIE channel driven by a source.
@@ -187,6 +189,7 @@ pub fn findRoute(routes: []const Route, source: Source) ?Route {
 /// Comptime checks of a route table: channels in range, each channel and each
 /// source routed once.
 pub fn assertValidRoutes(comptime routes: []const Route) void {
+    @setEvalBranchQuota(100 * routes.len * routes.len + 1000);
     for (routes, 0..) |route, i| {
         std.debug.assert(route.group >= 1 and route.group <= group_count);
         std.debug.assert(route.channel >= 1 and route.channel <= channel_count);

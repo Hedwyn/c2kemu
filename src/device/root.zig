@@ -20,6 +20,7 @@ const dcc = @import("../dcc.zig");
 const flash = @import("../flash.zig");
 const gpio = @import("../gpio.zig");
 const pie = @import("../pie.zig");
+const epwm = @import("../epwm.zig");
 const decode = @import("../decode.zig");
 
 const Address = memory.Address;
@@ -109,6 +110,8 @@ pub const PeripheralSet = struct {
     /// DCAN modules (initialization stub only).
     dcan: []const Instance,
     gpio: Gpio,
+    /// ePWM modules, in module order (EPWM1 first).
+    epwm: Epwm,
     flash_ctrl: Address,
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
@@ -136,6 +139,13 @@ pub const PeripheralSet = struct {
         flash: flash.Variant,
     };
 
+    pub const Epwm = struct {
+        modules: []const Instance,
+        /// PCLKCR0 (CPU system registers), holding TBCLKSYNC.
+        pclkcr0: Address,
+        sync: epwm.SyncModel,
+    };
+
     pub const Gpio = struct {
         /// Control frame (GPIOCTRL); the data frames follow at fixed offsets.
         base: Address,
@@ -151,12 +161,14 @@ pub const PeripheralSet = struct {
         std.debug.assert(self.i2c.len <= max_i2c);
         std.debug.assert(self.mcan.len <= max_mcan);
         std.debug.assert(self.dcan.len <= max_dcan);
+        std.debug.assert(self.epwm.modules.len <= epwm.max_instances);
         pie.assertValidRoutes(self.pie_routes);
         for (self.pie_routes) |route| switch (route.source) {
             .timer0, .wake => {},
             .i2c, .i2c_fifo => |i| std.debug.assert(i < self.i2c.len),
             .mcan0, .mcan1 => |i| std.debug.assert(i < self.mcan.len),
             .dcan0, .dcan1 => |i| std.debug.assert(i < self.dcan.len),
+            .epwm => |i| std.debug.assert(i < self.epwm.modules.len),
         };
         // Board files name buses `can.<name>` for MCAN and DCAN alike.
         inline for (.{ self.i2c, self.mcan ++ self.dcan }) |list| {
@@ -164,6 +176,25 @@ pub const PeripheralSet = struct {
         }
     }
 };
+
+/// ePWM modules named `EPWM1`, `EPWM2`... at `bases`.
+pub fn epwmModules(comptime bases: []const Address) [bases.len]Instance {
+    var modules: [bases.len]Instance = undefined;
+    for (bases, 0..) |base, i| {
+        modules[i] = instance(std.fmt.comptimePrint("EPWM{d}", .{i + 1}), base);
+    }
+    return modules;
+}
+
+/// PIE channel of the interrupt of ePWM modules 1 to `count` (at most 16):
+/// group 3, channel n.
+pub fn epwmRoutes(comptime count: usize) [count]pie.Route {
+    var routes: [count]pie.Route = undefined;
+    for (&routes, 0..) |*route, i| {
+        route.* = .{ .source = .{ .epwm = @intCast(i) }, .group = 3, .channel = @intCast(i + 1) };
+    }
+    return routes;
+}
 
 /// Instance of `list` named `name`, ignoring case.
 pub fn findInstance(list: []const Instance, name: []const u8) ?usize {

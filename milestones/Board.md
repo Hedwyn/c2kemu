@@ -86,7 +86,6 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
-- [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
 - [ ] [[M11.7 CMPSS and XBAR trips]] #M11
 - [ ] [[M11.9 GPIO inputs]] #M11
@@ -103,6 +102,9 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M11.5 ePWM model]] #M11
+- [ ] [[M11.5.1 ePWM trip zone and digital compare]] #M11
+- [ ] [[M11.5.2 ePWM dead band and GPIO routing]] #M11
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
 - [ ] [[M12.2 Platform wake-up layer]] #M12
 - [ ] [[M11.4 Full ISA sweep]] #M11

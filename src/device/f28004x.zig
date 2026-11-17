@@ -6,6 +6,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const memory = @import("../memory.zig");
+const pie = @import("../pie.zig");
 const device_mod = @import("root.zig");
 
 const Device = device_mod.Device;
@@ -40,27 +41,34 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .dcan = &.{ instance("CANA", 0x048000), instance("CANB", 0x04A000) },
             // Ports A, B and H (analog pins). GPIO23 is plain GPIO at mux
             // position 4 (position 0: DC-DC switch output, GPIO23_VSW).
+            .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D322, .sync = .chain },
             .gpio = .{ .base = 0x007C00, .ports = 0x83, .extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }} },
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,
             .flash_semaphore = null,
             .lpmcr = 0x05D376,
             // C2000Ware `hw_ints.h`.
-            .pie_routes = &.{
-                .{ .source = .timer0, .group = 1, .channel = 7 },
-                .{ .source = .wake, .group = 1, .channel = 8 },
-                .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
-                .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
-                .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
-                .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
-                .{ .source = .{ .dcan0 = 1 }, .group = 9, .channel = 7 },
-                .{ .source = .{ .dcan1 = 1 }, .group = 9, .channel = 8 },
-            },
+            .pie_routes = &(base_routes ++ device_mod.epwmRoutes(8)),
             .variants = .{ .clocks = .f28004x, .reset = .f28004x, .watchdog = .f28004x, .dcc = .f28004x, .flash = .f28004x },
         },
         .default_preset = "LAUNCHXL-F280049C",
     };
 }
+
+/// ePWM1 to ePWM8, 0x100 words apart.
+const epwm_modules = device_mod.epwmModules(&.{ 0x4000, 0x4100, 0x4200, 0x4300, 0x4400, 0x4500, 0x4600, 0x4700 });
+
+/// PIE routes other than the ePWM interrupts.
+const base_routes = [_]pie.Route{
+    .{ .source = .timer0, .group = 1, .channel = 7 },
+    .{ .source = .wake, .group = 1, .channel = 8 },
+    .{ .source = .{ .i2c = 0 }, .group = 8, .channel = 1 },
+    .{ .source = .{ .i2c_fifo = 0 }, .group = 8, .channel = 2 },
+    .{ .source = .{ .dcan0 = 0 }, .group = 9, .channel = 5 },
+    .{ .source = .{ .dcan1 = 0 }, .group = 9, .channel = 6 },
+    .{ .source = .{ .dcan0 = 1 }, .group = 9, .channel = 7 },
+    .{ .source = .{ .dcan1 = 1 }, .group = 9, .channel = 8 },
+};
 
 /// Memory map of the F28004x part with `flash` banks and `otp_words` of TI
 /// OTP and of DCSM user OTP (one block of each per flash bank), sorted by

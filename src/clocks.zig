@@ -268,10 +268,15 @@ pub const Clocks = struct {
         const ctl1 = self.regs.get("SYSPLLCTL1");
         const pll_used = ctl1 & (syspllctl1_pllen | syspllctl1_pllclken) == syspllctl1_pllen | syspllctl1_pllclken;
         const pllsysclk = if (pll_used) self.pllRawHz() else self.oscclkHz();
-        // Divide by 2 * PLLSYSCLKDIV + LSB, with 0 meaning /1.
+        return pllsysclk / self.sysclkDivider();
+    }
+
+    /// Divider from PLLSYSCLK to SYSCLK: 2 * PLLSYSCLKDIV + LSB, with 0
+    /// meaning /1.
+    pub fn sysclkDivider(self: *const Clocks) u64 {
         const divsel = self.regs.get("SYSCLKDIVSEL");
         const div: u64 = 2 * @as(u64, divsel & sysclkdivsel_div) + @intFromBool(divsel & sysclkdivsel_lsb != 0);
-        return pllsysclk / @max(div, 1);
+        return @max(div, 1);
     }
 };
 

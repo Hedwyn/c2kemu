@@ -14,6 +14,7 @@ const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const timers = @import("cpu_timers.zig");
 const pie = @import("pie.zig");
+const epwm = @import("epwm.zig");
 const nmi = @import("nmi.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
@@ -53,6 +54,9 @@ pub const Peripherals = struct {
     watchdog: watchdog.Watchdog = undefined,
     cpu_timers: [3]timers.CpuTimer = undefined,
     timer2_clock_ctl: timers.Timer2ClockCtl = undefined,
+    /// ePWM modules, advanced together; `epwm_gate` holds TBCLKSYNC.
+    epwm_bank: epwm.Bank = undefined,
+    epwm_gate: epwm.ClockGate = undefined,
     dcc_instances: [PeripheralSet.max_dccs]dcc.Dcc = undefined,
     /// Not connected to any bus until `bus` is set.
     i2c_instances: [PeripheralSet.max_i2c]i2c_controller.Controller = undefined,
@@ -88,6 +92,10 @@ pub const Peripherals = struct {
         self.cpu_timers[2].interrupt = .ofCpu(&self.pie, .int14);
         self.timer2_clock_ctl = .{ .timer2 = &self.cpu_timers[2] };
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
+        self.epwm_bank = .init(&self.clocks, set.epwm.sync, @intCast(set.epwm.modules.len));
+        self.epwm_bank.bind();
+        for (self.epwms(), 0..) |*module, i| module.interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm = @intCast(i) });
+        self.epwm_gate = .{ .bank = &self.epwm_bank };
         for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
         for (self.i2cs(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .interrupts = .{
             pie.lineOf(&self.pie, set.pie_routes, .{ .i2c = @intCast(i) }),
@@ -118,6 +126,10 @@ pub const Peripherals = struct {
         for (self.dccs(), set.dccs) |*module, base| {
             try mem.attach(gpa, base, dcc.frame_words, mmio.Device.of(dcc.Dcc, module));
         }
+        for (set.epwm.modules, 0..) |entry, i| {
+            try mem.attach(gpa, entry.base, epwm.frame_words, mmio.Device.of(epwm.Port, &self.epwm_bank.ports[i]));
+        }
+        try mem.attach(gpa, set.epwm.pclkcr0, 2, mmio.Device.of(epwm.ClockGate, &self.epwm_gate));
         try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
         try mem.attach(gpa, set.flash_ctrl, self.flash_ctrl.frameWords(), mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
         try mem.attach(gpa, set.flash_ecc, self.flash_ecc.frameWords(), mmio.Device.of(flash.Ecc, &self.flash_ecc));
@@ -146,8 +158,15 @@ pub const Peripherals = struct {
         for (&self.cpu_timers, cpu_timer_scopes) |*timer, scope| try timer.connect(gpa, bus, scope);
         try self.reset_controller.connect(gpa, bus);
         try self.pie.connect(gpa, bus);
+        var scopes: [epwm.max_instances][]const u8 = undefined;
+        for (self.set.epwm.modules, 0..) |entry, i| scopes[i] = entry.scope;
+        try self.epwm_bank.connect(gpa, bus, scopes[0..self.set.epwm.modules.len]);
         for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.dcans(), self.set.dcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
+    }
+
+    pub fn epwms(self: *Peripherals) []epwm.Pwm {
+        return self.epwm_bank.pwms[0..self.set.epwm.modules.len];
     }
 
     pub fn dccs(self: *Peripherals) []dcc.Dcc {
