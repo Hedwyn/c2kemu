@@ -76,9 +76,10 @@ it is.
 
 === "Windows"
 
-    Use the emulator's WSL 2 environment and follow the Linux instructions
-    there for the whole toolchain: the example Makefiles expect a POSIX
-    shell.
+    The example Makefiles expect a POSIX shell (`mkdir -p`, `rm`). Build the
+    examples from WSL 2 or MSYS2 (`pacman -S make`), pointing `CGT` and
+    `C2000WARE` at the Windows installation, then run the resulting `.out`
+    with the native `c2kemu.exe`.
 
 === "macOS"
 

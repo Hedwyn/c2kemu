@@ -106,6 +106,19 @@ hundreds of milliseconds. `--real_time_cpu <n>` selects the CPU,
 Other tasks on that core can still preempt the emulation and delay a few
 frames (0.3-1 % on a desktop, by up to ~2 ms).
 
+## Known limits on Windows
+
+* Pacing jitter is higher than on Linux: the timer resolution is 0.5 ms
+  (sleeps wake up to that late), so the pacer spins for the last 1 ms of each
+  wait instead of 20 us, which costs CPU time on the emulation core.
+* No `vcan`: host CAN needs a PEAK adapter and driver, see
+  [Connect to a host CAN interface](host-can.md#on-windows-peak-pcan).
+* No `SCHED_FIFO` equivalent: the emulation thread keeps normal priority and
+  other tasks can preempt it.
+* `--real_time_cpu` pins to processor group 0 only (up to 64 logical
+  processors).
+* `tools/realtime_check.py` is Linux-only and exits without measuring.
+
 ## Measure on your host
 
 `tools/realtime_check.py` measures delay, jitter and load on the current host

@@ -80,5 +80,6 @@ warm resets, and `RESC` holds the causes.
 | | Status |
 |---|---|
 | Linux x86-64 | supported |
-| Host CAN | SocketCAN |
-| Windows, macOS | not supported natively |
+| Windows x86-64 | supported, see [known limits](../how-to/real-time.md#known-limits-on-windows) |
+| Host CAN | SocketCAN (Linux), PEAK PCAN-Basic (Windows) |
+| macOS | not supported |

@@ -4,8 +4,8 @@ The emulator is built from source with Zig.
 
 !!! note "Supported hosts"
 
-    The emulator builds and runs on Linux (x86-64). On Windows, use WSL 2.
-    Firmware itself can be built on any platform supported by the TI tools
+    The emulator builds and runs natively on Linux (x86-64) and Windows
+    (x86-64). Firmware can be built on any platform supported by the TI tools
     (see [Set up the TI toolchain](toolchain.md)) and copied over.
 
 ## Requirements
@@ -13,12 +13,17 @@ The emulator is built from source with Zig.
 * [Zig 0.17.0](https://ziglang.org/download/)
 * git
 
+## Download (Windows)
+
+Each release provides a prebuilt `c2kemu-x86_64-windows.zip`. Unzip it and
+run `c2kemu.exe --help` from a terminal. Building from source is only needed
+to change the emulator or to use `-Dplugin`.
+
 ## Get the sources
 
-The CAN library `canzig` is expected next to the emulator's directory:
+Dependencies are fetched by Zig during the build.
 
 ```
-git clone https://github.com/Hedwyn/canzig.git
 git clone https://github.com/Hedwyn/c2kemu.git
 cd c2kemu
 ```
@@ -29,11 +34,16 @@ cd c2kemu
 zig build -Doptimize=ReleaseFast
 ```
 
-The executable is `zig-out/bin/c2kemu`. Check it:
+The executable is `zig-out/bin/c2kemu` (`zig-out\bin\c2kemu.exe` on
+Windows). Check it:
 
 ```
 zig-out/bin/c2kemu --help
 ```
+
+On Windows, the examples in this documentation use `/` as path separator;
+`\` works as well. Real-time runs have limits specific to Windows, listed in
+[Known limits on Windows](../how-to/real-time.md#known-limits-on-windows).
 
 !!! tip
 
