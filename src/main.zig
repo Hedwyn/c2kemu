@@ -312,8 +312,13 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         const text = options.real_time_cpu;
         const pinned = text == null or !std.mem.eql(u8, text.?, "none");
         const cpu = if (text) |t| std.fmt.parseInt(usize, t, 10) catch null else emu.affinity.currentCpu();
-        if (pinned) placement = if (cpu) |c| emu.affinity.plan(c) catch null else null;
-        if (pinned and placement == null) {
+        var unavailable = false;
+        if (pinned) placement = if (cpu) |c| emu.affinity.plan(c) catch |err| blk: {
+            unavailable = err == error.AffinityUnavailable;
+            break :blk null;
+        } else null;
+        if (unavailable) try out.print("warning: real time: CPU affinity unavailable on this system, threads not pinned\n", .{});
+        if (pinned and placement == null and !unavailable) {
             return failure.fail("invalid --real_time_cpu {s}: expected a CPU this process may run on, or none", .{text orelse "(default)"});
         }
         if (placement) |p| {

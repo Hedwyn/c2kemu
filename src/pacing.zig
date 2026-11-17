@@ -39,8 +39,20 @@ const Waker = @import("util/root.zig").Waker;
 const ps_per_ns = 1000;
 
 /// Waits end with a busy-wait over this last part: sleeps wake up late by up
-/// to tens of microseconds (timer slack, scheduling latency).
-const spin_margin: Io.Duration = .fromMicroseconds(20);
+/// to tens of microseconds on Linux (timer slack, scheduling latency); on
+/// Windows by up to the timer resolution (`raiseTimerResolution`).
+const spin_margin: Io.Duration = if (builtin.os.tag == .windows) .fromMilliseconds(1) else .fromMicroseconds(20);
+
+/// Windows: asks for the finest system timer period (0.5 ms), so that sleeps
+/// end within it instead of the default 15.6 ms. Process-wide, lasts until
+/// exit. Replaces `PR_SET_TIMERSLACK` of Linux.
+fn raiseTimerResolution() void {
+    const ntdll = struct {
+        extern "ntdll" fn NtSetTimerResolution(requested_100ns: u32, set: u8, actual_100ns: *u32) callconv(.winapi) i32;
+    };
+    var actual: u32 = 0;
+    _ = ntdll.NtSetTimerResolution(5000, 1, &actual);
+}
 
 /// How emulated time follows the wall clock (`--real_time_mode`).
 pub const Mode = enum {
@@ -265,9 +277,14 @@ pub const Pacer = struct {
     read_barrier: ?*ReadBarrier = null,
 
     /// Anchors the wall clock map at `now_ps`. Lowers the timer slack of the
-    /// calling thread (Linux) so that short sleeps wake up on time.
+    /// calling thread (Linux) or the timer period (Windows) so that short
+    /// sleeps wake up on time.
     pub fn start(io: Io, now_ps: u64) Pacer {
-        if (builtin.os.tag == .linux) _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+        switch (builtin.os.tag) {
+            .linux => _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0),
+            .windows => raiseTimerResolution(),
+            else => {},
+        }
         return .{ .io = io, .clock = .start(io, now_ps) };
     }
 
