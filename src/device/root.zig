@@ -144,6 +144,8 @@ pub const PeripheralSet = struct {
         /// PCLKCR0 (CPU system registers), holding TBCLKSYNC.
         pclkcr0: Address,
         sync: epwm.SyncModel,
+        /// Pins the module outputs can be muxed to.
+        pins: []const epwm.PinRoute = &.{},
     };
 
     pub const Gpio = struct {

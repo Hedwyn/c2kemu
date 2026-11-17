@@ -9,7 +9,7 @@
 
 include device.mk
 
-EXAMPLES := led_blink flash_blink watchdog_reset watchdog_isr nmi_watchdog timer_poll timer_isr rts_math int_math float_math \
+EXAMPLES := epwm_soc led_blink flash_blink watchdog_reset watchdog_isr nmi_watchdog timer_poll timer_isr rts_math int_math float_math \
             i2c_eeprom i2c_eeprom_isr mcan_echo mcan_echo_isr dcan_echo dcan_echo_isr flash_program tick_poll
 
 all: $(EXAMPLES)

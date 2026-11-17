@@ -54,13 +54,14 @@ illegal instructions, as on the device. Not supported:
 | Watchdog | counter, prescalers, window, resets; interrupt mode (WDINT through PIE 1.8) | same |
 | NMI module | `NMICFG`, flags (clear, force, shadow), NMI watchdog (`NMIWDRS` reset); only the software force sets flags (no clock fail / memory error sources) | same |
 | Reset causes (`RESC`) | modelled, `SIMRESET` included | modelled (no `SIMRESET` on the device) |
-| GPIO | output levels, ports A-H | output levels, ports A, B, H |
+| GPIO | output levels (latch, or the ePWM output of a pin muxed to it), ports A-H | same, ports A, B, H |
 | CPU timers 0/1/2 | modelled; interrupts TINT0 (PIE 1.7), TINT1 (INT13), TINT2 (INT14) | same |
 | I2C | A/B: controller mode, 7-bit addressing, FIFOs; basic (`ISRC`) and FIFO interrupts | A: same |
 | MCAN | A/B: classic CAN, filters, RX FIFOs, TX FIFO/buffers; interrupt lines 0/1 (MCANSS end of interrupt) | none on the device |
 | DCAN | CANA: classic CAN, 32 message objects, acceptance masks, FIFOs, remote frames; interrupt lines 0/1 through `GLB_INT_EN` / `GLB_INT_FLG` | CANA/CANB: same |
 | Flash wrapper | registers; programming through TI's Flash API functions | registers; programming through TI's F021 Flash API functions |
-| Others (ePWM, ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |
+| ePWM | modules 1-18: time base (up, down, up-down, shadow loads, prescalers, `TBCLKSYNC`), phase synchronisation, counter compare A-D, action qualifier with software forcing, event trigger (interrupt, SOCA/SOCB), trip zone and digital compare events, dead band; outputs routed to the pins muxed to them; no chopper, high resolution, global load or XBAR trip sources; trip zone interrupt (PIE group 2) not wired | modules 1-8: same, with the F28004x sync chain and the trip zone interrupt |
+| Others (ADC, SCI, SPI, eCAP, eQEP, CLB, DMA, ...) | plain memory: registers read back what was written | same |
 
 ## Resets
 

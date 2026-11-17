@@ -6,6 +6,8 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] [[M11.5.3 ePWM remaining features]] #M11 #later
+
 - [ ] [[M13.5 COFF debug information]] #M13 #later
 - [ ] Host CAN frames received while the debugger holds the CPU stopped: kernel timestamps map before the resume point, so they are delivered at once and reported late; decide drop vs deliver-without-lag #M13
 - [ ] Step with interrupts masked (debugger option, as CCS "step over interrupts") #M13 #later
@@ -102,8 +104,6 @@ kanban-plugin: board
 
 ## In progress
 
-- [ ] [[M11.5 ePWM model]] #M11
-- [ ] [[M11.5.2 ePWM dead band and GPIO routing]] #M11
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
 - [ ] [[M12.2 Platform wake-up layer]] #M12
 - [ ] [[M11.4 Full ISA sweep]] #M11
@@ -118,6 +118,8 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.5 ePWM model]] #M11
+- [x] [[M11.5.2 ePWM dead band and GPIO routing]] #M11
 - [x] [[M11.5.1 ePWM trip zone and digital compare]] #M11
 - [x] [[M12.6 Windows test and CI]] #M12
 - [x] [[M12.5 CLI, files and tooling portability]] #M12

@@ -50,7 +50,7 @@ sources, other devices' into `examples/<example>/<device>/`.
 | `DEVICE` | Float / TMU | Board | Ported examples |
 |---|---|---|---|
 | `f28p65x` | FPU64, TMU0 | LAUNCHXL-F28P65X, 200 MHz from INTOSC2 | all |
-| `f28004x` | FPU32, TMU0 | LAUNCHXL-F280049C, 100 MHz from the 20 MHz crystal | `led_blink`, `timer_poll`, `timer_isr`, `watchdog_reset`, `watchdog_isr`, `nmi_watchdog`, `tick_poll`, `rts_math`, `int_math`, `float_math`, `i2c_eeprom`, `i2c_eeprom_isr`, `flash_program` |
+| `f28004x` | FPU32, TMU0 | LAUNCHXL-F280049C, 100 MHz from the 20 MHz crystal | `led_blink`, `timer_poll`, `timer_isr`, `epwm_soc`, `watchdog_reset`, `watchdog_isr`, `nmi_watchdog`, `tick_poll`, `rts_math`, `int_math`, `float_math`, `i2c_eeprom`, `i2c_eeprom_isr`, `flash_program` |
 
 `int_math` adds `--idiv_support=idiv0` on F28P65x: C divisions and the
 `stdlib.h` division intrinsics compile to the fast integer division

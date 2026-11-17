@@ -11,6 +11,7 @@ a starting point for your own firmware.
 | [`flash_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_blink) | Same, linked to flash as production firmware | boot from flash, RAM functions |
 | [`timer_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
 | [`timer_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_isr) | Blink from a CPU Timer0 ISR, main loop in `IDLE` (F28P65x, F28004x) | interrupts, PIE, `IDLE` |
+| [`epwm_soc`](https://github.com/Hedwyn/c2kemu/tree/master/examples/epwm_soc) | Three synchronised, phase-shifted up-down ePWMs with dead band on one, SOCA every second period (F28P65x, F28004x) | ePWM, pin routing, waveforms |
 | [`watchdog_reset`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
 | [`watchdog_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_isr) | Watchdog in interrupt mode, serviced from its ISR (F28P65x, F28004x) | watchdog interrupt |
 | [`nmi_watchdog`](https://github.com/Hedwyn/c2kemu/tree/master/examples/nmi_watchdog) | Forced NMI handled, then left set until the NMI watchdog resets the device (F28P65x, F28004x) | NMI, NMI watchdog reset |

@@ -18,8 +18,11 @@
 //! A to D with shadow load, action qualifier with software forcing, event
 //! trigger (interrupt and SOC with prescalers), trip zone (one-shot and
 //! cycle-by-cycle latches, software forcing, output actions, interrupt) and the
-//! digital compare events that feed it. Dead band and chopper registers are
-//! plain storage. TBCLK faster than SYSCLK
+//! digital compare events that feed it, and dead band (rising and falling edge
+//! delays as pending edges, input selection, polarity, output swap, DBRED and
+//! DBFED shadow loads; HALFCYCLE clocking and the DBCTL shadow are not
+//! modelled). Chopper registers are plain storage. The outputs are routed to
+//! the GPIO pins muxed to them (`Bank.routeOutputs`). TBCLK faster than SYSCLK
 //! (EPWMCLK taken from a divided-down PLL output) is limited to one TBCLK per
 //! SYSCLK cycle, and the 2 TBCLK latency of a synchronisation input is not
 //! modelled. Trip zone covers the TZCTL layout (TZA/TZB and the four digital
@@ -29,6 +32,12 @@
 //!
 //! Trip inputs come from outside the module: `Bank.setTzInput` (TZ1 to TZ6)
 //! and `Bank.setTripIn` (TRIPIN1 to TRIPIN15, the digital compare inputs).
+//!
+//! Output levels go through the action qualifier, the continuous software
+//! forcing, the dead band, then the trip zone actions. A delayed edge is
+//! counted in TBCLK, so a frozen time base holds it. Counter positions nothing
+//! observes (a compare matching no action, event trigger source or
+//! synchronisation output) are skipped when idle time is jumped.
 //!
 //! Signals under the scope of each instance (`epwm1`): `A` and `B` (output
 //! levels), `INT` (ETFLG.INT, the interrupt request), `SOCA` and `SOCB`
@@ -41,6 +50,7 @@
 const std = @import("std");
 const mmio = @import("mmio.zig");
 const clk = @import("clocks.zig");
+const gpio = @import("gpio.zig");
 const pie = @import("pie.zig");
 const trace = @import("trace.zig");
 
@@ -86,6 +96,12 @@ const aqctl_shdwaqamode: u32 = 0x10;
 const aqctl_shdwaqbmode: u32 = 0x40;
 const aqsfrc_otsfa: u32 = 0x4;
 const aqsfrc_otsfb: u32 = 0x20;
+const dbctl_out_mode: u32 = 0x3;
+const dbctl_shdwredmode: u32 = 0x400;
+const dbctl_shdwfedmode: u32 = 0x800;
+const dbctl_dedb_mode: u32 = 0x4000;
+/// DBRED and DBFED hold a 14-bit delay.
+const db_delay_mask: u32 = 0x3FFF;
 const etsel_inten: u32 = 0x8;
 const etsel_socaselcmp: u32 = 0x10;
 const etsel_socbselcmp: u32 = 0x20;
@@ -266,10 +282,17 @@ pub const Pwm = struct {
     aq_active: [2]u16 = @splat(0),
     /// AQCSFRC.CSFA (bits 1:0) and CSFB (bits 3:2) in use.
     force_active: u4 = 0,
-    /// Output levels set by the action qualifier, and on the pins (forcing
-    /// applied).
+    /// Delays in use: DBRED, DBFED.
+    db_active: [2]u16 = @splat(0),
+    /// Output levels set by the action qualifier, the same with continuous
+    /// forcing applied (the dead band inputs), the dead band outputs, and the
+    /// pins (trip zone actions applied).
     aq_level: [2]bool = @splat(false),
+    shaped: [2]bool = @splat(false),
+    db_level: [2]bool = @splat(false),
     pin: [2]bool = @splat(false),
+    /// Rising edge delay and falling edge delay blocks.
+    db: [2]DeadBandBlock = @splat(.{}),
     /// Event trigger counters: INT, SOCA, SOCB.
     et_count: [3]u8 = @splat(0),
     soc_level: [2]bool = @splat(false),
@@ -284,6 +307,10 @@ pub const Pwm = struct {
     force_cbc: bool = false,
     force_ost: bool = false,
     signals: Signals = .{},
+
+    /// One delay block of the dead band: its output level, and the level
+    /// change waiting to take effect after this many more TBCLK.
+    const DeadBandBlock = struct { level: bool = false, pending: ?u64 = null };
 
     const Signals = struct {
         a: trace.SignalId = 0,
@@ -379,13 +406,42 @@ pub const Pwm = struct {
         return best;
     }
 
+    /// Whether a match of compare `k` (CMPA to CMPD) is observed by anything:
+    /// an action qualifier action, an event trigger source or a
+    /// synchronisation output. Positions nobody observes are skipped.
+    fn compareObserved(self: *const Pwm, k: usize) bool {
+        if (k < 2 and (self.aq_active[0] | self.aq_active[1]) >> @intCast(4 + 4 * k) & 0xF != 0) return true;
+        const etsel = self.regs.get("ETSEL");
+        const sources = [_]struct { enabled: bool, select: u32, alternate: bool }{
+            .{ .enabled = etsel & etsel_inten != 0, .select = etsel, .alternate = etsel & etsel_intselcmp != 0 },
+            .{ .enabled = etsel & etsel_socaen != 0, .select = etsel >> 8, .alternate = etsel & etsel_socaselcmp != 0 },
+            .{ .enabled = etsel & etsel_socben != 0, .select = etsel >> 12, .alternate = etsel & etsel_socbselcmp != 0 },
+        };
+        for (sources) |source| {
+            const select = source.select & 7;
+            if (!source.enabled or select < 4) continue;
+            const first: usize = if (source.alternate) 2 else 0;
+            if (k == first + @intFromBool(select >= 6)) return true;
+        }
+        // Synchronisation output on a compare: B on the chain model (SYNCOSEL),
+        // B to D on the select model (SYNCOUTEN). Either is taken as
+        // observing every compare B to D.
+        const chain = (self.regs.get("TBCTL") & tbctl_syncosel) >> 4 == 2;
+        const select = self.regs.get("SYNCOUTEN") & (syncouten_cmpb | syncouten_cmpc | syncouten_cmpd) != 0;
+        return k >= 1 and (chain or select);
+    }
+
     /// TBCLK steps until the counter lands on a position with events.
     fn stepsToEvent(self: *const Pwm) u64 {
         const circ = self.circle();
         var best = self.stepsTo(circ, 0).?;
         if (self.stepsTo(circ, self.period_active)) |steps| best = @min(best, steps);
-        for (self.compare_active) |value| {
+        for (self.compare_active, 0..) |value, k| {
+            if (!self.compareObserved(k)) continue;
             if (self.stepsTo(circ, value)) |steps| best = @min(best, steps);
+        }
+        for (self.db) |block| {
+            if (block.pending) |steps| best = @min(best, @max(steps, 1));
         }
         return best;
     }
@@ -407,6 +463,9 @@ pub const Pwm = struct {
         const steps: u64 = @intCast(self.phase / r.den);
         self.phase %= r.den;
         if (steps == 0) return;
+        for (&self.db) |*block| {
+            if (block.pending) |remaining| block.pending = remaining -| steps;
+        }
         const circ = self.circle();
         self.setPosition((circ.pos + steps) % circ.len);
     }
@@ -451,6 +510,9 @@ pub const Pwm = struct {
         const aqctl = self.regs.get("AQCTL");
         if (compareLoads(aqctl & aqctl_shdwaqamode != 0, aqctl, events)) self.aq_active[0] = @intCast(self.regs.get("AQCTLA"));
         if (compareLoads(aqctl & aqctl_shdwaqbmode != 0, aqctl >> 2, events)) self.aq_active[1] = @intCast(self.regs.get("AQCTLB"));
+        const dbctl = self.regs.get("DBCTL");
+        if (compareLoads(dbctl & dbctl_shdwredmode != 0, dbctl >> 6, events)) self.db_active[0] = @intCast(self.regs.get("DBRED") & db_delay_mask);
+        if (compareLoads(dbctl & dbctl_shdwfedmode != 0, dbctl >> 8, events)) self.db_active[1] = @intCast(self.regs.get("DBFED") & db_delay_mask);
         const reload = (self.regs.get("AQSFRC") >> 6) & 3;
         if (reload != 3 and loadWanted(reload, events)) self.force_active = @intCast(self.regs.get("AQCSFRC") & 0xF);
     }
@@ -498,19 +560,73 @@ pub const Pwm = struct {
         }
     }
 
+    /// One dead band delay block: the output follows the input at once on the
+    /// edge that is not delayed, and `delay` TBCLK after the other one, provided
+    /// the input still holds the new level by then. `delayed_level` is the level
+    /// whose edge is delayed (true for the rising edge delay).
+    fn delayEdge(block: *DeadBandBlock, input: bool, delayed_level: bool, delay: u16) void {
+        if (input == block.level) {
+            block.pending = null;
+        } else if (input != delayed_level) {
+            block.level = input;
+            block.pending = null;
+        } else if (block.pending) |remaining| {
+            if (remaining == 0) {
+                block.level = input;
+                block.pending = null;
+            }
+        } else if (delay == 0) {
+            block.level = input;
+        } else {
+            block.pending = delay;
+        }
+    }
+
+    /// Dead band outputs from the action qualifier levels (`shaped`): rising
+    /// and falling edge delay on the selected inputs, polarity, then output
+    /// swap. Pending delayed edges are counted down by `advance`.
+    fn runDeadBand(self: *Pwm) void {
+        const dbctl = self.regs.get("DBCTL");
+        const out_mode = dbctl & dbctl_out_mode;
+        const red_input = self.shaped[dbctl >> 5 & 1];
+        delayEdge(&self.db[0], red_input, true, self.db_active[0]);
+        const fed_input = if (dbctl & dbctl_dedb_mode != 0) self.db[0].level else self.shaped[dbctl >> 4 & 1];
+        delayEdge(&self.db[1], fed_input, false, self.db_active[1]);
+        if (out_mode == 0) {
+            // Bypassed: the blocks keep following their inputs.
+            self.db = .{ .{ .level = red_input }, .{ .level = fed_input } };
+            self.db_level = self.shaped;
+            return;
+        }
+        // Polarity applies to the delayed signals only: a bypassed path is
+        // never inverted.
+        const path_a = if (out_mode & 2 != 0) self.db[0].level != (dbctl & 4 != 0) else self.shaped[0];
+        const path_b = if (out_mode & 1 != 0) self.db[1].level != (dbctl & 8 != 0) else self.shaped[1];
+        self.db_level = .{
+            if (dbctl & 0x2000 != 0) path_b else path_a,
+            if (dbctl & 0x1000 != 0) path_a else path_b,
+        };
+    }
+
     /// Pin levels from the action qualifier levels and the continuous forcing,
-    /// published when they change.
+    /// through the dead band and the trip zone actions, published when they
+    /// change.
     fn updatePins(self: *Pwm, bank: *Bank, t: u64) void {
         for (0..2) |channel| {
             const force: u2 = @truncate(self.force_active >> @intCast(2 * channel));
-            const level = self.tripLevel(channel) orelse switch (force) {
+            self.shaped[channel] = switch (force) {
                 1 => false,
                 2 => true,
                 else => self.aq_level[channel],
             };
+        }
+        self.runDeadBand();
+        for (0..2) |channel| {
+            const level = self.tripLevel(channel) orelse self.db_level[channel];
             if (level == self.pin[channel]) continue;
             self.pin[channel] = level;
             bank.publish(if (channel == 0) self.signals.a else self.signals.b, @intFromBool(level), t);
+            bank.routeToPins(self.index, channel, level, t);
         }
     }
 
@@ -886,6 +1002,15 @@ pub const Pwm = struct {
                 self.regs.set("AQSFRC", new & ~(aqsfrc_otsfa | aqsfrc_otsfb));
                 self.updatePins(bank, t);
             },
+            Regs.offsetOf("DBCTL") => self.updatePins(bank, t),
+            Regs.offsetOf("DBRED") => if (self.regs.get("DBCTL") & dbctl_shdwredmode == 0) {
+                self.db_active[0] = @intCast(new & db_delay_mask);
+                self.updatePins(bank, t);
+            },
+            Regs.offsetOf("DBFED") => if (self.regs.get("DBCTL") & dbctl_shdwfedmode == 0) {
+                self.db_active[1] = @intCast(new & db_delay_mask);
+                self.updatePins(bank, t);
+            },
             Regs.offsetOf("AQCSFRC") => if ((self.regs.get("AQSFRC") >> 6) & 3 == 3) {
                 self.force_active = @intCast(new & 0xF);
                 self.updatePins(bank, t);
@@ -933,6 +1058,11 @@ pub const Pwm = struct {
     }
 };
 
+/// A pin an output of a module can be muxed to: GPIO `pin` at mux position
+/// `position` (GMUX << 2 | MUX) carries `EPWMx` A (`channel` 0) or B (1) of
+/// module `module` (0 for ePWM1).
+pub const PinRoute = struct { pin: u8, position: u4, module: u5, channel: u1 };
+
 /// Every ePWM module of the device, advanced together.
 pub const Bank = struct {
     pwms: [max_instances]Pwm = @splat(.{}),
@@ -949,6 +1079,10 @@ pub const Bank = struct {
     sync_visited: u32 = 0,
     sync_loaded: u32 = 0,
     trace: ?*trace.Bus = null,
+    /// GPIO module the module outputs are routed to, with the pins they can
+    /// be muxed to.
+    pins: ?*gpio.Gpio = null,
+    pin_routes: []const PinRoute = &.{},
     /// Bus cycle count at `anchor_now`: events of earlier times are stamped
     /// relative to it.
     anchor_cycle: u64 = 0,
@@ -984,11 +1118,34 @@ pub const Bank = struct {
         self.trace = bus;
     }
 
+    /// Routes the outputs to the pins of `pins` listed in `routes`.
+    pub fn routeOutputs(self: *Bank, pins: *gpio.Gpio, routes: []const PinRoute) void {
+        self.pins = pins;
+        self.pin_routes = routes;
+        for (routes) |route| pins.claimPeripheral(route.pin, route.position);
+    }
+
+    /// Bus cycle of model time `t`.
+    fn cycleOf(self: *const Bank, bus: *const trace.Bus, t: u64) u64 {
+        return @max(self.anchor_cycle -| (self.anchor_now -| t), bus.time_base.start_cycle);
+    }
+
     fn publish(self: *Bank, signal: trace.SignalId, value: u64, t: u64) void {
         const bus = self.trace orelse return;
         if (!bus.started) return;
-        const cycle = @max(self.anchor_cycle -| (self.anchor_now -| t), bus.time_base.start_cycle);
+        const cycle = self.cycleOf(bus, t);
         bus.publishAt(signal, value, cycle, bus.time_base.psAt(cycle));
+    }
+
+    /// Output `channel` (0 A, 1 B) of module `index` changed to `level` at time
+    /// `t`: the pins it is muxed to follow.
+    fn routeToPins(self: *Bank, index: usize, channel: usize, level: bool, t: u64) void {
+        const pins = self.pins orelse return;
+        // Levels follow whether or not anything records the changes.
+        const cycle: ?u64 = if (self.trace) |bus| (if (bus.started) self.cycleOf(bus, t) else null) else null;
+        for (self.pin_routes) |route| {
+            if (route.module == index and route.channel == channel) pins.setPeripheralLevel(route.pin, route.position, level, cycle);
+        }
     }
 
     /// Stamps the events of the next operation relative to the bus cycle
@@ -1047,7 +1204,10 @@ pub const Bank = struct {
                 const bit = @as(u32, 1) << @intCast(i);
                 // A module whose counter was just replaced by a phase load
                 // has no events at its old position.
-                if (landed & bit != 0 and self.sync_loaded & bit == 0) pwm.landing(self, self.now);
+                if (landed & bit == 0) continue;
+                // The counter replaced by a phase load has no events, but a
+                // delayed edge may still come due.
+                if (self.sync_loaded & bit == 0) pwm.landing(self, self.now) else pwm.updatePins(self, self.now);
             }
         }
     }
@@ -1236,6 +1396,10 @@ const Fixture = struct {
     ring: trace.Ring,
     buffer: [64]trace.Event = undefined,
     scopes: [3][]const u8,
+    pins: gpio.Gpio = .{},
+
+    /// Module 1 output A is muxed to GPIO0 at position 1.
+    const routes = [_]PinRoute{.{ .pin = 0, .position = 1, .module = 0, .channel = 0 }};
 
     fn setUp(self: *Fixture, count: u8, sync_model: SyncModel) !void {
         self.clocks = .init(.f28004x);
@@ -1248,6 +1412,9 @@ const Fixture = struct {
         self.bus = .init(&self.time);
         self.ring = .init(&self.buffer);
         try self.bank.connect(testing.allocator, &self.bus, self.scopes[0..count]);
+        self.pins = .{};
+        try self.pins.connect(testing.allocator, &self.bus);
+        self.bank.routeOutputs(&self.pins, &routes);
         try self.bus.subscribe(testing.allocator, .{ .ring = &self.ring });
         try self.bus.begin(testing.allocator);
         self.bank.setTbclkEnabled(true);
@@ -1562,4 +1729,111 @@ test "digital compare event DCAEVT1 latches a one-shot trip" {
     try testing.expectEqual(0x40, f.port(0).read(Regs.offsetOf("TZOSTFLG"), .w16));
     f.poke(0, "TZOSTCLR", 0x40);
     try testing.expectEqual(0, f.port(0).read(Regs.offsetOf("TZOSTFLG"), .w16));
+}
+
+/// Output A high from ZRO to CAU (CMPA = 3) every 10 cycles, PRD = 9.
+fn pulseSetUp(f: *Fixture) void {
+    f.poke(0, "TBPRD", 9);
+    f.poke(0, "CMPCTL", cmpctl_shdwamode | cmpctl_shdwbmode);
+    f.poke(0, "CMPA", 3);
+    f.poke(0, "AQCTLA", 0x2 | 0x1 << 4);
+}
+
+test "dead band: rising edge delay on A, falling edge delay on the inverted B" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    pulseSetUp(&f);
+    f.poke(0, "DBCTL", dbctl_out_mode | 0x8);
+    f.poke(0, "DBRED", 2);
+    f.poke(0, "DBFED", 3);
+    f.poke(0, "TBCTL", 0);
+    f.run(25);
+    var edges: [16][2]u64 = undefined;
+    var n = edgesOf(&f, f.signal(0, a_signal), &edges);
+    try testing.expectEqual(4, n);
+    try testing.expectEqual([2]u64{ 12, 1 }, edges[0]);
+    try testing.expectEqual([2]u64{ 13, 0 }, edges[1]);
+    try testing.expectEqual([2]u64{ 22, 1 }, edges[2]);
+    try testing.expectEqual([2]u64{ 23, 0 }, edges[3]);
+    n = edgesOf(&f, f.signal(0, a_signal + 1), &edges);
+    // Inverted: high from the moment the dead band is enabled.
+    try testing.expectEqual(4, n);
+    try testing.expectEqual([2]u64{ 0, 1 }, edges[0]);
+    try testing.expectEqual([2]u64{ 10, 0 }, edges[1]);
+    try testing.expectEqual([2]u64{ 16, 1 }, edges[2]);
+    try testing.expectEqual([2]u64{ 20, 0 }, edges[3]);
+}
+
+test "dead band: a pulse shorter than the delay is swallowed" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    pulseSetUp(&f);
+    f.poke(0, "CMPA", 1);
+    f.poke(0, "DBCTL", 0x2);
+    f.poke(0, "DBRED", 3);
+    f.poke(0, "TBCTL", 0);
+    f.run(25);
+    var edges: [16][2]u64 = undefined;
+    try testing.expectEqual(0, edgesOf(&f, f.signal(0, a_signal), &edges));
+}
+
+test "dead band: a trip overrides the output, which returns to the dead band level when cleared" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    pulseSetUp(&f);
+    f.poke(0, "DBCTL", 0x2);
+    f.poke(0, "DBRED", 2);
+    f.poke(0, "TBCTL", 0);
+    f.run(5);
+    f.poke(0, "TZCTL", 1); // TZA: force high
+    f.poke(0, "TZFRC", tz_ost);
+    f.run(10);
+    f.poke(0, "TZCLR", tz_ost);
+    var edges: [16][2]u64 = undefined;
+    const n = edgesOf(&f, f.signal(0, a_signal), &edges);
+    try testing.expectEqual(2, n);
+    try testing.expectEqual([2]u64{ 5, 1 }, edges[0]);
+    try testing.expectEqual([2]u64{ 15, 0 }, edges[1]);
+}
+
+test "idle jumps stop at a pending delayed edge, and skip unobserved compares" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 1000);
+    f.poke(0, "CMPCTL", cmpctl_shdwamode | cmpctl_shdwbmode);
+    f.poke(0, "CMPA", 500);
+    f.poke(0, "AQCTLA", 0x2); // ZRO: set, nothing on CMPA
+    f.poke(0, "DBCTL", 0x2);
+    f.poke(0, "DBRED", 50);
+    f.poke(0, "TBCTL", 0);
+    try testing.expectEqual(1000, f.port(0).cyclesUntilChange());
+    f.run(1001);
+    try testing.expectEqual(50, f.port(0).cyclesUntilChange());
+    f.run(50);
+    var edges: [16][2]u64 = undefined;
+    const n = edgesOf(&f, f.signal(0, a_signal), &edges);
+    try testing.expectEqual(1, n);
+    try testing.expectEqual([2]u64{ 1051, 1 }, edges[0]);
+}
+
+test "output A reaches GPIO0 at the cycle of its edges once the pin is muxed to it" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    pulseSetUp(&f);
+    f.pins.write(gpio.ctrl_offset + gpio.ctrl_mux1, 1, .w32);
+    f.poke(0, "TBCTL", 0);
+    f.run(25);
+    var edges: [16][2]u64 = undefined;
+    const n = edgesOf(&f, f.pins.pinSignal(0).?, &edges);
+    try testing.expectEqual(4, n);
+    try testing.expectEqual([2]u64{ 10, 1 }, edges[0]);
+    try testing.expectEqual([2]u64{ 13, 0 }, edges[1]);
+    try testing.expectEqual([2]u64{ 20, 1 }, edges[2]);
+    try testing.expectEqual([2]u64{ 23, 0 }, edges[3]);
+    try testing.expectEqual(0, f.pins.read(gpio.data_read_offset, .w32));
 }

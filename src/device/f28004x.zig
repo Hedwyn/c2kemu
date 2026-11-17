@@ -8,6 +8,7 @@
 const memory = @import("../memory.zig");
 const pie = @import("../pie.zig");
 const device_mod = @import("root.zig");
+const epwm_pins = @import("epwm_pins.zig");
 
 const Device = device_mod.Device;
 const r = memory.mapRegion;
@@ -41,7 +42,7 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .dcan = &.{ instance("CANA", 0x048000), instance("CANB", 0x04A000) },
             // Ports A, B and H (analog pins). GPIO23 is plain GPIO at mux
             // position 4 (position 0: DC-DC switch output, GPIO23_VSW).
-            .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D322, .sync = .chain },
+            .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D322, .sync = .chain, .pins = &epwm_pins.f28004x },
             .gpio = .{ .base = 0x007C00, .ports = 0x83, .extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }} },
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,

@@ -10,6 +10,7 @@ const pie = @import("../pie.zig");
 const Device = device_mod.Device;
 
 const device_mod = @import("root.zig");
+const epwm_pins = @import("epwm_pins.zig");
 
 const r = memory.mapRegion;
 const instance = device_mod.instance;
@@ -37,7 +38,7 @@ pub const device: Device = .{
         .mcan = &.{ instance("MCANA", 0x059000), instance("MCANB", 0x05B000) },
         .dcan = &.{instance("CANA", 0x048000)},
         // Ports A to H.
-        .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D310, .sync = .select },
+        .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D310, .sync = .select, .pins = &epwm_pins.f28p65x },
         .gpio = .{ .base = 0x007C00, .ports = 0xFF },
         .flash_ctrl = 0x05F800,
         .flash_ecc = 0x05FB00,

@@ -94,6 +94,7 @@ pub const Peripherals = struct {
         self.reset_controller.timer2_clock_ctl = mmio.Device.of(timers.Timer2ClockCtl, &self.timer2_clock_ctl);
         self.epwm_bank = .init(&self.clocks, set.epwm.sync, @intCast(set.epwm.modules.len));
         self.epwm_bank.bind();
+        self.epwm_bank.routeOutputs(&self.gpio, set.epwm.pins);
         for (self.epwms(), 0..) |*module, i| {
             module.interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm = @intCast(i) });
             module.tz_interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm_tz = @intCast(i) });
@@ -738,6 +739,77 @@ test "timer_isr: Timer 0 ISR toggles GPIO12 every period, same timing with and w
     try t.expectEqual(20_000_000, idle.toggles[1] - idle.toggles[0]);
     // A spinning loop delays the entry by at most its longest instruction.
     for (idle.toggles, spin.toggles) |a, b| try t.expect(@max(a, b) - @min(a, b) <= 8);
+}
+
+test "epwm_soc: SOCA pulses every second period, phase shifts and dead band appear on the pins" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("epwm_soc_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = test_device.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [64]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "epwm*.SOCA", "gpio.GPIO0", "gpio.GPIO2" } });
+    try bus.begin(arena);
+
+    const pwms = periph.epwms();
+    const soc = [3]trace.SignalId{ pwms[0].signals.soca, pwms[1].signals.soca, pwms[2].signals.soca };
+    const pin_a1 = periph.gpio.pinSignal(0).?;
+    const pin_a2 = periph.gpio.pinSignal(2).?;
+    // Cycles of the SOCA edges of each module, and of the rising edges of the
+    // outputs of ePWM1 (GPIO0, with dead band) and ePWM2 (GPIO2).
+    var soc_edges: [3][4]u64 = undefined;
+    var soc_count: [3]usize = @splat(0);
+    var rise_a1: [4]u64 = undefined;
+    var rise_a2: [4]u64 = undefined;
+    var rises: [2]usize = @splat(0);
+    while (soc_count[0] < 4 or rises[0] < 4) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 5_000));
+        try t.expect(cpu.cycles < 100_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == pin_a1 and event.value == 1 and rises[0] < 4) {
+                rise_a1[rises[0]] = event.cycle;
+                rises[0] += 1;
+            } else if (event.signal == pin_a2 and event.value == 1 and rises[1] < 4) {
+                rise_a2[rises[1]] = event.cycle;
+                rises[1] += 1;
+            }
+            for (soc, 0..) |signal, i| {
+                if (event.signal == signal and soc_count[i] < 4) {
+                    soc_edges[i][soc_count[i]] = event.cycle;
+                    soc_count[i] += 1;
+                }
+            }
+        }
+    }
+    // Up-down, TBPRD = 1000: a period is 2000 cycles at TBCLK = SYSCLK, and
+    // SOCA toggles every second one. ePWM2 and ePWM3 lead ePWM1 by their
+    // phase shift (100 and 200), the start of the first period apart.
+    for (soc_edges, 0..) |edges, i| {
+        for (edges[1..], edges[0 .. edges.len - 1]) |edge, previous| try t.expectEqual(4000, edge - previous);
+        for (edges, soc_edges[0]) |edge, master| try t.expectEqual(100 * i, master - edge);
+    }
+    // Output A rises 10 cycles late with the dead band, and 100 later than
+    // ePWM2's, which leads by its phase shift.
+    for (rise_a1[1..], rise_a2[1..]) |rise1, rise2| try t.expectEqual(110, rise1 - rise2);
+    for (rise_a1[1..], rise_a1[0 .. rise_a1.len - 1]) |rise, previous| try t.expectEqual(2000, rise - previous);
 }
 
 test "watchdog_isr: watchdog timeouts interrupt through PIE 1.8, no reset" {

@@ -9,9 +9,10 @@
 //!
 //! A pin is driven by its output latch when it is configured as an output (GPxDIR)
 //! and muxed to GPIO (GPxMUX and GPxGMUX fields both 0, or a device-specific
-//! mux position, `Gpio.extra_gpio_mux`). Every other pin reads 0:
-//! inputs are not connected to anything, pull-ups, open-drain outputs and pins
-//! muxed to a peripheral are not emulated. Control registers (qualification,
+//! mux position, `Gpio.extra_gpio_mux`). A pin muxed to a peripheral output
+//! follows the level the peripheral drives there (`setPeripheralLevel`),
+//! whatever GPxDIR says. Every other pin reads 0: inputs are not connected to
+//! anything, pull-ups and open-drain outputs are not emulated. Control registers (qualification,
 //! pad, core select, lock) are plain storage: GPxLOCK does not lock anything and
 //! the core selection is ignored, CPU1 owns every pin.
 //!
@@ -82,6 +83,10 @@ pub const Gpio = struct {
     /// Signal of pin 0 of each present port; the 32 pins of a port have
     /// consecutive signal ids.
     port_signals: [port_count]trace.SignalId = @splat(0),
+    /// Per pin, bit n for mux position n (GMUX << 2 | MUX): a peripheral
+    /// output is attached there, and the level it drives.
+    peripheral_claim: [pin_count]u16 = @splat(0),
+    peripheral_level: [pin_count]u16 = @splat(0),
 
     /// Registers the pins of the present ports as signals of `bus` and
     /// publishes their changes there.
@@ -102,6 +107,23 @@ pub const Gpio = struct {
         const port = pin / 32;
         if (!self.hasPort(port)) return null;
         return self.port_signals[port] + pin % 32;
+    }
+
+    /// Attaches a peripheral output (low) to `pin` at mux position `position`.
+    pub fn claimPeripheral(self: *Gpio, pin: u8, position: u4) void {
+        if (!self.hasPort(pin / 32)) return;
+        self.peripheral_claim[pin] |= @as(u16, 1) << position;
+    }
+
+    /// The peripheral output attached to `pin` at `position` drives `level`
+    /// from CPU cycle `cycle` (the current one when null); the pin follows it
+    /// while muxed there.
+    pub fn setPeripheralLevel(self: *Gpio, pin: u8, position: u4, level: bool, cycle: ?u64) void {
+        if (!self.hasPort(pin / 32)) return;
+        const bit = @as(u16, 1) << position;
+        self.peripheral_claim[pin] |= bit;
+        self.peripheral_level[pin] = (self.peripheral_level[pin] & ~bit) | if (level) bit else 0;
+        self.updateAt(pin / 32, cycle);
     }
 
     fn hasPort(self: *const Gpio, port: usize) bool {
@@ -220,16 +242,48 @@ pub const Gpio = struct {
         return mask;
     }
 
+    /// Mux position (GMUX << 2 | MUX) of pin `bit` of `port`.
+    fn muxPosition(self: *const Gpio, port: usize, bit: usize) u4 {
+        const mux_reg: usize = if (bit < 16) ctrl_mux1 else ctrl_mux2;
+        const gmux_reg: usize = if (bit < 16) ctrl_gmux1 else ctrl_gmux2;
+        const shift: u5 = @intCast(2 * (bit % 16));
+        return @intCast((self.ctrl32(port, gmux_reg) >> shift & 3) << 2 | (self.ctrl32(port, mux_reg) >> shift & 3));
+    }
+
+    /// Pins of `port` whose peripheral output is attached at their current
+    /// mux position, and the levels these drive.
+    fn peripheralDriven(self: *const Gpio, port: usize) struct { mask: u32, level: u32 } {
+        var mask: u32 = 0;
+        var level: u32 = 0;
+        for (0..32) |bit| {
+            const pin = port * 32 + bit;
+            if (self.peripheral_claim[pin] == 0) continue;
+            const position: u4 = self.muxPosition(port, bit);
+            if (self.peripheral_claim[pin] >> position & 1 == 0) continue;
+            mask |= @as(u32, 1) << @intCast(bit);
+            if (self.peripheral_level[pin] >> position & 1 != 0) level |= @as(u32, 1) << @intCast(bit);
+        }
+        return .{ .mask = mask, .level = level };
+    }
+
     /// Recomputes the pin levels of `port` and reports those that changed.
     fn update(self: *Gpio, port: usize) void {
+        self.updateAt(port, null);
+    }
+
+    /// `update` for changes dated `cycle` (the current cycle when null).
+    fn updateAt(self: *Gpio, port: usize, cycle: ?u64) void {
         const driven = self.ctrl32(port, ctrl_dir) & self.gpioMuxed(port);
-        const level = self.latch[port] & driven;
+        const peripheral = self.peripheralDriven(port);
+        const level = (self.latch[port] & driven & ~peripheral.mask) | peripheral.level;
         var changed = level ^ self.level[port];
         self.level[port] = level;
         const bus = self.trace orelse return;
+        if (!bus.started) return;
+        const at = cycle orelse bus.time_base.cycles.*;
         while (changed != 0) : (changed &= changed - 1) {
             const bit: u5 = @intCast(@ctz(changed));
-            bus.publish(self.port_signals[port] + bit, level >> bit & 1);
+            bus.publishAt(self.port_signals[port] + bit, level >> bit & 1, at, bus.time_base.psAt(at));
         }
     }
 
