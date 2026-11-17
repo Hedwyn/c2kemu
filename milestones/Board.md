@@ -80,11 +80,11 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
 - [ ] [[M13.11 Neovim integration and docs]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
 - [ ] [[M13 Debugger]] #M13
 - [ ] [[M12.7 Windows docs and release]] #M12
-- [ ] [[M12.6 Windows test and CI]] #M12
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.5 ePWM model]] #M11
 - [ ] [[M11.6 ADC model]] #M11
@@ -117,6 +117,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M12.6 Windows test and CI]] #M12
 - [x] [[M12.5 CLI, files and tooling portability]] #M12
 - [x] [[M12.4 CAN host backend on Windows]] #M12
 - [x] [[M12.1 Windows cross-compile baseline]] #M12
