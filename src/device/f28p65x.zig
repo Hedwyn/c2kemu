@@ -37,6 +37,9 @@ pub const device: Device = .{
         .i2c = &.{ instance("I2CA", 0x007300), instance("I2CB", 0x007340) },
         .mcan = &.{ instance("MCANA", 0x059000), instance("MCANB", 0x05B000) },
         .dcan = &.{instance("CANA", 0x048000)},
+        .spi = &.{ instance("SPIA", 0x006100), instance("SPIB", 0x006110), instance("SPIC", 0x006120), instance("SPID", 0x006130) },
+        .fsi_tx = &.{ instance("FSITXA", 0x006600), instance("FSITXB", 0x006700) },
+        .fsi_rx = &.{ instance("FSIRXA", 0x006680), instance("FSIRXB", 0x006780), instance("FSIRXC", 0x006880), instance("FSIRXD", 0x006980) },
         // Ports A to H.
         .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D310, .sync = .select, .pins = &epwm_pins.f28p65x },
         .adc = .{

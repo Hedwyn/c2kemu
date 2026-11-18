@@ -134,7 +134,8 @@ pub const Clocks = struct {
         .{ .name = "SYSPLLSTS", .offset = 0x16, .width = .w32, .read_only = 0xFFFF_FFFF },
         .{ .name = "SYSCLKDIVSEL", .offset = 0x22, .width = .w32, .reset = 0x2 },
         .{ .name = "XCLKOUTDIVSEL", .offset = 0x28, .width = .w32 },
-        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32 },
+        // Resets to /4.
+        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32, .reset = 0x2 },
         .{ .name = "MCDCR", .offset = 0x2E, .width = .w32, .read_only = mcdcr_mclksts },
         .{ .name = "X1CNT", .offset = 0x30, .width = .w32, .read_only = 0xFFFE_FFFF },
         .{ .name = "XTALCR", .offset = 0x32, .width = .w32, .reset = 0x1 },
@@ -157,7 +158,8 @@ pub const Clocks = struct {
         .{ .name = "PERCLKDIVSEL", .offset = 0x26, .width = .w32 },
         .{ .name = "XCLKOUTDIVSEL", .offset = 0x28, .width = .w32 },
         .{ .name = "CLBCLKCTL", .offset = 0x2A, .width = .w32 },
-        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32 },
+        // Resets to /4.
+        .{ .name = "LOSPCP", .offset = 0x2C, .width = .w32, .reset = 0x2 },
         // MCLKSTS is never set: no missing clock is ever detected.
         .{ .name = "MCDCR", .offset = 0x2E, .width = .w32, .read_only = mcdcr_mclksts },
         // Count computed on read; CLR (bit 16) restarts it.
@@ -277,6 +279,11 @@ pub const Clocks = struct {
         const divsel = self.regs.get("SYSCLKDIVSEL");
         const div: u64 = 2 * @as(u64, divsel & sysclkdivsel_div) + @intFromBool(divsel & sysclkdivsel_lsb != 0);
         return @max(div, 1);
+    }
+
+    /// Divider from SYSCLK to LSPCLK: 2 * LSPCLKDIV, with 0 meaning /1.
+    pub fn lspclkDivider(self: *const Clocks) u64 {
+        return @max(2 * @as(u64, self.regs.get("LOSPCP") & 0x7), 1);
     }
 };
 

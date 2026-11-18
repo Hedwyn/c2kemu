@@ -118,6 +118,12 @@ pub const PeripheralSet = struct {
     adc: Adc,
     /// Comparator subsystem; empty where not modelled.
     cmpss: Cmpss = .{},
+    /// SPI modules (controller mode), in module order (SPIA first).
+    spi: []const Instance = &.{},
+    /// FSI transmitters and receivers. Receiver n is in loopback with
+    /// transmitter n.
+    fsi_tx: []const Instance = &.{},
+    fsi_rx: []const Instance = &.{},
     flash_ctrl: Address,
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
@@ -135,6 +141,9 @@ pub const PeripheralSet = struct {
     pub const max_i2c = 2;
     pub const max_mcan = 2;
     pub const max_dcan = 2;
+    pub const max_spi = 4;
+    pub const max_fsi_tx = 2;
+    pub const max_fsi_rx = 4;
 
     /// Device-specific parameters of the system control and flash wrapper
     /// models (register tables, encodings, limits).
@@ -192,6 +201,9 @@ pub const PeripheralSet = struct {
         std.debug.assert(self.i2c.len <= max_i2c);
         std.debug.assert(self.mcan.len <= max_mcan);
         std.debug.assert(self.dcan.len <= max_dcan);
+        std.debug.assert(self.spi.len <= max_spi);
+        std.debug.assert(self.fsi_tx.len <= max_fsi_tx);
+        std.debug.assert(self.fsi_rx.len <= max_fsi_rx);
         std.debug.assert(self.epwm.modules.len <= epwm.max_instances);
         std.debug.assert(self.adc.modules.len <= adc.max_instances);
         std.debug.assert(self.adc.modules.len == self.adc.result_bases.len);
@@ -381,7 +393,7 @@ test "every device's peripheral frames and Device_cal are mapped" {
         defer bases.deinit(testing.allocator);
         try bases.appendSlice(testing.allocator, &set.cpu_timers);
         try bases.appendSlice(testing.allocator, set.dccs);
-        for ([_][]const Instance{ set.i2c, set.mcan, set.dcan }) |list| {
+        for ([_][]const Instance{ set.i2c, set.mcan, set.dcan, set.spi, set.fsi_tx, set.fsi_rx }) |list| {
             for (list) |entry| try bases.append(testing.allocator, entry.base);
         }
         for (set.adc.modules) |entry| try bases.append(testing.allocator, entry.base);

@@ -26,6 +26,8 @@ const i2c_controller = @import("vbus/i2c/controller.zig");
 const can_controller = @import("vbus/can/controller.zig");
 const can_bus = @import("vbus/can/bus.zig");
 const dcan = @import("vbus/can/dcan.zig");
+const spi = @import("spi.zig");
+const fsi = @import("fsi.zig");
 const trace = @import("trace.zig");
 const device = @import("device/root.zig");
 const TimeBase = @import("timebase.zig").TimeBase;
@@ -77,6 +79,10 @@ pub const Peripherals = struct {
     mcan_instances: [PeripheralSet.max_mcan]can_controller.Controller = undefined,
     /// Not connected to any bus until `attachBus`.
     dcan_instances: [PeripheralSet.max_dcan]dcan.Controller = undefined,
+    spi_instances: [PeripheralSet.max_spi]spi.Spi = undefined,
+    /// Receiver n is in loopback with transmitter n (see `PeripheralSet.fsi_tx`).
+    fsi_tx_instances: [PeripheralSet.max_fsi_tx]fsi.Tx = undefined,
+    fsi_rx_instances: [PeripheralSet.max_fsi_rx]fsi.Rx = undefined,
 
     pub fn attach(self: *Peripherals, mem: *memory.Memory, gpa: std.mem.Allocator, set: *const PeripheralSet) memory.AttachError!void {
         self.set = set;
@@ -151,6 +157,13 @@ pub const Peripherals = struct {
             pie.lineOf(&self.pie, set.pie_routes, .{ .dcan1 = @intCast(i) }),
         } };
 
+        for (self.spis()) |*module| module.* = .{ .clocks = &self.clocks };
+        for (self.fsiRxs()) |*module| module.* = .{};
+        for (self.fsiTxs(), 0..) |*module, i| {
+            module.* = .{};
+            if (i < self.fsiRxs().len) module.loopback_rx = &self.fsiRxs()[i];
+        }
+
         try mem.attach(gpa, clocks.base, self.clocks.frameWords(), mmio.Device.of(clocks.Clocks, &self.clocks));
         try mem.attach(gpa, pie.base, pie.frame_words, mmio.Device.of(pie.Pie, &self.pie));
         self.pie.mem = mem;
@@ -196,6 +209,15 @@ pub const Peripherals = struct {
         for (self.dcans(), set.dcan) |*module, entry| {
             try mem.attach(gpa, entry.base, dcan.frame_words, mmio.Device.of(dcan.Controller, module));
         }
+        for (self.spis(), set.spi) |*module, entry| {
+            try mem.attach(gpa, entry.base, spi.frame_words, mmio.Device.of(spi.Spi, module));
+        }
+        for (self.fsiTxs(), set.fsi_tx) |*module, entry| {
+            try mem.attach(gpa, entry.base, fsi.frame_words, mmio.Device.of(fsi.Tx, module));
+        }
+        for (self.fsiRxs(), set.fsi_rx) |*module, entry| {
+            try mem.attach(gpa, entry.base, fsi.frame_words, mmio.Device.of(fsi.Rx, module));
+        }
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then
@@ -239,6 +261,23 @@ pub const Peripherals = struct {
 
     pub fn dcans(self: *Peripherals) []dcan.Controller {
         return self.dcan_instances[0..self.set.dcan.len];
+    }
+
+    pub fn spis(self: *Peripherals) []spi.Spi {
+        return self.spi_instances[0..self.set.spi.len];
+    }
+
+    pub fn fsiTxs(self: *Peripherals) []fsi.Tx {
+        return self.fsi_tx_instances[0..self.set.fsi_tx.len];
+    }
+
+    pub fn fsiRxs(self: *Peripherals) []fsi.Rx {
+        return self.fsi_rx_instances[0..self.set.fsi_rx.len];
+    }
+
+    /// SPI module named `name` (`SPIA`), ignoring case.
+    pub fn spiByName(self: *Peripherals, name: []const u8) ?*spi.Spi {
+        return &self.spis()[device.findInstance(self.set.spi, name) orelse return null];
     }
 
     /// I2C controller named `name` (`I2CA`), ignoring case.
@@ -1182,4 +1221,44 @@ test "cmpss_trip: comparator self-test terminates, an analog ramp trips ePWM1 th
     const edge = last_edge.?;
     try t.expectEqual(0, edge.value);
     try t.expect(edge.time_ps <= rise.time_ps);
+}
+
+test "fsi_spi_loopback: SPI and FSI initialise and complete a loopback exchange without timing out" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+    const f28004x = &device.f280049;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("fsi_spi_loopback_f28004x_elf"));
+    var mem = try memory.Memory.init(arena, f28004x.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &f28004x.peripherals);
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, f28004x.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = f28004x.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    try bus.begin(arena);
+
+    const symbol = struct {
+        fn address(file: *const elf_mod.Elf, name: []const u8) memory.Address {
+            return @intCast(file.findSymbol(name).?.value);
+        }
+    };
+    const finished = symbol.address(&elf, "finished");
+    while (try mem.read16(finished) == 0) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 50_000));
+        try t.expect(cpu.cycles < 20_000_000);
+    }
+    try t.expectEqual(0, try mem.read16(symbol.address(&elf, "spi_status")));
+    try t.expectEqual(0, try mem.read16(symbol.address(&elf, "fsi_status")));
 }

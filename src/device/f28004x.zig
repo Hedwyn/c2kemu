@@ -41,6 +41,9 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .i2c = &.{instance("I2CA", 0x007300)},
             .mcan = &.{},
             .dcan = &.{ instance("CANA", 0x048000), instance("CANB", 0x04A000) },
+            .spi = &.{ instance("SPIA", 0x006100), instance("SPIB", 0x006110) },
+            .fsi_tx = &.{instance("FSITXA", 0x006600)},
+            .fsi_rx = &.{instance("FSIRXA", 0x006680)},
             // Ports A, B and H (analog pins). GPIO23 is plain GPIO at mux
             // position 4 (position 0: DC-DC switch output, GPIO23_VSW).
             .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D322, .sync = .chain, .pins = &epwm_pins.f28004x },

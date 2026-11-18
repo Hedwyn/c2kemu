@@ -101,6 +101,10 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("cmpss_trip_f28004x_elf", .{
         .root_source_file = b.path("examples/cmpss_trip/f28004x/cmpss_trip.out"),
     });
+    // F28004x build (`make -C examples/fsi_spi_loopback DEVICE=f28004x`).
+    test_mod.addAnonymousImport("fsi_spi_loopback_f28004x_elf", .{
+        .root_source_file = b.path("examples/fsi_spi_loopback/f28004x/fsi_spi_loopback.out"),
+    });
     test_mod.addAnonymousImport("epwm_soc_elf", .{
         .root_source_file = b.path("examples/epwm_soc/epwm_soc.out"),
     });
