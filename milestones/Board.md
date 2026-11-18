@@ -94,11 +94,11 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
-- [ ] [[M7.12 ISR rate regression check]] #M7
-- [ ] [[M7.11 CMPSS and X-BAR idle cost]] #M7
-- [ ] [[M7.10 ePWM event scheduling cost]] #M7
-- [ ] [[M7.9 Selective device sync]] #M7
-- [ ] [[M7.8 Throughput guard and device-heavy bench]] #M7
+- [ ] [[M11.16 Control loop at real time]] #M11
+- [ ] [[M11.15 CMPSS and X-BAR idle cost]] #M11
+- [ ] [[M11.14 ePWM event scheduling cost]] #M11
+- [ ] [[M11.13 Selective device sync]] #M11
+- [ ] [[M11.12 Throughput guard and device-heavy bench]] #M11
 - [ ] [[M11.11 Device identification registers]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
