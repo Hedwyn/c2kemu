@@ -1,0 +1,144 @@
+//! Analog input stimuli: the voltages the ADC pins see, as described by the
+//! board file `[analog]` section.
+//!
+//! Firmware reads sensors through the ADC; without a model of the circuit
+//! around the device, the board file says what each analog pin carries over
+//! emulated time: a constant, a repeating ramp or a table of points, with
+//! optional noise. A pin nobody describes sits at mid-scale.
+//!
+//! Pins are named after the ADC channels they feed (`A0`, `B15`). Several
+//! channels can share one pin (`A2/B6` on F28004x): the device lists these
+//! groups, and a stimulus on any member applies to all of them. Voltages are
+//! in microvolts; the ADC full scale is 3.3 V.
+//!
+//! @date: 17.11.2026
+//! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
+
+const std = @import("std");
+
+/// ADC reference span: 0 V to `full_scale_uv`.
+pub const full_scale_uv: i64 = 3_300_000;
+
+/// Voltage of a pin nothing is connected to.
+pub const idle_uv: i64 = full_scale_uv / 2;
+
+pub const Point = struct { time_ps: u64, uv: i64 };
+
+pub const Source = union(enum) {
+    constant: i64,
+    /// Sawtooth from `from_uv` to `to_uv` every `period_ps`.
+    ramp: struct { from_uv: i64, to_uv: i64, period_ps: u64 },
+    /// Linear interpolation between points sorted by time; the first and last
+    /// values hold outside the table.
+    table: []const Point,
+};
+
+pub const Entry = struct {
+    /// Pin group (`A2/B6`) or single channel (`A5`) the stimulus applies to.
+    pin: []const u8,
+    source: Source,
+    /// Peak of the uniform noise added to every sample.
+    noise_uv: u32 = 0,
+};
+
+pub const Analog = struct {
+    seed: u64 = 0,
+    entries: []const Entry = &.{},
+
+    /// Voltage on the pin of channel `channel` of ADC `adc` (0 = A) at time
+    /// `time_ps`, in microvolts.
+    pub fn microvolts(self: *const Analog, adc: u8, channel: u8, time_ps: u64) i64 {
+        var token: [4]u8 = undefined;
+        const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return idle_uv;
+        for (self.entries) |entry| {
+            if (!memberOf(entry.pin, name)) continue;
+            var uv = evaluate(entry.source, time_ps);
+            if (entry.noise_uv != 0) uv += self.noise(entry.pin, time_ps, entry.noise_uv);
+            return uv;
+        }
+        return idle_uv;
+    }
+
+    /// Deterministic noise: a function of the seed, the pin and the time only,
+    /// not of how often or in which order samples are taken.
+    fn noise(self: *const Analog, pin: []const u8, time_ps: u64, peak_uv: u32) i64 {
+        var hash = std.hash.Wyhash.init(self.seed);
+        hash.update(pin);
+        hash.update(std.mem.asBytes(&time_ps));
+        const span: u64 = 2 * @as(u64, peak_uv) + 1;
+        return @as(i64, @intCast(hash.final() % span)) - peak_uv;
+    }
+};
+
+/// Whether `name` (`B6`) is a member of the `/`-separated pin group `group`.
+pub fn memberOf(group: []const u8, name: []const u8) bool {
+    var members = std.mem.splitScalar(u8, group, '/');
+    while (members.next()) |member| {
+        if (std.ascii.eqlIgnoreCase(member, name)) return true;
+    }
+    return false;
+}
+
+fn evaluate(source: Source, time_ps: u64) i64 {
+    switch (source) {
+        .constant => |uv| return uv,
+        .ramp => |ramp| {
+            if (ramp.period_ps == 0) return ramp.from_uv;
+            const phase: i128 = time_ps % ramp.period_ps;
+            const span: i128 = ramp.to_uv - ramp.from_uv;
+            return ramp.from_uv + @as(i64, @intCast(@divTrunc(span * phase, ramp.period_ps)));
+        },
+        .table => |points| {
+            if (points.len == 0) return idle_uv;
+            if (time_ps <= points[0].time_ps) return points[0].uv;
+            for (points[1..], points[0 .. points.len - 1]) |next, previous| {
+                if (time_ps > next.time_ps) continue;
+                const width: i128 = next.time_ps - previous.time_ps;
+                if (width == 0) return next.uv;
+                const span: i128 = next.uv - previous.uv;
+                const phase: i128 = time_ps - previous.time_ps;
+                return previous.uv + @as(i64, @intCast(@divTrunc(span * phase, width)));
+            }
+            return points[points.len - 1].uv;
+        },
+    }
+}
+
+const testing = std.testing;
+
+test "unconnected pins sit at mid-scale" {
+    const analog: Analog = .{};
+    try testing.expectEqual(idle_uv, analog.microvolts(0, 3, 0));
+}
+
+test "a stimulus on a pin group applies to every channel of the group" {
+    const analog: Analog = .{ .entries = &.{.{ .pin = "A2/B6", .source = .{ .constant = 1_000_000 } }} };
+    try testing.expectEqual(1_000_000, analog.microvolts(0, 2, 0));
+    try testing.expectEqual(1_000_000, analog.microvolts(1, 6, 0));
+    try testing.expectEqual(idle_uv, analog.microvolts(1, 2, 0));
+}
+
+test "ramp repeats, table interpolates and holds its ends" {
+    const analog: Analog = .{ .entries = &.{
+        .{ .pin = "A0", .source = .{ .ramp = .{ .from_uv = 0, .to_uv = 3_000_000, .period_ps = 1000 } } },
+        .{ .pin = "A1", .source = .{ .table = &.{ .{ .time_ps = 100, .uv = 1000 }, .{ .time_ps = 200, .uv = 3000 } } } },
+    } };
+    try testing.expectEqual(1_500_000, analog.microvolts(0, 0, 500));
+    try testing.expectEqual(1_500_000, analog.microvolts(0, 0, 1500));
+    try testing.expectEqual(1000, analog.microvolts(0, 1, 0));
+    try testing.expectEqual(2000, analog.microvolts(0, 1, 150));
+    try testing.expectEqual(3000, analog.microvolts(0, 1, 5000));
+}
+
+test "noise is bounded and repeatable" {
+    const analog: Analog = .{ .seed = 7, .entries = &.{.{ .pin = "A0", .source = .{ .constant = 1_000_000 }, .noise_uv = 500 }} };
+    var distinct = false;
+    for (0..100) |i| {
+        const uv = analog.microvolts(0, 0, i * 1000);
+        try testing.expect(uv >= 999_500 and uv <= 1_000_500);
+        try testing.expectEqual(uv, analog.microvolts(0, 0, i * 1000));
+        if (uv != 1_000_000) distinct = true;
+    }
+    try testing.expect(distinct);
+}
