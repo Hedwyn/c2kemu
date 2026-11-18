@@ -26,6 +26,15 @@
 //! fault = "none"                   # none, absent, nack, stuck_busy
 //! params = { part = "24AA256UID", file = "eeprom.bin" }
 //!
+//! [gpio]                           # levels applied to GPIO pins from outside
+//! GPIO7 = 1                        # constant: 1 (pulled up, released) or 0
+//! GPIO12 = { freq_hz = 1000 }      # square wave, 50 % duty by default
+//! GPIO13 = { freq_hz = 50, duty_pct = 25 }
+//!
+//! [[participant]]                  # a plugin can drive a pin as well
+//! bus = "gpio.GPIO20"
+//! model = "debounced_button"
+//!
 //! [analog]                         # voltages on the analog pins, in millivolts
 //! seed = 1                         # noise generator seed (default 0)
 //! A0 = 1650                        # constant
@@ -34,7 +43,8 @@
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
-//! `can.<name>` for its CAN modules (not emulated yet as board buses).
+//! `can.<name>` for its CAN modules (not emulated yet as board buses),
+//! `gpio.GPIO<n>` for the pins an outside source can drive (one source per pin).
 //! Unknown keys, buses, models and model parameters are rejected. The same model
 //! can be instantiated any number of times. The board owns the virtual buses and
 //! the model instances; pin aliases are meant to be added as a `[pins]` table.
@@ -51,6 +61,7 @@ const reset = @import("../reset.zig");
 const timebase = @import("../timebase.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const analog_mod = @import("../analog.zig");
+const gpio_input = @import("../gpio_input.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
@@ -100,6 +111,8 @@ pub const Board = struct {
     i2c_buses: []i2c.Bus,
     /// Voltages on the analog pins.
     analog: analog_mod.Analog = .{},
+    /// Sources of the levels of GPIO pins, with their next edges.
+    gpio_inputs: std.ArrayList(gpio_input.Input) = .empty,
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -161,6 +174,12 @@ pub const Board = struct {
         if (first_err) |err| return err;
     }
 
+    /// The GPIO pin sources, to start and apply as time passes. Valid until
+    /// the board is destroyed.
+    pub fn gpioInputs(self: *Board) gpio_input.Inputs {
+        return .{ .entries = self.gpio_inputs.items };
+    }
+
     pub fn resetSchedule(self: *const Board) ResetSchedule {
         return .{ .stimuli = self.resets };
     }
@@ -192,6 +211,7 @@ pub const Board = struct {
         self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
 
         if (try root.subTable("analog")) |table| try self.addAnalog(table, diag);
+        if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
@@ -217,6 +237,63 @@ pub const Board = struct {
         self.resets = resets;
 
         for (participant_tables) |value| try self.addParticipant(value.table, registry, diag);
+    }
+
+    /// Reads the `[gpio]` section.
+    fn addGpio(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        for (table.entries.items) |*entry| {
+            entry.used = true;
+            const pin = try self.gpioPin(entry.key, "gpio", entry.line, diag);
+            const context = try std.fmt.allocPrint(arena, "gpio.{s}", .{entry.key});
+            const driver: gpio_input.Driver = switch (entry.value) {
+                .integer => |level| blk: {
+                    if (level != 0 and level != 1) return diag.fail(entry.line, "{s}: expected 0 or 1, got {d}", .{ context, level });
+                    break :blk try self.constantDriver(level == 1);
+                },
+                .boolean => |level| try self.constantDriver(level),
+                .table => |sub| blk: {
+                    const fields: toml.Fields = .{ .table = sub, .diag = diag, .context = context };
+                    const freq = try fields.integer("freq_hz") orelse return diag.fail(sub.line, "{s}: missing 'freq_hz'", .{context});
+                    const duty = try fields.integer("duty_pct") orelse 50;
+                    try fields.finish();
+                    if (freq <= 0) return diag.fail(sub.find("freq_hz").?.line, "{s}.freq_hz: must be above 0", .{context});
+                    if (duty < 1 or duty > 99) {
+                        const line = if (sub.find("duty_pct")) |found| found.line else sub.line;
+                        return diag.fail(line, "{s}.duty_pct: must be within 1 and 99 (0 and 1 are constants)", .{context});
+                    }
+                    const wave = gpio_input.square(@intCast(freq), @intCast(duty)) orelse
+                        return diag.fail(sub.find("freq_hz").?.line, "{s}.freq_hz: {d} Hz is too fast for the time resolution", .{ context, freq });
+                    const stored = try arena.create(gpio_input.Square);
+                    stored.* = wave;
+                    break :blk .of(gpio_input.Square, stored);
+                },
+                else => return diag.fail(entry.line, "{s}: expected 0, 1 or a table, got {s}", .{ context, entry.value.typeName() }),
+            };
+            try self.attachGpioInput(pin, driver, "gpio", entry.line, diag);
+        }
+    }
+
+    fn constantDriver(self: *Board, level: bool) !gpio_input.Driver {
+        const stored = try self.arena.allocator().create(gpio_input.Constant);
+        stored.* = .{ .value = level };
+        return .of(gpio_input.Constant, stored);
+    }
+
+    /// Pin number of `GPIO<n>` (`key`), which the device must have.
+    fn gpioPin(self: *Board, key: []const u8, context: []const u8, line: u32, diag: *Diagnostic) !u8 {
+        const digits = if (std.mem.startsWith(u8, key, "GPIO")) key["GPIO".len..] else "";
+        const number = std.fmt.parseInt(u8, digits, 10) catch return diag.fail(line, "{s}.{s}: not a GPIO pin (GPIO<n>, e.g. GPIO12)", .{ context, key });
+        if (self.device.peripherals.gpio.ports >> @intCast(number / 32) & 1 == 0)
+            return diag.fail(line, "{s}.{s}: the device has no such pin", .{ context, key });
+        return number;
+    }
+
+    fn attachGpioInput(self: *Board, pin: u8, driver: gpio_input.Driver, context: []const u8, line: u32, diag: *Diagnostic) !void {
+        for (self.gpio_inputs.items) |other| {
+            if (other.pin == pin) return diag.fail(line, "{s}: GPIO{d} already has a source", .{ context, pin });
+        }
+        try self.gpio_inputs.append(self.arena.allocator(), .{ .pin = pin, .driver = driver });
     }
 
     /// Reads the `[analog]` section.
@@ -327,6 +404,24 @@ pub const Board = struct {
         try fields.finish();
 
         const bus_line = table.find("bus").?.line;
+        if (std.mem.startsWith(u8, bus_name, "gpio.")) {
+            if (address != null) return diag.fail(table.find("address").?.line, "participant.address: GPIO pins have no address", .{});
+            if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: GPIO pins have no fault", .{});
+            if (table.find("role")) |role_entry| if (!std.mem.eql(u8, role_name, "input"))
+                return diag.fail(role_entry.line, "participant.role: unknown role '{s}' for a GPIO pin (input)", .{role_name});
+            const pin = try self.gpioPin(bus_name["gpio.".len..], "participant.bus", bus_line, diag);
+            const model = registry.find(model_name) orelse return diag.fail(
+                table.find("model").?.line,
+                "unknown model '{s}' (native models: {f}; compiled-in plugins: {f})",
+                .{ model_name, models.NameList{ .models = registry.native }, models.NameList{ .models = registry.plugins } },
+            );
+            const build_fn = model.gpio_input orelse return diag.fail(table.line, "model '{s}' cannot drive a GPIO pin", .{model_name});
+            const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
+            const driver = try self.instantiate(gpio_input.Driver, build_fn, model, params, table.line);
+            try self.attachGpioInput(pin, driver, "participant", bus_line, diag);
+            self.participant_count += 1;
+            return;
+        }
         const bus = if (std.mem.startsWith(u8, bus_name, "i2c.")) self.i2cBus(bus_name["i2c.".len..]) else null;
         const i2c_bus = bus orelse {
             if (self.isCanBus(bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
@@ -504,8 +599,20 @@ const TestCounter = struct {
     }
 };
 
+/// GPIO input held high.
+const TestHigh = struct {
+    var constant: gpio_input.Constant = .{ .value = true };
+
+    fn create(_: models.Build) models.BuildError!gpio_input.Driver {
+        return .of(gpio_input.Constant, &constant);
+    }
+};
+
 const test_registry: models.Registry = .{
-    .native = &.{.{ .name = "registers", .i2c_target = TestRegisters.create }},
+    .native = &.{
+        .{ .name = "registers", .i2c_target = TestRegisters.create },
+        .{ .name = "high", .gpio_input = TestHigh.create },
+    },
     .plugins = &.{.{ .name = "counter", .i2c_tap = TestCounter.create }},
 };
 
@@ -625,7 +732,7 @@ test "rejected boards" {
     const head = "preset = 'LAUNCHXL-F28P65X'\n[[participant]]\n";
     try expectRejected(head ++ "bus = 'i2c.I2CC'\nmodel = 'registers'\n", 3, "unknown bus 'i2c.I2CC' (buses: i2c.I2CA, i2c.I2CB)");
     try expectRejected(head ++ "bus = 'can.MCANA'\nmodel = 'registers'\n", 3, "bus 'can.MCANA' is not emulated yet");
-    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers; compiled-in plugins: counter)");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers, high; compiled-in plugins: counter)");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nspeed = 1\n", 6, "participant: unknown key 'speed'");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\n", 2, "participant: missing 'address' for an I2C target");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x80\n", 5, "participant.address: 0x80 is not a 7-bit I2C address");
@@ -695,4 +802,46 @@ test "reset schedule" {
 
 test {
     testing.refAllDecls(@This());
+}
+
+test "gpio inputs: constants and square waves from the board file" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[gpio]
+        \\GPIO7 = 1
+        \\GPIO8 = 0
+        \\GPIO12 = { freq_hz = 1000 }
+        \\GPIO40 = { freq_hz = 1000, duty_pct = 25 }
+    , test_registry, &diag);
+    defer board.destroy();
+    var pins: @import("../gpio.zig").Gpio = .{};
+    var inputs = board.gpioInputs();
+    inputs.start(&pins);
+    try testing.expect(pins.pinLevel(7));
+    try testing.expect(!pins.pinLevel(8));
+    try testing.expect(pins.pinLevel(12));
+    try testing.expect(pins.pinLevel(40));
+    try testing.expectEqual(250_000_000, inputs.nextPs());
+    inputs.apply(.{ .cycle = 1, .ps = 250_000_000 }, &pins);
+    try testing.expect(pins.pinLevel(12));
+    try testing.expect(!pins.pinLevel(40));
+    inputs.apply(.{ .cycle = 2, .ps = 500_000_000 }, &pins);
+    try testing.expect(!pins.pinLevel(12));
+}
+
+test "rejected gpio inputs" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n[gpio]\n";
+    try expectRejected(head ++ "LED = 1\n", 3, "gpio.LED: not a GPIO pin (GPIO<n>, e.g. GPIO12)");
+    try expectRejected(head ++ "GPIO100 = 1\n", 3, "gpio.GPIO100: the device has no such pin");
+    try expectRejected(head ++ "GPIO7 = 2\n", 3, "gpio.GPIO7: expected 0 or 1, got 2");
+    try expectRejected(head ++ "GPIO7 = 'high'\n", 3, "gpio.GPIO7: expected 0, 1 or a table, got a string");
+    try expectRejected(head ++ "GPIO7 = { duty_pct = 50 }\n", 3, "gpio.GPIO7: missing 'freq_hz'");
+    try expectRejected(head ++ "GPIO7 = { freq_hz = 0 }\n", 3, "gpio.GPIO7.freq_hz: must be above 0");
+    try expectRejected(head ++ "GPIO7 = { freq_hz = 10, duty_pct = 100 }\n", 3, "gpio.GPIO7.duty_pct: must be within 1 and 99 (0 and 1 are constants)");
+    try expectRejected(head ++ "GPIO7 = { freq_hz = 10, speed = 1 }\n", 3, "gpio.GPIO7: unknown key 'speed'");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'registers'\n", 3, "model 'registers' cannot drive a GPIO pin");
+    try expectRejected(head ++ "GPIO7 = 1\n[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\n", 5, "participant: GPIO7 already has a source");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\naddress = 0x50\n", 6, "participant.address: GPIO pins have no address");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\nrole = 'tap'\n", 6, "participant.role: unknown role 'tap' for a GPIO pin (input)");
 }

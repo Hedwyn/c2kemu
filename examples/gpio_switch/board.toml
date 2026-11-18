@@ -1,0 +1,6 @@
+# Switch toggling at 1 kHz, interlock released (active low, pulled up).
+preset = "LAUNCHXL-F28P65X"
+
+[gpio]
+GPIO7 = { freq_hz = 1000 }
+GPIO8 = 1

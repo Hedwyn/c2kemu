@@ -8,7 +8,7 @@
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: MIT
 
-pub const abi_version: u32 = 1;
+pub const abi_version: u32 = 2;
 
 pub const Time = extern struct {
     /// CPU cycle count.
@@ -23,6 +23,7 @@ pub const Role = enum(c_int) {
     /// Reserved: no CAN bus yet.
     can_node = 2,
     can_tap = 3,
+    gpio_input = 4,
 };
 
 pub const ResetKind = enum(c_int) { power_on = 0, warm = 1 };
@@ -92,6 +93,16 @@ pub const I2cTapOps = extern struct {
     on_event: *const fn (instance: *anyopaque, now: Time, event: *const I2cEvent) callconv(.c) void,
 };
 
+/// GPIO input callbacks: the plugin drives the level seen by a pin the device
+/// does not drive. The emulator calls both, plugins never call it back.
+pub const GpioInputOps = extern struct {
+    /// Level of the pin at `now`. Called at the start and after every edge.
+    level: *const fn (instance: *anyopaque, now: Time) callconv(.c) bool,
+    /// Time in picoseconds of the first level change after `now`, `maxInt(u64)`
+    /// for none.
+    next_edge_ps: *const fn (instance: *anyopaque, now: Time) callconv(.c) u64,
+};
+
 pub const Plugin = extern struct {
     abi_version: u32,
     /// Model name in board files, unique among compiled-in plugins.
@@ -105,4 +116,5 @@ pub const Plugin = extern struct {
     /// Reserved: no CAN bus yet, must be null.
     can_node: ?*const anyopaque = null,
     can_tap: ?*const anyopaque = null,
+    gpio_input: ?*const GpioInputOps = null,
 };

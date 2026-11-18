@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, plugin callback telling a GPIO input plugin the level the device drives on its pin (`on_pin`), contention between an external level and a driven pin (pad level on hardware) #later
 - [ ] FSI and SPI follow-ups: PIE interrupts (SPI `SPIINT`, FIFO levels; FSI TX/RX INT1/INT2), board-file wiring of SPI peers and FSI nodes (`Spi.peer`, `Tx.sink`, `Rx.receive` have no board-side user yet), F28P65x build of `fsi_spi_loopback`, SPI peripheral mode, FSI CRC/ping watchdog/external trigger/TDM, check on hardware the FSI TX buffer pointer after a frame (modelled: advances by the frame length), core reset values and TXCLK frame durations #later
 - [ ] [[M11.5.3 ePWM remaining features]] #M11 #later
 
@@ -91,7 +92,6 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
-- [ ] [[M11.9 GPIO inputs]] #M11
 - [ ] [[M11.11 Device identification registers]] #M11
 - [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
@@ -118,6 +118,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.9 GPIO inputs]] #M11
 - [x] [[M11.8 FSI and SPI controller stubs]] #M11
 - [x] [[M11.7 CMPSS and XBAR trips]] #M11
 - [x] [[M11.6 ADC model]] #M11

@@ -20,6 +20,7 @@ const models = @import("models.zig");
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const mmio = @import("../mmio.zig");
+const gpio_input = @import("../gpio_input.zig");
 
 /// Board models of the plugin `descriptors`, after the startup checks: ABI
 /// version, names unique among plugins and `native` models.
@@ -50,6 +51,7 @@ pub fn toModels(
             .context = descriptor,
             .i2c_target = if (descriptor.i2c_target != null) buildTarget else null,
             .i2c_tap = if (descriptor.i2c_tap != null) buildTap else null,
+            .gpio_input = if (descriptor.gpio_input != null) buildGpioInput else null,
         };
     }
     return result;
@@ -64,6 +66,7 @@ pub const RoleList = struct {
         const roles = [_]struct { present: bool, name: []const u8 }{
             .{ .present = self.descriptor.i2c_target != null, .name = "i2c target" },
             .{ .present = self.descriptor.i2c_tap != null, .name = "i2c tap" },
+            .{ .present = self.descriptor.gpio_input != null, .name = "gpio input" },
         };
         for (roles) |role| {
             if (!role.present) continue;
@@ -141,6 +144,19 @@ const Instance = struct {
         self.descriptor.i2c_tap.?.on_event(self.handle, time(now), &converted);
     }
 
+    fn gpioInputOps(self: *const Instance) *const c2k.GpioInputOps {
+        return self.descriptor.gpio_input.?;
+    }
+
+    pub fn level(self: *Instance, now: gpio_input.Time) bool {
+        return self.gpioInputOps().level(self.handle, .{ .cycle = now.cycle, .ps = now.ps });
+    }
+
+    pub fn nextEdgePs(self: *Instance, now: gpio_input.Time) ?u64 {
+        const at = self.gpioInputOps().next_edge_ps(self.handle, .{ .cycle = now.cycle, .ps = now.ps });
+        return if (at == std.math.maxInt(u64)) null else at;
+    }
+
     fn time(now: i2c.Time) c2k.Time {
         return .{ .cycle = now.cycle, .ps = now.ps };
     }
@@ -159,6 +175,10 @@ fn buildTarget(build: models.Build) models.BuildError!i2c.Target {
 
 fn buildTap(build: models.Build) models.BuildError!i2c.Tap {
     return .of(Instance, try create(build, .i2c_tap));
+}
+
+fn buildGpioInput(build: models.Build) models.BuildError!gpio_input.Driver {
+    return .of(Instance, try create(build, .gpio_input));
 }
 
 /// Creates a plugin instance, released with the board.
@@ -255,7 +275,7 @@ test "startup checks" {
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
     const can: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "can", .create = noCreate, .can_node = &tap_ops };
-    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 1");
+    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 2");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
     try expectRejected(&.{&can}, "plugin 'can': CAN roles are not supported yet");

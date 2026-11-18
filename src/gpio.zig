@@ -73,6 +73,9 @@ pub const Gpio = struct {
     latch: [port_count]u32 = @splat(0),
     /// Pin levels, as read back from GPxDAT and GPxDAT_R.
     level: [port_count]u32 = @splat(0),
+    /// Levels applied from outside the device (pull-ups, switches, signal
+    /// generators), seen by pins the device does not drive.
+    external: [port_count]u32 = @splat(0),
     /// Ports present on the device, bit n for port n (A = bit 0). Absent ports
     /// ignore writes and read 0; their pins are not signals.
     ports: u8 = 0xFF,
@@ -124,6 +127,16 @@ pub const Gpio = struct {
         self.peripheral_claim[pin] |= bit;
         self.peripheral_level[pin] = (self.peripheral_level[pin] & ~bit) | if (level) bit else 0;
         self.updateAt(pin / 32, cycle);
+    }
+
+    /// The outside world applies `level` to `pin` from CPU cycle `cycle` (the
+    /// current one when null). The device reads it on pins it does not drive.
+    pub fn setExternalLevel(self: *Gpio, pin: u8, level: bool, cycle: ?u64) void {
+        const port = pin / 32;
+        if (!self.hasPort(port)) return;
+        const bit = @as(u32, 1) << @intCast(pin % 32);
+        self.external[port] = (self.external[port] & ~bit) | if (level) bit else 0;
+        self.updateAt(port, cycle);
     }
 
     fn hasPort(self: *const Gpio, port: usize) bool {
@@ -275,7 +288,9 @@ pub const Gpio = struct {
     fn updateAt(self: *Gpio, port: usize, cycle: ?u64) void {
         const driven = self.ctrl32(port, ctrl_dir) & self.gpioMuxed(port);
         const peripheral = self.peripheralDriven(port);
-        const level = (self.latch[port] & driven & ~peripheral.mask) | peripheral.level;
+        // Pins the device drives show its latch, the others the outside world.
+        const pad = (self.latch[port] & driven) | (self.external[port] & ~driven);
+        const level = (pad & ~peripheral.mask) | peripheral.level;
         var changed = level ^ self.level[port];
         self.level[port] = level;
         const bus = self.trace orelse return;
@@ -433,4 +448,35 @@ test "absent ports ignore writes and have no signals" {
     gpio.write(data_offset + 7 * port_words_data + data_set, 0x1, .w32);
     try testing.expect(gpio.pinLevel(224));
     try bench.expectEvents(&.{.{ 0, 224, 1 }});
+}
+
+test "external levels: read on inputs, overridden by driven pins and peripherals" {
+    var bench: Bench = .{};
+    try bench.init();
+    defer bench.deinit();
+    const gpio = &bench.gpio;
+
+    // An input reads the outside world, in both data registers.
+    gpio.setExternalLevel(7, true, 4);
+    try testing.expectEqual(0x80, gpio.read(gpadat, .w32));
+    try testing.expectEqual(0x80, gpio.read(gpadat_r, .w32));
+    // A driven pin shows its latch; released, it shows the outside world again.
+    gpio.write(ctrl_offset + ctrl_dir, 0x80, .w32);
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
+    gpio.write(ctrl_offset + ctrl_dir, 0, .w32);
+    try testing.expectEqual(0x80, gpio.read(gpadat, .w32));
+    // A peripheral input pin still sees it.
+    gpio.write(ctrl_offset + ctrl_mux1, 0x1 << 14, .w32);
+    try testing.expectEqual(0x80, gpio.read(gpadat, .w32));
+    gpio.write(ctrl_offset + ctrl_mux1, 0, .w32);
+    // A device reset keeps the outside world.
+    gpio.reset(.power_on);
+    try testing.expectEqual(0x80, gpio.read(gpadat, .w32));
+    gpio.setExternalLevel(7, false, 9);
+    try testing.expectEqual(0, gpio.read(gpadat, .w32));
+    // Absent ports ignore it.
+    gpio.ports = 0b1;
+    gpio.setExternalLevel(40, true, 9);
+    try testing.expect(!gpio.pinLevel(40));
+    try bench.expectEvents(&.{ .{ 4, 7, 1 }, .{ 0, 7, 0 }, .{ 0, 7, 1 }, .{ 9, 7, 0 } });
 }

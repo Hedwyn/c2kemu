@@ -1,7 +1,7 @@
 //! Models of off-chip parts that a board file can place on the virtual buses.
 //!
 //! A board file names a model per participant; the model builds an instance for
-//! the participant's role (I2C target, I2C tap) from the participant's
+//! the participant's role (I2C target, I2C tap, GPIO input) from the participant's
 //! parameters. Models are either native (part of the emulator) or plugins
 //! compiled into it (`plugins.zig`); both are looked up by name in a
 //! `Registry`.
@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
+const gpio_input = @import("../gpio_input.zig");
 
 /// Parameters of a participant (`params` table of the board file). Every
 /// parameter must be read by the model: the others are reported as unknown.
@@ -53,6 +54,9 @@ pub const Model = struct {
     i2c_target: ?*const fn (build: Build) BuildError!i2c.Target = null,
     /// Builds an I2C bus observer. Null when the model cannot be an I2C tap.
     i2c_tap: ?*const fn (build: Build) BuildError!i2c.Tap = null,
+    /// Builds a source of the level of a GPIO pin. Null when the model cannot
+    /// drive a pin.
+    gpio_input: ?*const fn (build: Build) BuildError!gpio_input.Driver = null,
 };
 
 pub const Registry = struct {

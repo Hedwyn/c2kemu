@@ -151,3 +151,35 @@ test "plugin parameters checked by the host and by the plugins" {
         }
     }
 }
+
+test "a plugin drives a GPIO pin, edges reach GPxDAT" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const models = try registry(arena_state.allocator());
+
+    var diag: board.Diagnostic = .{};
+    const loaded = board.Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[gpio]
+        \\GPIO7 = 1
+        \\[[participant]]
+        \\bus = "gpio.GPIO20"
+        \\model = "test_button_c"
+        \\params = { press_us = 250 }
+    , models, &diag) catch |err| {
+        std.debug.print("{f}\n", .{diag});
+        return err;
+    };
+    defer loaded.destroy();
+
+    var pins: emu.gpio.Gpio = .{};
+    var inputs = loaded.gpioInputs();
+    inputs.start(&pins);
+    try testing.expect(pins.pinLevel(7));
+    try testing.expect(pins.pinLevel(20));
+    try testing.expectEqual(250_000_000, inputs.nextPs());
+    inputs.apply(.{ .cycle = 50_000, .ps = 250_000_000 }, &pins);
+    try testing.expect(pins.pinLevel(7));
+    try testing.expect(!pins.pinLevel(20));
+    try testing.expectEqual(null, inputs.nextPs());
+}

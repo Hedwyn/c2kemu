@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define C2K_PLUGIN_ABI_VERSION 1u
+#define C2K_PLUGIN_ABI_VERSION 2u
 
 /* Emulated time of a call. */
 typedef struct c2k_time {
@@ -59,6 +59,7 @@ typedef enum c2k_role {
     /* Reserved: no CAN bus yet. */
     C2K_ROLE_CAN_NODE = 2,
     C2K_ROLE_CAN_TAP = 3,
+    C2K_ROLE_GPIO_INPUT = 4,
 } c2k_role;
 
 typedef enum c2k_reset_kind {
@@ -138,6 +139,17 @@ typedef struct c2k_i2c_tap_ops {
     void (*on_event)(void *instance, c2k_time now, const c2k_i2c_event *event);
 } c2k_i2c_tap_ops;
 
+/* GPIO input callbacks: the plugin drives the level seen by a pin the device
+ * does not drive. Both are called by the emulator, never from within a plugin
+ * call. */
+typedef struct c2k_gpio_input_ops {
+    /* Level of the pin at `now`. Called at the start and after every edge. */
+    bool (*level)(void *instance, c2k_time now);
+    /* Time in picoseconds of the first level change after `now`, UINT64_MAX
+     * for none. */
+    uint64_t (*next_edge_ps)(void *instance, c2k_time now);
+} c2k_gpio_input_ops;
+
 typedef struct c2k_plugin {
     uint32_t abi_version;
     /* Model name in board files, unique among compiled-in plugins. */
@@ -152,6 +164,7 @@ typedef struct c2k_plugin {
     /* Reserved: no CAN bus yet, must be NULL. */
     const void *can_node;
     const void *can_tap;
+    const c2k_gpio_input_ops *gpio_input;
 } c2k_plugin;
 
 #ifdef __cplusplus

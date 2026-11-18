@@ -215,6 +215,44 @@ static const c2k_i2c_tap_ops tap_ops = { .on_event = on_event };
 Set `.i2c_tap = &tap_ops` in the descriptor, and `role = "tap"` in the board
 file (no `address`).
 
+## Drive a GPIO pin
+
+A GPIO input plugin gives the level a pin carries over emulated time, e.g. a
+button, an interlock or a sensor output. It implements `level`, the level at
+a given time, and `next_edge_ps`, the time of the next change (`UINT64_MAX`
+when there is none):
+
+```c
+typedef struct { uint64_t press_ps; } button;
+
+static bool level(void *instance, c2k_time now) {
+    return now.ps < ((button *)instance)->press_ps;   // active low: 1 until pressed
+}
+
+static uint64_t next_edge_ps(void *instance, c2k_time now) {
+    uint64_t press_ps = ((button *)instance)->press_ps;
+    return now.ps < press_ps ? press_ps : UINT64_MAX;
+}
+
+static const c2k_gpio_input_ops gpio_input_ops = { .level = level, .next_edge_ps = next_edge_ps };
+```
+
+Set `.gpio_input = &gpio_input_ops` in the descriptor and place the plugin on
+a pin in the board file:
+
+```toml
+[[participant]]
+bus = "gpio.GPIO20"
+model = "button"
+params = { press_us = 250 }
+```
+
+The emulator stops at each edge, so firmware sees it at the right cycle,
+including in a pin read through `GPxDAT`. Constant levels and square waves do
+not need a plugin: see `[gpio]` in the [board file](board-file.md#drive-gpio-inputs).
+A pin takes one source; the plugin's level applies while the firmware does
+not drive the pin as an output. See `plugins/test/button.c`.
+
 ## Rules
 
 * Callbacks run inside the emulation and must not block.

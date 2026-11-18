@@ -14,6 +14,10 @@ xtal_hz = 20_000_000
 at = "250ms"
 source = "xrs"
 
+[gpio]
+GPIO7 = 1
+GPIO12 = { freq_hz = 1000, duty_pct = 25 }
+
 [[participant]]
 bus = "i2c.I2CA"
 role = "target"
@@ -61,6 +65,30 @@ B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
 | `<pin>` | integer or inline table | | an integer is a constant, in mV. A table holds one of `mv` (constant), `from_mv` + `to_mv` + `period` (sawtooth, `period` a duration string), or `table` (list of `["time", mV]` pairs by increasing time, linear in between, first and last values held) |
 | `noise_mv` | integer | `0` | in a table: peak of the uniform noise added to every sample |
 
+## `[gpio]`
+
+Levels applied to GPIO pins from outside the device. A pin the firmware
+configures as an input reads that level in `GPxDAT` and `GPxDAT_R`. A pin not
+listed reads 0. Keys are `GPIO<n>`, pins the device has; each pin takes one
+source, from this table or from a [participant](#participant) on `gpio.GPIO<n>`.
+
+```toml
+[gpio]
+GPIO7 = 1                                    # constant
+GPIO12 = { freq_hz = 1000 }                  # square wave, 50 % duty
+GPIO13 = { freq_hz = 50, duty_pct = 25 }
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `<pin>` | integer or inline table | | `0` or `1` is a constant for the whole run. A table is a square wave: each period starts high for `duty_pct` percent, then goes low |
+| `freq_hz` | integer | required | in a table: frequency in Hz, above 0 |
+| `duty_pct` | integer | `50` | in a table: high time in percent of the period, 1 to 99 |
+
+A pin the firmware drives as an output shows its own output, and a pin muxed
+to a peripheral output shows that output; the level applies again when the pin
+is released.
+
 ## `[clock]`
 
 | Key | Type | Default | Description |
@@ -82,11 +110,11 @@ One part on a virtual bus. Repeatable.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`) |
+| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`), or `"gpio.GPIO<n>"`, a pin driven by a plugin |
 | `model` | string | required | name of a plugin compiled into the emulator (`--list_plugins`) |
-| `role` | string | `"target"` | `"target"`: answers at `address`. `"tap"`: observes the bus |
+| `role` | string | `"target"` (`"input"` on a GPIO pin) | `"target"`: answers at `address`. `"tap"`: observes the bus. `"input"`: drives the pin, the only role of a GPIO pin |
 | `address` | integer | | targets only: 7-bit I2C address |
 | `fault` | string | `"none"` | targets only: `"none"`, `"absent"`, `"nack"`, `"stuck_busy"` |
 | `params` | inline table | `{}` | parameters of the model |
 
-`address` and `fault` are refused for taps.
+`address` and `fault` are refused for taps and for GPIO pins.

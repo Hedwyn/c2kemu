@@ -51,6 +51,30 @@ source = "por"          # power cycle: RAM is cleared
 Each `[[reset]]` resets the device at that emulated time. Use it to test
 start-up code, reset cause handling, or data that must survive a warm reset.
 
+## Drive GPIO inputs
+
+Without help, an input pin reads 0, so an active-low status line (interlock,
+enable) looks asserted. The `[gpio]` table says what each pin carries:
+
+```toml
+[gpio]
+GPIO7 = 1                                    # pulled up, released
+GPIO12 = { freq_hz = 1000 }                  # square wave, 50 % duty
+GPIO13 = { freq_hz = 50, duty_pct = 25 }     # high 25 % of each period
+```
+
+A number is a constant for the whole run; a table is a square wave starting
+high. Firmware reads the level in `GPxDAT` once the pin is an input. Pins not
+listed still read 0. For a level that changes in other ways (a button pressed
+at a given time, a bouncing contact), a [plugin](plugins.md#drive-a-gpio-pin)
+can drive the pin.
+
+Try it with the `gpio_switch` example:
+
+```
+c2kemu examples/gpio_switch/gpio_switch.out --board board.toml --log_pins --max_time 20ms
+```
+
 ## Put a part on an I2C bus
 
 A `[[participant]]` places one part on a bus. This one puts a serial EEPROM

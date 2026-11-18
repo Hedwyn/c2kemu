@@ -27,6 +27,7 @@ pub const fsi = @import("fsi.zig");
 pub const trace = @import("trace.zig");
 pub const data_backends = @import("data_backends/root.zig");
 pub const gpio = @import("gpio.zig");
+pub const gpio_input = @import("gpio_input.zig");
 pub const flash = @import("flash.zig");
 pub const reset = @import("reset.zig");
 pub const peripherals = @import("peripherals.zig");

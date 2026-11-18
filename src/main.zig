@@ -436,6 +436,10 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     periph.clocks.time_base = &time;
     for (bridges.items) |bridge| bridge.bus.time_base = &time;
     var bus: emu.trace.Bus = .init(&time);
+    // Levels applied from outside hold from the start, before the pin signals
+    // are registered with their initial value.
+    var gpio_inputs: emu.gpio_input.Inputs = if (board) |b| b.gpioInputs() else .{};
+    gpio_inputs.start(&periph.gpio);
     // Every signal is registered before subscribers take the signal list.
     try periph.connect(arena, &bus);
     try mem.connect(arena, &bus);
@@ -517,6 +521,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .backends = backends,
         .export_specs = export_specs,
         .resets = &resets,
+        .gpio_inputs = &gpio_inputs,
+        .gpio = &periph.gpio,
         .reset_controller = &periph.reset_controller,
         .mem = &mem,
         .can_bridges = bridges.items,
@@ -767,6 +773,9 @@ const Run = struct {
     export_specs: []const emu.data_backends.Spec,
     /// External resets of the board file.
     resets: *emu.board.ResetSchedule,
+    /// Levels applied to GPIO pins by the board file and its plugins.
+    gpio_inputs: *emu.gpio_input.Inputs,
+    gpio: *emu.gpio.Gpio,
     reset_controller: *emu.reset.Controller,
     /// Told when host CAN frames are queued between slices.
     mem: *emu.memory.Memory,
@@ -805,6 +814,7 @@ const Run = struct {
             };
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
+            self.gpio_inputs.apply(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }, self.gpio);
             var slice_end = cpu.cycles +| slice_cycles;
             if (self.pacer != null) slice_end = @min(slice_end, self.time.cycleAt(self.time.nowPs() + self.paced_slice_ps));
             if (limits.cycles) |max| slice_end = @min(slice_end, max);
@@ -812,6 +822,7 @@ const Run = struct {
             // then checked again after it.
             if (limits.time_ps) |max| slice_end = @min(slice_end, self.time.cycleAt(max));
             if (self.resets.nextPs()) |reset_ps| slice_end = @min(slice_end, self.time.cycleAt(reset_ps));
+            if (self.gpio_inputs.nextPs()) |edge_ps| slice_end = @min(slice_end, self.time.cycleAt(edge_ps));
             // Host frames due within the slice have arrived once the wall
             // clock reaches its end: they are read before it runs.
             if (self.pacer) |pacer| switch (self.real_time_mode) {

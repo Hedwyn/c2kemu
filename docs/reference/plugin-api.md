@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins of every language share one C ABI, version 1:
+Plugins of every language share one C ABI, version 2:
 
 * C and C++: `include/c2k_plugin.h`
 * Zig: module `c2k_plugin` (`include/c2k_plugin.zig`), same types in Zig
@@ -22,6 +22,7 @@ One per plugin, defined with `C2K_PLUGIN_DESCRIPTOR` in C/C++, or as
 | `i2c_target` | I2C target callbacks, `NULL` when the role is not supported |
 | `i2c_tap` | I2C tap callbacks, `NULL` when the role is not supported |
 | `can_node`, `can_tap` | reserved, must be `NULL` |
+| `gpio_input` | GPIO input callbacks, `NULL` when the role is not supported |
 
 One instance is created per participant of the board file naming the plugin.
 
@@ -33,6 +34,7 @@ One instance is created per participant of the board file naming the plugin.
 |---|---|
 | `C2K_ROLE_I2C_TARGET` | I2C target |
 | `C2K_ROLE_I2C_TAP` | I2C tap |
+| `C2K_ROLE_GPIO_INPUT` | source of the level of a GPIO pin |
 | `C2K_ROLE_CAN_NODE`, `C2K_ROLE_CAN_TAP` | reserved |
 
 ## Host services
@@ -97,6 +99,19 @@ for every event of the bus.
 | `response` | start | `C2K_I2C_ACK`, `C2K_I2C_NACK`, `C2K_I2C_STUCK` (a target holds the bus) |
 | `value` | byte | the byte |
 | `acked` | byte | acknowledged by the target (write) or the controller (read) |
+
+## GPIO input
+
+`c2k_gpio_input_ops`: the plugin gives the level seen by one pin over emulated
+time. The emulator calls both functions; they must not call back into it.
+
+| Callback | Called on | Returns |
+|---|---|---|
+| `level(instance, now)` | start of the run and after every edge | level of the pin at `now` |
+| `next_edge_ps(instance, now)` | same | time in picoseconds of the first level change after `now`, `UINT64_MAX` for none |
+
+The emulator stops at each edge time, then calls `level` and `next_edge_ps`
+again. A pin the firmware drives as an output shows its own output instead.
 
 ## Constraints
 
