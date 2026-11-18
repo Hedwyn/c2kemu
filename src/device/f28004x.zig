@@ -15,11 +15,13 @@ const Device = device_mod.Device;
 const r = memory.mapRegion;
 const instance = device_mod.instance;
 
-pub const f280049: Device = make("F280049", &map_two_banks, 2);
-pub const f280041: Device = make("F280041", &map_one_bank, 1);
+pub const f280049: Device = make("F280049", &map_two_banks, 2, 0xFF, 6);
+pub const f280041: Device = make("F280041", &map_one_bank, 1, 0xF7, 5);
 
-/// Descriptor of the F28004x part with `bank_count` flash banks.
-fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16) Device {
+/// Descriptor of the F28004x part with `bank_count` flash banks, PARTIDH.PARTNO
+/// `part_no` (SPRS945 device identification table) and PARTIDL.FLASH_SIZE
+/// encoding `flash_size` (6: 256 KB, 5: 128 KB).
+fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16, comptime part_no: u8, comptime flash_size: u8) Device {
     return .{
         .name = name,
         .regions = regions,
@@ -36,6 +38,29 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
         // TMU type 0 only, no fast integer division.
         .cpu_extensions = .empty,
         .peripherals = .{
+            .identity = .{
+                .devcfg = 0x05D000,
+                .class_id = 0x01,
+                // Piccolo single core.
+                .family = 0x05,
+                .part_no = part_no,
+                .flash_size = flash_size,
+                // No InstaSPIN.
+                .partidl_extra = 2 << 13,
+                .packages = &.{
+                    .{ .name = "VQFN56", .pin_count = 0 },
+                    .{ .name = "LQFP64-Q100", .pin_count = 1 },
+                    .{ .name = "LQFP64", .pin_count = 2 },
+                    .{ .name = "LQFP100", .pin_count = 5 },
+                },
+                .default_package = 3,
+                // Revision B.
+                .default_revid = 2,
+                // CLB presence (DC21): none on the parts modelled.
+                .dc21 = 0,
+                // UID_UNIQUE.
+                .uid = .{ .address = 0x0703CC, .words = 2 },
+            },
             .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
             .dccs = &.{0x05E700},
             .i2c = &.{instance("I2CA", 0x007300)},

@@ -278,6 +278,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
         periph.analog_inputs = b.analog;
+        periph.setIdentity(b.identity);
         for (periph.i2cs(), b.i2c_buses) |*controller, *bus| controller.bus = bus;
     }
     var bridges: std.ArrayList(*CanBridge) = .empty;

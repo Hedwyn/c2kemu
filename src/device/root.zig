@@ -24,6 +24,7 @@ const epwm = @import("../epwm.zig");
 const adc = @import("../adc.zig");
 const cmpss = @import("../cmpss.zig");
 const decode = @import("../decode.zig");
+const devid = @import("../devid.zig");
 
 const Address = memory.Address;
 
@@ -124,6 +125,8 @@ pub const PeripheralSet = struct {
     /// transmitter n.
     fsi_tx: []const Instance = &.{},
     fsi_rx: []const Instance = &.{},
+    /// Device identification registers and unique ID.
+    identity: devid.Identity,
     flash_ctrl: Address,
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.

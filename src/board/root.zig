@@ -35,6 +35,12 @@
 //! bus = "gpio.GPIO20"
 //! model = "debounced_button"
 //!
+//! [identity]                      # device identification registers (defaults: the device's)
+//! package = "QFP100"               # package named by the device (pin count)
+//! qualification = "TMS"            # TMX, TMP or TMS
+//! revision = 2                     # REVID
+//! uid = 0x1234_5678                # unique ID
+//!
 //! [analog]                         # voltages on the analog pins, in millivolts
 //! seed = 1                         # noise generator seed (default 0)
 //! A0 = 1650                        # constant
@@ -62,6 +68,7 @@ const timebase = @import("../timebase.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
+const devid = @import("../devid.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
@@ -109,6 +116,8 @@ pub const Board = struct {
     resets: []const ResetStimulus,
     /// One per I2C module of the device, in the device's order.
     i2c_buses: []i2c.Bus,
+    /// Overrides of the device identification registers.
+    identity: devid.Overrides = .{},
     /// Voltages on the analog pins.
     analog: analog_mod.Analog = .{},
     /// Sources of the levels of GPIO pins, with their next edges.
@@ -184,6 +193,28 @@ pub const Board = struct {
         return .{ .stimuli = self.resets };
     }
 
+    fn addIdentity(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "identity" };
+        const identity = self.device.peripherals.identity;
+        if (try fields.string("package")) |name| {
+            self.identity.package = identity.packageByName(name) orelse
+                return diag.fail(table.find("package").?.line, "identity.package: unknown package '{s}' (packages: {f})", .{ name, PackageList{ .identity = identity } });
+        }
+        if (try fields.string("qualification")) |name| {
+            self.identity.qualification = devid.Qualification.byName(name) orelse
+                return diag.fail(table.find("qualification").?.line, "identity.qualification: expected TMX, TMP or TMS, got '{s}'", .{name});
+        }
+        if (try fields.integer("revision")) |number| {
+            self.identity.revid = std.math.cast(u16, number) orelse
+                return diag.fail(table.find("revision").?.line, "identity.revision: out of range (0 to 65535)", .{});
+        }
+        if (try fields.integer("uid")) |number| {
+            self.identity.uid = std.math.cast(u64, number) orelse
+                return diag.fail(table.find("uid").?.line, "identity.uid: negative", .{});
+        }
+        try fields.finish();
+    }
+
     fn build(self: *Board, source: []const u8, registry: models.Registry, diag: *Diagnostic) !void {
         const arena = self.arena.allocator();
         const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "board" };
@@ -210,6 +241,7 @@ pub const Board = struct {
         }
         self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
 
+        if (try root.subTable("identity")) |table| try self.addIdentity(table, diag);
         if (try root.subTable("analog")) |table| try self.addAnalog(table, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
 
@@ -521,6 +553,18 @@ const PresetList = struct {
         for (presets, 0..) |preset, i| {
             if (i != 0) try writer.writeAll(", ");
             try writer.writeAll(preset.name);
+        }
+    }
+};
+
+/// Package names of a device, comma-separated, for diagnostics.
+const PackageList = struct {
+    identity: devid.Identity,
+
+    pub fn format(self: PackageList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.identity.packages, 0..) |package, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writer.writeAll(package.name);
         }
     }
 };
@@ -844,4 +888,16 @@ test "rejected gpio inputs" {
     try expectRejected(head ++ "GPIO7 = 1\n[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\n", 5, "participant: GPIO7 already has a source");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\naddress = 0x50\n", 6, "participant.address: GPIO pins have no address");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\nrole = 'tap'\n", 6, "participant.role: unknown role 'tap' for a GPIO pin (input)");
+}
+
+test "identity overrides" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F280049C'\n[identity]\npackage = 'lqfp64'\nqualification = 'TMX'\nrevision = 4\nuid = 0x1234\n", .{ .native = models.native, .plugins = &.{} }, &diag);
+    defer board.destroy();
+    try testing.expectEqual(2, board.identity.package.?);
+    try testing.expectEqual(.tmx, board.identity.qualification.?);
+    try testing.expectEqual(4, board.identity.revid.?);
+    try testing.expectEqual(0x1234, board.identity.uid.?);
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[identity]\npackage = 'DIP8'\n", 3, "identity.package: unknown package 'DIP8' (packages: VQFN56, LQFP64-Q100, LQFP64, LQFP100)");
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[identity]\nqualification = 'X'\n", 3, "identity.qualification: expected TMX, TMP or TMS, got 'X'");
 }

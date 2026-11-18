@@ -22,6 +22,7 @@ pub const cmpss = @import("cmpss.zig");
 pub const analog = @import("analog.zig");
 pub const nmi = @import("nmi.zig");
 pub const dcc = @import("dcc.zig");
+pub const devid = @import("devid.zig");
 pub const spi = @import("spi.zig");
 pub const fsi = @import("fsi.zig");
 pub const trace = @import("trace.zig");

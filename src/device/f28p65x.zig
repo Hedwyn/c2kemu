@@ -32,6 +32,25 @@ pub const device: Device = .{
     // (datasheet feature list).
     .cpu_extensions = .initMany(&.{ .tmu1, .idiv }),
     .peripherals = .{
+        .identity = .{
+            .devcfg = 0x05D000,
+            .class_id = 0x08,
+            .family = 0x05,
+            // F28P650DK9 (PARTIDH.PARTNO 0xFF), 1280 KB of flash.
+            .part_no = 0xFF,
+            .flash_size = 7,
+            .packages = &.{
+                .{ .name = "QFP100", .pin_count = 0 },
+                .{ .name = "QFP176", .pin_count = 1 },
+                .{ .name = "BGA169", .pin_count = 2 },
+                .{ .name = "BGA256", .pin_count = 3 },
+            },
+            .default_package = 1,
+            // REVID is loaded from the flash trim sector by the boot ROM: die-specific.
+            .default_revid = 0,
+            // DCSM common UID_UNIQUE_31_0 and UID_UNIQUE_63_32.
+            .uid = .{ .address = 0x05F0E8, .words = 4 },
+        },
         .cpu_timers = .{ 0x000C00, 0x000C08, 0x000C10 },
         .dccs = &.{ 0x05E700, 0x05E740, 0x05E780 },
         .i2c = &.{ instance("I2CA", 0x007300), instance("I2CB", 0x007340) },

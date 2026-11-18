@@ -10,6 +10,7 @@ const std = @import("std");
 const mmio = @import("mmio.zig");
 const memory = @import("memory.zig");
 const dcc = @import("dcc.zig");
+const devid = @import("devid.zig");
 const clocks = @import("clocks.zig");
 const watchdog = @import("watchdog.zig");
 const timers = @import("cpu_timers.zig");
@@ -47,6 +48,7 @@ pub const Peripherals = struct {
     gpio: gpio.Gpio = .{},
     flash_ctrl: flash.Ctrl = .{},
     flash_ecc: flash.Ecc = .{},
+    identity_registers: devid.Registers = .{},
     /// Attached only when the set has one, see `flashSemaphore`.
     flash_semaphore: flash.FlashSemaphore = .{},
     reset_controller: reset.Controller = .{},
@@ -194,6 +196,8 @@ pub const Peripherals = struct {
         }
         try mem.attach(gpa, set.epwm.pclkcr0, 2, mmio.Device.of(epwm.ClockGate, &self.epwm_gate));
         try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
+        self.identity_registers = .init(set.identity, .{});
+        try self.identity_registers.attach(mem, gpa, set.identity);
         try mem.attach(gpa, set.flash_ctrl, self.flash_ctrl.frameWords(), mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
         try mem.attach(gpa, set.flash_ecc, self.flash_ecc.frameWords(), mmio.Device.of(flash.Ecc, &self.flash_ecc));
         if (set.flash_semaphore) |base| {
@@ -245,6 +249,11 @@ pub const Peripherals = struct {
 
     pub fn adcs(self: *Peripherals) []adc.Adc {
         return self.adc_instances[0..self.set.adc.modules.len];
+    }
+
+    /// Identification registers of the board: the device defaults with `overrides`.
+    pub fn setIdentity(self: *Peripherals, overrides: devid.Overrides) void {
+        self.identity_registers = .init(self.set.identity, overrides);
     }
 
     pub fn dccs(self: *Peripherals) []dcc.Dcc {
@@ -1261,4 +1270,52 @@ test "fsi_spi_loopback: SPI and FSI initialise and complete a loopback exchange 
     }
     try t.expectEqual(0, try mem.read16(symbol.address(&elf, "spi_status")));
     try t.expectEqual(0, try mem.read16(symbol.address(&elf, "fsi_status")));
+}
+
+test "device identification: F28004x and F28P65x parametrics, overrides, read-only" {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // F280049: 256 KB, 100-pin, TMS, revision B, no InstaSPIN; UID_UNIQUE at 0x703CC.
+    const f280049 = &device.f280049;
+    var mem4 = try memory.Memory.init(arena, f280049.regions);
+    var periph4: Peripherals = .{};
+    try periph4.attach(&mem4, arena, &f280049.peripherals);
+    try t.expectEqual(0x0006_4580, try mem4.peek32(0x5D008));
+    try t.expectEqual(0x01FF_0500, try mem4.peek32(0x5D00A));
+    try t.expectEqual(2, try mem4.peek32(0x5D00C));
+    try t.expectEqual(0, try mem4.peek32(0x5D03A));
+    const uid = try mem4.peek32(0x703CC);
+    try t.expect(uid != 0 and uid != 0xFFFF_FFFF);
+    try mem4.write16(0x5D008, 0);
+    try t.expectEqual(0x0006_4580, try mem4.peek32(0x5D008));
+    // Survives a reset.
+    mem4.reset(.power_on);
+    try t.expectEqual(0x01FF_0500, try mem4.peek32(0x5D00A));
+    periph4.setIdentity(.{ .package = 2, .qualification = .tmx, .revid = 1, .uid = 0xCAFE_F00D });
+    try t.expectEqual(0x0006_4200, try mem4.peek32(0x5D008));
+    try t.expectEqual(1, try mem4.peek32(0x5D00C));
+    try t.expectEqual(0xCAFE_F00D, try mem4.peek32(0x703CC));
+
+    // F280041: 128 KB, other part number.
+    const f280041 = &device.f280041;
+    var mem1 = try memory.Memory.init(arena, f280041.regions);
+    var periph1: Peripherals = .{};
+    try periph1.attach(&mem1, arena, &f280041.peripherals);
+    try t.expectEqual(0x01F7_0500, try mem1.peek32(0x5D00A));
+    try t.expectEqual(5, try mem1.peek32(0x5D008) >> 16);
+
+    // F28P65x: 176-pin QFP, 1280 KB; 64-bit UID in the DCSM common frame.
+    const p65 = &device.f28p65x;
+    var memp = try memory.Memory.init(arena, p65.regions);
+    var periphp: Peripherals = .{};
+    try periphp.attach(&memp, arena, &p65.peripherals);
+    try t.expectEqual(0x0007_0180, try memp.peek32(0x5D008));
+    try t.expectEqual(0x08FF_0500, try memp.peek32(0x5D00A));
+    periphp.setIdentity(.{ .package = 3, .uid = 0x1122_3344_5566_7788 });
+    try t.expectEqual(0x0007_0380, try memp.peek32(0x5D008));
+    try t.expectEqual(0x5566_7788, try memp.peek32(0x5F0E8));
+    try t.expectEqual(0x1122_3344, try memp.peek32(0x5F0EA));
 }

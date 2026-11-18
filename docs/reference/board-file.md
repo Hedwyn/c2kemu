@@ -89,6 +89,22 @@ A pin the firmware drives as an output shows its own output, and a pin muxed
 to a peripheral output shows that output; the level applies again when the pin
 is released.
 
+## `[identity]`
+
+Device identification registers firmware reads (`SysCtl_getDeviceParametric()`,
+device revision, unique ID). Defaults come from the device; every key is
+optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `package` | string | `LQFP100` (F28004x), `QFP176` (F28P65x) | package, sets `PARTIDL.PIN_COUNT`. F28004x: `VQFN56`, `LQFP64-Q100`, `LQFP64`, `LQFP100`. F28P65x: `QFP100`, `QFP176`, `BGA169`, `BGA256` |
+| `qualification` | string | `TMS` | `TMX`, `TMP` or `TMS` (`PARTIDL.QUAL`) |
+| `revision` | integer | `2` (F28004x, revision B), `0` (F28P65x) | `REVID` |
+| `uid` | integer | derived from the part | unique ID: 32 bits at `UID_UNIQUE` on F28004x, 64 bits in the DCSM common frame on F28P65x |
+
+The part number (`PARTIDH`) and flash size follow the device. `DC21` (CLB
+presence, F28004x) reads 0; the F28P65x `MCUCNFx` registers are plain storage.
+
 ## `[clock]`
 
 | Key | Type | Default | Description |
