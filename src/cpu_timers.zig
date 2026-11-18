@@ -32,6 +32,7 @@ const mmio = @import("mmio.zig");
 const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
 const pie = @import("pie.zig");
+const adc = @import("adc.zig");
 
 pub const frame_words = CpuTimer.Regs.len;
 
@@ -56,6 +57,11 @@ pub const CpuTimer = struct {
     phase: u128 = 0,
     /// Interrupt output (TINTn), null when not wired.
     interrupt: ?pie.Line = null,
+    /// ADCs triggered at each zero crossing, and the index of this timer.
+    adc_router: ?*const adc.Router = null,
+    index: u2 = 0,
+    /// CPU cycles since reset the timer has been advanced to.
+    elapsed: u64 = 0,
     /// Bus TIF/TINT changes are published on, and their signals.
     trace: ?*trace.Bus = null,
     tif_signal: trace.SignalId = 0,
@@ -112,6 +118,7 @@ pub const CpuTimer = struct {
     }
 
     pub fn tick(self: *CpuTimer, cycles: u64) void {
+        self.elapsed += cycles;
         const rate = self.clockRate() orelse return;
         var timer_clocks: u64 = undefined;
         if (rate.num == 1) {
@@ -132,7 +139,7 @@ pub const CpuTimer = struct {
     /// TIM next reaches 0. Otherwise nothing changes on its own: TIM is only
     /// observed through reads, which advance the device first.
     pub fn cyclesUntilChange(self: *const CpuTimer) u64 {
-        if (self.flag() and !self.interruptEnabled()) return std.math.maxInt(u64);
+        if (self.flag() and !self.interruptEnabled() and !self.triggersAdc()) return std.math.maxInt(u64);
         const rate = self.clockRate() orelse return std.math.maxInt(u64);
         const steps: u128 = self.stepsToZero();
         const timer_clocks = @as(u128, self.prescaleCounter()) + 1 + (steps - 1) * (@as(u128, self.divideDown()) + 1);
@@ -149,6 +156,7 @@ pub const CpuTimer = struct {
     pub fn reset(self: *CpuTimer, kind: mmio.ResetKind) void {
         _ = kind;
         const tcr = self.regs.get("TCR");
+        self.elapsed = 0;
         self.regs = .init;
         self.phase = 0;
         self.publishChanges(tcr);
@@ -223,6 +231,14 @@ pub const CpuTimer = struct {
         // Zero crossings within one advance are seen as one interrupt, the
         // PIE flag latching them anyway.
         if (tcr & tcr_tie != 0) if (self.interrupt) |line| line.raise();
+        if (self.adc_router) |router| router.timerPulse(self.index, self.elapsed);
+    }
+
+    /// Some ADC SOC takes its trigger from this timer: every zero crossing
+    /// counts, whether or not TIF is already set.
+    fn triggersAdc(self: *const CpuTimer) bool {
+        const router = self.adc_router orelse return false;
+        return router.wantsTimer(self.index);
     }
 
     /// Decrements until TIM next reaches 0: from 0, one reload to PRD first.

@@ -25,6 +25,12 @@
 //! model = "eeprom_24xx"            # native model or compiled-in plugin
 //! fault = "none"                   # none, absent, nack, stuck_busy
 //! params = { part = "24AA256UID", file = "eeprom.bin" }
+//!
+//! [analog]                         # voltages on the analog pins, in millivolts
+//! seed = 1                         # noise generator seed (default 0)
+//! A0 = 1650                        # constant
+//! A1 = { from_mv = 0, to_mv = 3300, period = "10ms" }   # repeating ramp
+//! B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -44,6 +50,7 @@ const device_mod = @import("../device/root.zig");
 const reset = @import("../reset.zig");
 const timebase = @import("../timebase.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
+const analog_mod = @import("../analog.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
@@ -91,6 +98,8 @@ pub const Board = struct {
     resets: []const ResetStimulus,
     /// One per I2C module of the device, in the device's order.
     i2c_buses: []i2c.Bus,
+    /// Voltages on the analog pins.
+    analog: analog_mod.Analog = .{},
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -182,6 +191,8 @@ pub const Board = struct {
         }
         self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
 
+        if (try root.subTable("analog")) |table| try self.addAnalog(table, diag);
+
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
         try root.finish();
@@ -206,6 +217,98 @@ pub const Board = struct {
         self.resets = resets;
 
         for (participant_tables) |value| try self.addParticipant(value.table, registry, diag);
+    }
+
+    /// Reads the `[analog]` section.
+    fn addAnalog(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "analog" };
+        if (try fields.integer("seed")) |seed| self.analog.seed = @bitCast(seed);
+        var entries: std.ArrayList(analog_mod.Entry) = .empty;
+        for (table.entries.items) |*entry| {
+            if (entry.used) continue;
+            entry.used = true;
+            const pin = try self.analogPin(arena, entry.key, entry.line, diag);
+            for (entries.items) |other| {
+                if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "analog.{s}: pin {s} already has a stimulus", .{ entry.key, pin });
+            }
+            const field_context = try std.fmt.allocPrint(arena, "analog.{s}", .{entry.key});
+            var parsed: analog_mod.Entry = .{ .pin = pin, .source = undefined };
+            switch (entry.value) {
+                .integer => |mv| parsed.source = .{ .constant = try millivolts(mv, entry.line, diag) },
+                .table => |sub| {
+                    const sub_fields: toml.Fields = .{ .table = sub, .diag = diag, .context = field_context };
+                    if (try sub_fields.integer("noise_mv")) |noise| {
+                        parsed.noise_uv = std.math.cast(u32, noise * 1000) orelse
+                            return diag.fail(sub.find("noise_mv").?.line, "{s}.noise_mv: out of range", .{field_context});
+                    }
+                    if (sub.find("table") != null) {
+                        parsed.source = .{ .table = try analogTable(arena, sub, field_context, diag) };
+                    } else if (sub.find("period") != null) {
+                        const period = try sub_fields.string("period") orelse unreachable;
+                        const from_mv = try sub_fields.integer("from_mv") orelse return diag.fail(sub.line, "{s}: missing 'from_mv'", .{field_context});
+                        const to_mv = try sub_fields.integer("to_mv") orelse return diag.fail(sub.line, "{s}: missing 'to_mv'", .{field_context});
+                        parsed.source = .{ .ramp = .{
+                            .from_uv = try millivolts(from_mv, sub.line, diag),
+                            .to_uv = try millivolts(to_mv, sub.line, diag),
+                            .period_ps = timebase.parseDuration(period) catch
+                                return diag.fail(sub.find("period").?.line, "{s}.period: invalid duration '{s}' (e.g. 10ms)", .{ field_context, period }),
+                        } };
+                    } else {
+                        const mv = try sub_fields.integer("mv") orelse
+                            return diag.fail(sub.line, "{s}: expected 'mv', 'period' (ramp) or 'table'", .{field_context});
+                        parsed.source = .{ .constant = try millivolts(mv, sub.line, diag) };
+                    }
+                    try sub_fields.finish();
+                },
+                else => return diag.fail(entry.line, "analog.{s}: expected millivolts or a table, got {s}", .{ entry.key, entry.value.typeName() }),
+            }
+            try entries.append(arena, parsed);
+        }
+        self.analog.entries = entries.items;
+    }
+
+    /// Pin group (or single channel) named by `key`, a channel such as `A2` of
+    /// an ADC the device has.
+    fn analogPin(self: *Board, arena: Allocator, key: []const u8, line: u32, diag: *Diagnostic) ![]const u8 {
+        const set = self.device.peripherals.adc;
+        const valid = key.len >= 2 and key.len <= 3 and std.ascii.isAlphabetic(key[0]) and
+            std.ascii.toUpper(key[0]) - 'A' < set.modules.len and
+            (std.fmt.parseInt(u8, key[1..], 10) catch 16) < 16;
+        if (!valid) return diag.fail(line, "analog.{s}: not an analog pin (ADC channel names such as A0 to A15, ADCs: {f})", .{ key, device_mod.InstanceList{ .instances = set.modules } });
+        for (set.pin_groups) |group| {
+            if (analog_mod.memberOf(group, key)) return group;
+        }
+        return std.ascii.allocUpperString(arena, key);
+    }
+
+    fn millivolts(mv: i64, line: u32, diag: *Diagnostic) !i64 {
+        if (mv < -10_000 or mv > 10_000) return diag.fail(line, "analog: {d} mV out of range", .{mv});
+        return mv * 1000;
+    }
+
+    fn analogTable(arena: Allocator, sub: *toml.Table, context: []const u8, diag: *Diagnostic) ![]const analog_mod.Point {
+        const entry = sub.get("table").?;
+        const rows = switch (entry.value) {
+            .array => |array| array.items.items,
+            else => return diag.fail(entry.line, "{s}.table: expected an array of [time, mV] pairs", .{context}),
+        };
+        const points = try arena.alloc(analog_mod.Point, rows.len);
+        for (points, rows, 0..) |*point, row, i| {
+            const pair = switch (row) {
+                .array => |array| array.items.items,
+                else => return diag.fail(entry.line, "{s}.table: expected [time, mV] pairs", .{context}),
+            };
+            if (pair.len != 2 or pair[0] != .string or pair[1] != .integer)
+                return diag.fail(entry.line, "{s}.table: expected [\"time\", mV] pairs", .{context});
+            point.* = .{
+                .time_ps = timebase.parseDuration(pair[0].string) catch
+                    return diag.fail(entry.line, "{s}.table: invalid time '{s}'", .{ context, pair[0].string }),
+                .uv = try millivolts(pair[1].integer, entry.line, diag),
+            };
+            if (i > 0 and point.time_ps < points[i - 1].time_ps) return diag.fail(entry.line, "{s}.table: times must not decrease", .{context});
+        }
+        return points;
     }
 
     fn addParticipant(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
@@ -535,6 +638,40 @@ test "rejected boards" {
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nparams = { broken = true }\n", 2, "registers: DeviceBroken");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\n" ++
         "[[participant]]\nbus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\n", 6, "address 0x50 of i2c.I2CA already taken");
+}
+
+test "analog stimuli: constant, ramp, table, noise, pin groups" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog]
+        \\seed = 5
+        \\A0 = 1000
+        \\B6 = { from_mv = 0, to_mv = 3300, period = "10ms", noise_mv = 2 }
+        \\C0 = { table = [["0s", 0], ["1ms", 1000]] }
+        \\A3 = { mv = 500 }
+    , test_registry, &diag);
+    defer board.destroy();
+    const inputs = board.analog;
+    try testing.expectEqual(5, inputs.seed);
+    try testing.expectEqual(1_000_000, inputs.microvolts(0, 0, 0));
+    // A2 and B6 are one pin on the F28004x: the stimulus given as B6 reaches ADCA's channel 2.
+    const ramp = inputs.microvolts(0, 2, 5_000_000_000);
+    try testing.expect(ramp > 1_648_000 and ramp < 1_652_000);
+    try testing.expectEqual(500_000, inputs.microvolts(0, 3, 0));
+    try testing.expectEqual(500_000, inputs.microvolts(2, 0, 500_000_000));
+    try testing.expectEqual(analog_mod.idle_uv, inputs.microvolts(1, 5, 0));
+}
+
+test "rejected analog stimuli" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n[analog]\n";
+    try expectRejected(head ++ "D0 = 1\n", 3, "analog.D0: not an analog pin (ADC channel names such as A0 to A15, ADCs: ADCA, ADCB, ADCC)");
+    try expectRejected(head ++ "A16 = 1\n", 3, "analog.A16: not an analog pin (ADC channel names such as A0 to A15, ADCs: ADCA, ADCB, ADCC)");
+    try expectRejected(head ++ "A2 = 1\nB6 = 2\n", 4, "analog.B6: pin A2/B6 already has a stimulus");
+    try expectRejected(head ++ "A0 = 'high'\n", 3, "analog.A0: expected millivolts or a table, got a string");
+    try expectRejected(head ++ "A0 = { period = '1ms', from_mv = 0 }\n", 3, "analog.A0: missing 'to_mv'");
+    try expectRejected(head ++ "A0 = { volts = 1 }\n", 3, "analog.A0: expected 'mv', 'period' (ramp) or 'table'");
+    try expectRejected(head ++ "A0 = { table = [[\"1ms\", 0], [\"0s\", 1]] }\n", 3, "analog.A0.table: times must not decrease");
 }
 
 test "reset schedule" {

@@ -21,6 +21,8 @@ const flash = @import("../flash.zig");
 const gpio = @import("../gpio.zig");
 const pie = @import("../pie.zig");
 const epwm = @import("../epwm.zig");
+const adc = @import("../adc.zig");
+const cmpss = @import("../cmpss.zig");
 const decode = @import("../decode.zig");
 
 const Address = memory.Address;
@@ -112,6 +114,10 @@ pub const PeripheralSet = struct {
     gpio: Gpio,
     /// ePWM modules, in module order (EPWM1 first).
     epwm: Epwm,
+    /// ADC modules, in module order (ADCA first).
+    adc: Adc,
+    /// Comparator subsystem; empty where not modelled.
+    cmpss: Cmpss = .{},
     flash_ctrl: Address,
     flash_ecc: Address,
     /// FLASHCTLSEM, on multi-core devices only.
@@ -125,6 +131,7 @@ pub const PeripheralSet = struct {
 
     /// Instance capacities of `Peripherals`.
     pub const max_dccs = 3;
+    pub const max_adc = adc.max_instances;
     pub const max_i2c = 2;
     pub const max_mcan = 2;
     pub const max_dcan = 2;
@@ -148,6 +155,28 @@ pub const PeripheralSet = struct {
         pins: []const epwm.PinRoute = &.{},
     };
 
+    pub const Adc = struct {
+        /// `base` is the control frame.
+        modules: []const Instance,
+        /// Result frames (ADCxRESULT), one per module.
+        result_bases: []const Address,
+        variant: adc.Variant,
+        /// Analog pins shared between ADC channels, as `/`-separated channel
+        /// names (`A2/B6`). Any other channel has a pin of its own.
+        pin_groups: []const []const u8 = &.{},
+    };
+
+    pub const Cmpss = struct {
+        /// `base` is the register frame of each module.
+        modules: []const Instance = &.{},
+        /// Pins the inputs of each module can be wired to, per module.
+        inputs: []const cmpss.Inputs = &.{},
+        /// Comparator input mux registers (tail of the analog subsystem frame).
+        mux: Address = 0,
+        /// ePWM X-BAR frame.
+        xbar: Address = 0,
+    };
+
     pub const Gpio = struct {
         /// Control frame (GPIOCTRL); the data frames follow at fixed offsets.
         base: Address,
@@ -164,6 +193,10 @@ pub const PeripheralSet = struct {
         std.debug.assert(self.mcan.len <= max_mcan);
         std.debug.assert(self.dcan.len <= max_dcan);
         std.debug.assert(self.epwm.modules.len <= epwm.max_instances);
+        std.debug.assert(self.adc.modules.len <= adc.max_instances);
+        std.debug.assert(self.adc.modules.len == self.adc.result_bases.len);
+        std.debug.assert(self.cmpss.modules.len <= cmpss.max_instances);
+        std.debug.assert(self.cmpss.modules.len == self.cmpss.inputs.len);
         pie.assertValidRoutes(self.pie_routes);
         for (self.pie_routes) |route| switch (route.source) {
             .timer0, .wake => {},
@@ -171,6 +204,7 @@ pub const PeripheralSet = struct {
             .mcan0, .mcan1 => |i| std.debug.assert(i < self.mcan.len),
             .dcan0, .dcan1 => |i| std.debug.assert(i < self.dcan.len),
             .epwm, .epwm_tz => |i| std.debug.assert(i < self.epwm.modules.len),
+            .adc => |a| std.debug.assert(a.module < self.adc.modules.len),
         };
         // Board files name buses `can.<name>` for MCAN and DCAN alike.
         inline for (.{ self.i2c, self.mcan ++ self.dcan }) |list| {
@@ -178,6 +212,16 @@ pub const PeripheralSet = struct {
         }
     }
 };
+
+/// Comparator modules named `CMPSS1`, `CMPSS2`... `stride` words apart from
+/// `base`.
+pub fn cmpssModules(comptime count: usize, base: Address, stride: Address) [count]Instance {
+    var modules: [count]Instance = undefined;
+    for (&modules, 0..) |*module, i| {
+        module.* = instance(std.fmt.comptimePrint("CMPSS{d}", .{i + 1}), base + @as(Address, @intCast(i)) * stride);
+    }
+    return modules;
+}
 
 /// ePWM modules named `EPWM1`, `EPWM2`... at `bases`.
 pub fn epwmModules(comptime bases: []const Address) [bases.len]Instance {
@@ -194,6 +238,24 @@ pub fn epwmRoutes(comptime count: usize) [count]pie.Route {
     var routes: [count]pie.Route = undefined;
     for (&routes, 0..) |*route, i| {
         route.* = .{ .source = .{ .epwm = @intCast(i) }, .group = 3, .channel = @intCast(i + 1) };
+    }
+    return routes;
+}
+
+/// PIE channels of ADCINT1 to ADCINT4 of the first `count` ADC modules (at
+/// most 3): ADCINT1 in group 1 (channel 1 to 3), ADCINT2 to ADCINT4 in group 10
+/// (channels 2 to 4 for ADCA, 6 to 8 for ADCB, 10 to 12 for ADCC).
+pub fn adcRoutes(comptime count: usize) [4 * count]pie.Route {
+    var routes: [4 * count]pie.Route = undefined;
+    for (0..count) |module| {
+        routes[4 * module] = .{ .source = .{ .adc = .{ .module = module, .int = 0 } }, .group = 1, .channel = module + 1 };
+        for (1..4) |int| {
+            routes[4 * module + int] = .{
+                .source = .{ .adc = .{ .module = module, .int = int } },
+                .group = 10,
+                .channel = 4 * module + int + 1,
+            };
+        }
     }
     return routes;
 }
@@ -322,6 +384,8 @@ test "every device's peripheral frames and Device_cal are mapped" {
         for ([_][]const Instance{ set.i2c, set.mcan, set.dcan }) |list| {
             for (list) |entry| try bases.append(testing.allocator, entry.base);
         }
+        for (set.adc.modules) |entry| try bases.append(testing.allocator, entry.base);
+        try bases.appendSlice(testing.allocator, set.adc.result_bases);
         try bases.appendSlice(testing.allocator, &.{ set.gpio.base, set.flash_ctrl, set.flash_ecc, set.variants.reset.base() });
         if (set.flash_semaphore) |sem| try bases.append(testing.allocator, sem);
         for (bases.items) |base| {

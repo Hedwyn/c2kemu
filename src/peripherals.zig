@@ -15,6 +15,9 @@ const watchdog = @import("watchdog.zig");
 const timers = @import("cpu_timers.zig");
 const pie = @import("pie.zig");
 const epwm = @import("epwm.zig");
+const adc = @import("adc.zig");
+const cmpss = @import("cmpss.zig");
+const analog = @import("analog.zig");
 const nmi = @import("nmi.zig");
 const gpio = @import("gpio.zig");
 const flash = @import("flash.zig");
@@ -57,6 +60,16 @@ pub const Peripherals = struct {
     /// ePWM modules, advanced together; `epwm_gate` holds TBCLKSYNC.
     epwm_bank: epwm.Bank = undefined,
     epwm_gate: epwm.ClockGate = undefined,
+    /// ADC modules with their frames, and what triggers them from outside.
+    adc_instances: [PeripheralSet.max_adc]adc.Adc = undefined,
+    adc_controls: [PeripheralSet.max_adc]adc.Control = undefined,
+    adc_results: [PeripheralSet.max_adc]adc.Results = undefined,
+    adc_router: adc.Router = .{},
+    /// Comparator subsystem, input mux and ePWM X-BAR.
+    cmpss_bank: cmpss.Bank = undefined,
+    cmpss_router: cmpss.Router = undefined,
+    /// Analog input stimuli (board file `[analog]`); mid-scale when empty.
+    analog_inputs: analog.Analog = .{},
     dcc_instances: [PeripheralSet.max_dccs]dcc.Dcc = undefined,
     /// Not connected to any bus until `bus` is set.
     i2c_instances: [PeripheralSet.max_i2c]i2c_controller.Controller = undefined,
@@ -100,6 +113,26 @@ pub const Peripherals = struct {
             module.tz_interrupt = pie.lineOf(&self.pie, set.pie_routes, .{ .epwm_tz = @intCast(i) });
         }
         self.epwm_gate = .{ .bank = &self.epwm_bank };
+        for (self.adcs(), 0..) |*module, i| {
+            module.* = .init(set.adc.variant, @intCast(i), &self.clocks);
+            module.analog = &self.analog_inputs;
+            for (&module.interrupts, 0..) |*line, int| {
+                line.* = pie.lineOf(&self.pie, set.pie_routes, .{ .adc = .{ .module = @intCast(i), .int = @intCast(int) } });
+            }
+            self.adc_controls[i] = .{ .adc = module };
+            self.adc_results[i] = .{ .adc = module };
+        }
+        self.adc_router = .{ .adcs = self.adcs() };
+        self.epwm_bank.adc_router = &self.adc_router;
+        self.cmpss_bank.init(&self.clocks, set.cmpss.inputs);
+        self.cmpss_bank.analog = &self.analog_inputs;
+        self.cmpss_bank.epwm = &self.epwm_bank;
+        self.cmpss_router = .{ .bank = &self.cmpss_bank };
+        if (set.cmpss.modules.len != 0) self.epwm_bank.cmpss_router = &self.cmpss_router;
+        for (&self.cpu_timers, 0..) |*timer, i| {
+            timer.index = @intCast(i);
+            timer.adc_router = &self.adc_router;
+        }
         for (self.dccs()) |*module| module.* = .{ .clocks = &self.clocks, .variant = variants.dcc };
         for (self.i2cs(), 0..) |*module, i| module.* = .{ .clocks = &self.clocks, .interrupts = .{
             pie.lineOf(&self.pie, set.pie_routes, .{ .i2c = @intCast(i) }),
@@ -133,6 +166,19 @@ pub const Peripherals = struct {
         for (set.epwm.modules, 0..) |entry, i| {
             try mem.attach(gpa, entry.base, epwm.frame_words, mmio.Device.of(epwm.Port, &self.epwm_bank.ports[i]));
         }
+        for (self.adcs(), set.adc.modules, set.adc.result_bases, 0..) |*module, entry, result_base, i| {
+            _ = module;
+            try mem.attach(gpa, entry.base, adc.controlWords(), mmio.Device.of(adc.Control, &self.adc_controls[i]));
+            try mem.attach(gpa, result_base, adc.resultWords(set.adc.variant), mmio.Device.of(adc.Results, &self.adc_results[i]));
+        }
+        // After the ePWM modules: a trip reaches an ePWM that is already advanced.
+        for (self.cmpss_bank.active(), set.cmpss.modules) |*module, entry| {
+            try mem.attach(gpa, entry.base, cmpss.frame_words, mmio.Device.of(cmpss.Cmpss, module));
+        }
+        if (set.cmpss.modules.len != 0) {
+            try mem.attach(gpa, set.cmpss.mux, cmpss.Mux.frame_words, mmio.Device.of(cmpss.Mux, &self.cmpss_bank.mux));
+            try mem.attach(gpa, set.cmpss.xbar, cmpss.Xbar.frame_words, mmio.Device.of(cmpss.Xbar, &self.cmpss_bank.xbar));
+        }
         try mem.attach(gpa, set.epwm.pclkcr0, 2, mmio.Device.of(epwm.ClockGate, &self.epwm_gate));
         try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
         try mem.attach(gpa, set.flash_ctrl, self.flash_ctrl.frameWords(), mmio.Device.of(flash.Ctrl, &self.flash_ctrl));
@@ -165,12 +211,18 @@ pub const Peripherals = struct {
         var scopes: [epwm.max_instances][]const u8 = undefined;
         for (self.set.epwm.modules, 0..) |entry, i| scopes[i] = entry.scope;
         try self.epwm_bank.connect(gpa, bus, scopes[0..self.set.epwm.modules.len]);
+        for (self.adcs(), self.set.adc.modules) |*module, entry| try module.connect(gpa, bus, entry.scope);
+        for (self.cmpss_bank.active(), self.set.cmpss.modules) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.dcans(), self.set.dcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
     }
 
     pub fn epwms(self: *Peripherals) []epwm.Pwm {
         return self.epwm_bank.pwms[0..self.set.epwm.modules.len];
+    }
+
+    pub fn adcs(self: *Peripherals) []adc.Adc {
+        return self.adc_instances[0..self.set.adc.modules.len];
     }
 
     pub fn dccs(self: *Peripherals) []dcc.Dcc {
@@ -812,6 +864,81 @@ test "epwm_soc: SOCA pulses every second period, phase shifts and dead band appe
     for (rise_a1[1..], rise_a1[0 .. rise_a1.len - 1]) |rise, previous| try t.expectEqual(2000, rise - previous);
 }
 
+test "adc_isr: ePWM-triggered ADC interrupt at the PWM cadence, offset calibration passes" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("adc_isr_elf"));
+    var mem = try memory.Memory.init(arena, test_device.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &test_device.peripherals);
+    // ADCIN0 at 2.475 V (code 3071), ADCIN1 at 0.825 V (code 1024).
+    periph.analog_inputs = .{ .entries = &.{
+        .{ .pin = "A0", .source = .{ .constant = 2_475_000 } },
+        .{ .pin = "A1", .source = .{ .constant = 825_000 } },
+    } };
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = test_device.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [64]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "GPIO12", "epwm1.SOCA" } });
+    try bus.begin(arena);
+
+    const led_signal = periph.gpio.pinSignal(12).?;
+    const soca_signal = periph.epwms()[0].signals.soca;
+    var toggles: [6]u64 = undefined;
+    var toggle_count: usize = 0;
+    var soca: [6]u64 = undefined;
+    var soca_count: usize = 0;
+    // The first GPIO12 event is Board_initLed driving the LED off.
+    var gpio_events: usize = 0;
+    while (toggle_count < toggles.len) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));
+        try t.expect(cpu.cycles < 50_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == soca_signal) {
+                if (soca_count < soca.len) soca[soca_count] = event.cycle;
+                soca_count += 1;
+            } else if (event.signal == led_signal) {
+                gpio_events += 1;
+                if (gpio_events > 1 and toggle_count < toggles.len) {
+                    toggles[toggle_count] = event.cycle;
+                    toggle_count += 1;
+                }
+            }
+        }
+    }
+    const symbol = struct {
+        fn address(file: *const elf_mod.Elf, name: []const u8) memory.Address {
+            return @intCast(file.findSymbol(name).?.value);
+        }
+    };
+    // The calibration averaged 32 conversions of ADCIN1 before the PWM started.
+    try t.expectEqual(0, try mem.read16(symbol.address(&elf, "calibration_status")));
+    try t.expectEqual(1024, try mem.read16(symbol.address(&elf, "calibration_offset")));
+    try t.expectEqual(3071, try mem.read16(symbol.address(&elf, "adc_result")));
+    try t.expect(try mem.read32(symbol.address(&elf, "adc_count")) >= toggles.len);
+    // One interrupt per PWM period (2000 cycles), at a constant delay after the SOCA edge:
+    // trigger latency, sampling, conversion and the interrupt entry.
+    for (toggles[1..], toggles[0 .. toggles.len - 1]) |toggle, previous| try t.expectEqual(2000, toggle - previous);
+    const entry_delay = toggles[0] - soca[0];
+    try t.expect(entry_delay > 0 and entry_delay < 400);
+    for (toggles, soca[0..toggles.len]) |toggle, edge| try t.expectEqual(entry_delay, toggle - edge - 0);
+}
+
 test "watchdog_isr: watchdog timeouts interrupt through PIE 1.8, no reset" {
     const t = std.testing;
     const elf_mod = @import("elf.zig");
@@ -966,4 +1093,93 @@ test "reduced set: absent modules are not attached, have no instance and no sign
     for (bus.signals.items) |signal| try t.expect(!std.mem.startsWith(u8, signal.scope, "mcan"));
     try t.expectEqual(null, periph.gpio.pinSignal(64));
     try t.expect(periph.gpio.pinSignal(63) != null);
+}
+
+test "cmpss_trip: comparator self-test terminates, an analog ramp trips ePWM1 through the X-BAR" {
+    const t = std.testing;
+    const elf_mod = @import("elf.zig");
+    const loader = @import("loader.zig");
+    const Cpu = @import("cpu.zig").Cpu;
+    const f28004x = &device.f280049;
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("cmpss_trip_f28004x_elf"));
+    var mem = try memory.Memory.init(arena, f28004x.regions);
+    var periph: Peripherals = .{};
+    try periph.attach(&mem, arena, &f28004x.peripherals);
+    // Pins of CMPSS1 to CMPSS3 (positive input HP0): A2, A4 and B2, held at
+    // 1.0, 1.5 and 2.0 V. B4, the input of CMPSS4, stays at 0 V until 60 ms,
+    // then rises to 3.3 V in 1 ms: it passes the mid-scale DAC at 60.5 ms.
+    const ms: u64 = 1_000_000_000;
+    periph.analog_inputs = .{ .entries = &.{
+        .{ .pin = "A2", .source = .{ .constant = 1_000_000 } },
+        .{ .pin = "A4", .source = .{ .constant = 1_500_000 } },
+        .{ .pin = "B2", .source = .{ .constant = 2_000_000 } },
+        .{ .pin = "B4", .source = .{ .table = &.{
+            .{ .time_ps = 0, .uv = 0 },
+            .{ .time_ps = 60 * ms, .uv = 0 },
+            .{ .time_ps = 61 * ms, .uv = 3_300_000 },
+        } } },
+    } };
+    _ = try loader.load(&mem, &elf);
+    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, f28004x.flash_entry));
+    cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = f28004x.peripherals.lpmcr;
+    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    var bus: trace.Bus = .init(&time);
+    try periph.connect(arena, &bus);
+    try cpu.connect(arena, &bus);
+    var buffer: [4096]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(arena, .{ .ring = &ring, .patterns = &.{ "epwm1.A", "cmpss4.CTRIPH" } });
+    try bus.begin(arena);
+
+    const symbol = struct {
+        fn address(file: *const elf_mod.Elf, name: []const u8) memory.Address {
+            return @intCast(file.findSymbol(name).?.value);
+        }
+    };
+    const trip_signal = periph.cmpss_bank.modules[3].trip_signals[0];
+    const output_signal = periph.epwms()[0].signals.a;
+    var last_edge: ?trace.Event = null;
+    var trip_rise: ?trace.Event = null;
+    var edges: usize = 0;
+    while (try mem.read16(symbol.address(&elf, "trip_seen")) == 0) {
+        try t.expectEqual(.none, try cpu.run(cpu.cycles + 50_000));
+        try t.expect(cpu.cycles < 30_000_000);
+        while (ring.pop()) |event| {
+            if (event.signal == trip_signal) {
+                if (event.value == 1 and trip_rise == null) trip_rise = event;
+            } else if (event.signal == output_signal) {
+                last_edge = event;
+                edges += 1;
+            }
+        }
+    }
+    // The sweeps stopped at the first code where the DAC passes the pin.
+    try t.expectEqual(0, try mem.read16(symbol.address(&elf, "selftest_status")));
+    const pins_uv = [3]i64{ 1_000_000, 1_500_000, 2_000_000 };
+    const high_base = symbol.address(&elf, "high_trip_code");
+    const low_base = symbol.address(&elf, "low_trip_code");
+    for (pins_uv, 0..) |uv, module| {
+        var first_below: u16 = 0;
+        while (@divFloor((@as(i64, first_below) + 1) * 3_300_000, 4096) < uv) first_below += 1;
+        // Highest code whose DAC voltage is below the pin, and the next one.
+        try t.expectEqual(first_below, try mem.read16(@intCast(high_base + module)));
+        try t.expectEqual(first_below + 1, try mem.read16(@intCast(low_base + module)));
+    }
+    // CTRIPH rose within a few cycles of the input crossing the DAC (60.5 ms
+    // into the run). ePWM1A toggled until then, and the one-shot trip held it
+    // low for the cycles that followed: no edge came after the trip.
+    const crossing_ps = 60 * ms + ms / 2;
+    const rise = trip_rise.?;
+    try t.expect(rise.time_ps >= crossing_ps and rise.time_ps < crossing_ps + 1_000_000);
+    try t.expect(edges > 100);
+    const edge = last_edge.?;
+    try t.expectEqual(0, edge.value);
+    try t.expect(edge.time_ps <= rise.time_ps);
 }

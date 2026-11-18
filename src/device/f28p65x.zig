@@ -39,6 +39,13 @@ pub const device: Device = .{
         .dcan = &.{instance("CANA", 0x048000)},
         // Ports A to H.
         .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D310, .sync = .select, .pins = &epwm_pins.f28p65x },
+        .adc = .{
+            .modules = &.{ instance("ADCA", 0x007400), instance("ADCB", 0x007500), instance("ADCC", 0x007600) },
+            .result_bases = &.{ 0x000A00, 0x000A80, 0x000B00 },
+            .variant = .f28p65x,
+            // Pins shared between channels, from the CMPSS input signal tables.
+            .pin_groups = &.{ "A14/B14/C14", "A15/B15/C15" },
+        },
         .gpio = .{ .base = 0x007C00, .ports = 0xFF },
         .flash_ctrl = 0x05F800,
         .flash_ecc = 0x05FB00,
@@ -46,7 +53,7 @@ pub const device: Device = .{
         .flash_semaphore = 0x05CE24,
         .lpmcr = 0x05D366,
         // C2000Ware `hw_ints.h`.
-        .pie_routes = &(base_routes ++ device_mod.epwmRoutes(16) ++ epwm_17_18_routes),
+        .pie_routes = &(base_routes ++ device_mod.epwmRoutes(16) ++ epwm_17_18_routes ++ device_mod.adcRoutes(3)),
         .variants = .{ .clocks = .f28p65x, .reset = .f28p65x, .watchdog = .f28p65x, .dcc = .f28p65x, .flash = .f28p65x },
     },
     .default_preset = "LAUNCHXL-F28P65X",

@@ -16,6 +16,8 @@ Times are emulated time in picoseconds.
 | `cpu.int_vector` | 5 | CPU vector number of the last interrupt taken (`INTR`, `TRAP` included) |
 | `cpu.int_depth` | 8 | nesting depth of interrupt service routines: +1 at each entry, -1 at each `IRET` |
 | `pie.INT1` .. `pie.INT12` | 1 | PIE group interrupt request to the CPU, until its vector fetch |
+| `adca.INT1` .. `adca.INT4`, `adcb.*`, `adcc.*` | 1 | ADCINTFLG bits of each ADC |
+| `cmpss1.CTRIPH`, `cmpss1.CTRIPL` .. `cmpss7.*` | 1 | CTRIPH and CTRIPL of each comparator module (F28004x), as selected by `CTRIPHSEL`/`CTRIPLSEL` |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |

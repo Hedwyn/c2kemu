@@ -126,6 +126,8 @@ pub const Source = union(enum) {
     epwm: u8,
     /// ePWM trip zone interrupt (EPWMx_TZINT).
     epwm_tz: u8,
+    /// ADC interrupt ADCINT1 to ADCINT4 (`int` 0 to 3) of an ADC module.
+    adc: struct { module: u8, int: u2 },
 };
 
 /// PIE channel driven by a source.

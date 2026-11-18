@@ -51,13 +51,24 @@ pub const Analog = struct {
     pub fn microvolts(self: *const Analog, adc: u8, channel: u8, time_ps: u64) i64 {
         var token: [4]u8 = undefined;
         const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return idle_uv;
-        for (self.entries) |entry| {
-            if (!memberOf(entry.pin, name)) continue;
-            var uv = evaluate(entry.source, time_ps);
-            if (entry.noise_uv != 0) uv += self.noise(entry.pin, time_ps, entry.noise_uv);
-            return uv;
+        return self.pinMicrovolts(name, time_ps);
+    }
+
+    /// Voltage on the pin that carries channel `name` (`B6`) at time `time_ps`.
+    pub fn pinMicrovolts(self: *const Analog, name: []const u8, time_ps: u64) i64 {
+        const entry = self.find(name) orelse return idle_uv;
+        var uv = evaluate(entry.source, time_ps);
+        if (entry.noise_uv != 0) uv += self.noise(entry.pin, time_ps, entry.noise_uv);
+        return uv;
+    }
+
+    /// Stimulus of the pin that carries channel `name`, null when nobody
+    /// describes it.
+    pub fn find(self: *const Analog, name: []const u8) ?*const Entry {
+        for (self.entries) |*entry| {
+            if (memberOf(entry.pin, name)) return entry;
         }
-        return idle_uv;
+        return null;
     }
 
     /// Deterministic noise: a function of the seed, the pin and the time only,
@@ -105,6 +116,39 @@ fn evaluate(source: Source, time_ps: u64) i64 {
     }
 }
 
+/// How the noise-free voltage of a stimulus evolves from a time on.
+pub const Trend = struct {
+    /// Microvolts per picosecond.
+    slope: f64,
+    /// Time up to which the slope holds, null when it holds for ever.
+    until_ps: ?u64,
+};
+
+/// Slope of `source` at `time_ps` and how long it lasts: a ramp holds its
+/// slope until it wraps, a table until the end of its segment.
+pub fn trend(source: Source, time_ps: u64) Trend {
+    switch (source) {
+        .constant => return .{ .slope = 0, .until_ps = null },
+        .ramp => |ramp| {
+            if (ramp.period_ps == 0) return .{ .slope = 0, .until_ps = null };
+            const span: f64 = @floatFromInt(ramp.to_uv - ramp.from_uv);
+            const slope = span / @as(f64, @floatFromInt(ramp.period_ps));
+            return .{ .slope = slope, .until_ps = time_ps - time_ps % ramp.period_ps + ramp.period_ps };
+        },
+        .table => |points| {
+            if (points.len == 0 or time_ps >= points[points.len - 1].time_ps) return .{ .slope = 0, .until_ps = null };
+            if (time_ps < points[0].time_ps) return .{ .slope = 0, .until_ps = points[0].time_ps };
+            for (points[1..], points[0 .. points.len - 1]) |next, previous| {
+                if (time_ps >= next.time_ps) continue;
+                const width: f64 = @floatFromInt(next.time_ps - previous.time_ps);
+                const span: f64 = @floatFromInt(next.uv - previous.uv);
+                return .{ .slope = span / width, .until_ps = next.time_ps };
+            }
+            return .{ .slope = 0, .until_ps = null };
+        },
+    }
+}
+
 const testing = std.testing;
 
 test "unconnected pins sit at mid-scale" {
@@ -141,4 +185,15 @@ test "noise is bounded and repeatable" {
         if (uv != 1_000_000) distinct = true;
     }
     try testing.expect(distinct);
+}
+
+test "trend gives the slope and its validity" {
+    const ramp: Source = .{ .ramp = .{ .from_uv = 0, .to_uv = 1000, .period_ps = 100 } };
+    const r = trend(ramp, 250);
+    try testing.expectEqual(10.0, r.slope);
+    try testing.expectEqual(300, r.until_ps.?);
+    const table: Source = .{ .table = &.{ .{ .time_ps = 100, .uv = 0 }, .{ .time_ps = 200, .uv = 1000 } } };
+    try testing.expectEqual(10.0, trend(table, 150).slope);
+    try testing.expectEqual(200, trend(table, 150).until_ps.?);
+    try testing.expectEqual(0.0, trend(table, 300).slope);
 }

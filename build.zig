@@ -94,6 +94,13 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("timer_isr_elf", .{
         .root_source_file = b.path("examples/timer_isr/timer_isr.out"),
     });
+    test_mod.addAnonymousImport("adc_isr_elf", .{
+        .root_source_file = b.path("examples/adc_isr/adc_isr.out"),
+    });
+    // F28004x build (`make -C examples/cmpss_trip DEVICE=f28004x`).
+    test_mod.addAnonymousImport("cmpss_trip_f28004x_elf", .{
+        .root_source_file = b.path("examples/cmpss_trip/f28004x/cmpss_trip.out"),
+    });
     test_mod.addAnonymousImport("epwm_soc_elf", .{
         .root_source_file = b.path("examples/epwm_soc/epwm_soc.out"),
     });
@@ -159,7 +166,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("flash_blink_slot_hex", .{
         .root_source_file = b.path("examples/flash_blink/slot/flash_blink.hex"),
     });
-    const mod_tests = b.addTest(.{ .root_module = test_mod });
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the library tests whose name contains this text") orelse &.{};
+    const mod_tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     // Builds the test executable without running it, e.g. when cross-compiling.
     const test_build_step = b.step("test-build", "Build the test executable without running it");

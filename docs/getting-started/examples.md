@@ -11,6 +11,8 @@ a starting point for your own firmware.
 | [`flash_blink`](https://github.com/Hedwyn/c2kemu/tree/master/examples/flash_blink) | Same, linked to flash as production firmware | boot from flash, RAM functions |
 | [`timer_poll`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_poll) | Blink timed by CPU Timer2 | CPU timers |
 | [`timer_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/timer_isr) | Blink from a CPU Timer0 ISR, main loop in `IDLE` (F28P65x, F28004x) | interrupts, PIE, `IDLE` |
+| [`adc_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/adc_isr) | ADC offset calibration with forced SOCs, then an ePWM-triggered conversion handled in an ADCINT1 ISR (F28P65x, F28004x) | ADC, ePWM triggers, board `[analog]` |
+| [`cmpss_trip`](https://github.com/Hedwyn/c2kemu/tree/master/examples/cmpss_trip) | Comparator self-test sweeping the DAC of CMPSS1-3, then an analog ramp tripping ePWM1 through the X-BAR and digital compare (F28004x only) | CMPSS, ePWM X-BAR, board `[analog]` |
 | [`epwm_soc`](https://github.com/Hedwyn/c2kemu/tree/master/examples/epwm_soc) | Three synchronised, phase-shifted up-down ePWMs with dead band on one, SOCA every second period (F28P65x, F28004x) | ePWM, pin routing, waveforms |
 | [`watchdog_reset`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_reset) | Lets the watchdog reset the device, counts boots in RAM | device resets, RAM kept across them |
 | [`watchdog_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/watchdog_isr) | Watchdog in interrupt mode, serviced from its ISR (F28P65x, F28004x) | watchdog interrupt |

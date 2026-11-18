@@ -9,6 +9,7 @@ const memory = @import("../memory.zig");
 const pie = @import("../pie.zig");
 const device_mod = @import("root.zig");
 const epwm_pins = @import("epwm_pins.zig");
+const cmpss = @import("../cmpss.zig");
 
 const Device = device_mod.Device;
 const r = memory.mapRegion;
@@ -43,18 +44,44 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             // Ports A, B and H (analog pins). GPIO23 is plain GPIO at mux
             // position 4 (position 0: DC-DC switch output, GPIO23_VSW).
             .epwm = .{ .modules = &epwm_modules, .pclkcr0 = 0x05D322, .sync = .chain, .pins = &epwm_pins.f28004x },
+            .adc = .{
+                .modules = &.{ instance("ADCA", 0x007400), instance("ADCB", 0x007480), instance("ADCC", 0x007500) },
+                .result_bases = &.{ 0x000B00, 0x000B20, 0x000B40 },
+                .variant = .f28004x,
+                // Pins shared between channels, from the CMPSS input signal tables.
+                .pin_groups = &.{ "A0/B15/C15", "A1/B7", "A2/B6", "A4/B8", "A10/B1/C10", "B2/C6", "B4/C8" },
+            },
+            .cmpss = .{
+                .modules = &device_mod.cmpssModules(7, 0x005C80, 0x20),
+                .inputs = &cmpss_inputs,
+                .mux = 0x05D780,
+                .xbar = 0x007A00,
+            },
             .gpio = .{ .base = 0x007C00, .ports = 0x83, .extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }} },
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,
             .flash_semaphore = null,
             .lpmcr = 0x05D376,
             // C2000Ware `hw_ints.h`.
-            .pie_routes = &(base_routes ++ device_mod.epwmRoutes(8) ++ device_mod.epwmTzRoutes(8)),
+            .pie_routes = &(base_routes ++ device_mod.epwmRoutes(8) ++ device_mod.epwmTzRoutes(8) ++ device_mod.adcRoutes(3)),
             .variants = .{ .clocks = .f28004x, .reset = .f28004x, .watchdog = .f28004x, .dcc = .f28004x, .flash = .f28004x },
         },
         .default_preset = "LAUNCHXL-F280049C",
     };
 }
+
+/// Analog pins wired to the comparator inputs (SPRS945 pin attributes): HP0 to
+/// HP4 by `CMPxHPMXSEL`/`CMPxLPMXSEL` value, HN0 and HN1 by `CMPxHNMXSEL`/
+/// `CMPxLNMXSEL`. HP2 is the PGA output and HP4 has no ADC pin.
+const cmpss_inputs = [7]cmpss.Inputs{
+    .{ .positive = .{ "A2", "C0", null, "A3", null }, .negative = .{ "A3", "C0" } },
+    .{ .positive = .{ "A4", "C1", null, "A5", null }, .negative = .{ "A5", "C1" } },
+    .{ .positive = .{ "B2", "C2", null, "B3", null }, .negative = .{ "B3", "C2" } },
+    .{ .positive = .{ "B4", "C3", null, null, null }, .negative = .{ null, "C3" } },
+    .{ .positive = .{ "A6", "C4", null, null, null }, .negative = .{ null, "C4" } },
+    .{ .positive = .{ "A8", "C5", null, "A9", null }, .negative = .{ "A9", "C5" } },
+    .{ .positive = .{ "A10", "C14", null, "B0", null }, .negative = .{ "B0", "C14" } },
+};
 
 /// ePWM1 to ePWM8, 0x100 words apart.
 const epwm_modules = device_mod.epwmModules(&.{ 0x4000, 0x4100, 0x4200, 0x4300, 0x4400, 0x4500, 0x4600, 0x4700 });

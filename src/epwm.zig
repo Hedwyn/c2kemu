@@ -31,7 +31,10 @@
 //! trip action is published as a low level.
 //!
 //! Trip inputs come from outside the module: `Bank.setTzInput` (TZ1 to TZ6)
-//! and `Bank.setTripIn` (TRIPIN1 to TRIPIN15, the digital compare inputs).
+//! and `Bank.setTripIn` (TRIPIN1 to TRIPIN15, the digital compare inputs). The
+//! SOCA and SOCB pulses go to the ADCs (`Bank.adc_router`), stamped with the
+//! time of the event. The period or zero pulse (HRPCTL.PWMSYNCSEL) goes to the
+//! comparators as EPWMSYNCPER (`Bank.cmpss_router`).
 //!
 //! Output levels go through the action qualifier, the continuous software
 //! forcing, the dead band, then the trip zone actions. A delayed edge is
@@ -53,6 +56,8 @@ const clk = @import("clocks.zig");
 const gpio = @import("gpio.zig");
 const pie = @import("pie.zig");
 const trace = @import("trace.zig");
+const adc = @import("adc.zig");
+const cmpss = @import("cmpss.zig");
 
 /// Instance capacity of a `Bank`.
 pub const max_instances = 18;
@@ -75,6 +80,7 @@ const tbctl_phsen: u32 = 0x4;
 const tbctl_prdld: u32 = 0x8;
 const tbctl_syncosel: u32 = 0x30;
 const tbctl_swfsync: u32 = 0x40;
+const hrpctl_pwmsyncsel: u32 = 0x2;
 const tbctl_hspclkdiv: u32 = 0x380;
 const tbctl_clkdiv: u32 = 0x1C00;
 const tbctl_phsdir: u32 = 0x2000;
@@ -888,6 +894,7 @@ pub const Pwm = struct {
             },
             else => {
                 self.soc_level[source - 1] = !self.soc_level[source - 1];
+                if (bank.adc_router) |router| router.epwmPulse(self.index, source == 2, t);
                 bank.publish(if (source == 1) self.signals.soca else self.signals.socb, @intFromBool(self.soc_level[source - 1]), t);
             },
         }
@@ -953,6 +960,11 @@ pub const Pwm = struct {
         self.updatePins(bank, t);
         self.runEventTrigger(bank, ev, t);
         if (self.drivesSyncOut(bank.sync_model, ev)) bank.pulseSyncOut(self.index);
+        if (bank.cmpss_router) |router| {
+            // HRPCTL.PWMSYNCSEL: 0 counter = period, 1 counter = zero.
+            const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
+            if (if (at_zero) ev.zero else ev.period) router.syncPeriod(self.index, t);
+        }
     }
 
     // CPU writes.
@@ -1083,6 +1095,10 @@ pub const Bank = struct {
     /// be muxed to.
     pins: ?*gpio.Gpio = null,
     pin_routes: []const PinRoute = &.{},
+    /// ADCs the SOCA and SOCB pulses trigger.
+    adc_router: ?*const adc.Router = null,
+    /// Comparator modules the period or zero pulse (EPWMSYNCPER) goes to.
+    cmpss_router: ?*const cmpss.Router = null,
     /// Bus cycle count at `anchor_now`: events of earlier times are stamped
     /// relative to it.
     anchor_cycle: u64 = 0,

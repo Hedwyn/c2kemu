@@ -8,6 +8,8 @@ kanban-plugin: board
 
 - [ ] [[M11.5.3 ePWM remaining features]] #M11 #later
 
+- [ ] CMPSS and X-BAR on the F28P65x (12 CMPSS, its own X-BAR layout and input mux table); Output X-BAR and CTRIPOUT sinks, input X-BAR, EPWMBLANK, PWMSYNCSELX sources, COMPLOCK, PGA as comparator input, DAC reference VDAC, hysteresis check against the LaunchPad, comparator response time (21-60 ns) #later
+- [ ] ADC: burst mode, repeaters, post-processing blocks (PPB results, limits, event interrupts ADCEVT), GPIO trigger (ADCEXTSOC), differential and 16-bit signalling, timing check against the LaunchPad (trigger latency, result delay) #later
 - [ ] [[M13.5 COFF debug information]] #M13 #later
 - [ ] Host CAN frames received while the debugger holds the CPU stopped: kernel timestamps map before the resume point, so they are delivered at once and reported late; decide drop vs deliver-without-lag #M13
 - [ ] Step with interrupts masked (debugger option, as CCS "step over interrupts") #M13 #later
@@ -88,8 +90,6 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
-- [ ] [[M11.6 ADC model]] #M11
-- [ ] [[M11.7 CMPSS and XBAR trips]] #M11
 - [ ] [[M11.9 GPIO inputs]] #M11
 - [ ] [[M11.11 Device identification registers]] #M11
 - [ ] [[M11.10 Control loop example]] #M11
@@ -118,6 +118,8 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.7 CMPSS and XBAR trips]] #M11
+- [x] [[M11.6 ADC model]] #M11
 - [x] [[M11.5 ePWM model]] #M11
 - [x] [[M11.5.2 ePWM dead band and GPIO routing]] #M11
 - [x] [[M11.5.1 ePWM trip zone and digital compare]] #M11

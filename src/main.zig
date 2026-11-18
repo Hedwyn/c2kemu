@@ -277,6 +277,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     periph.clocks.xtal_hz = emu.board.presetByName(device.default_preset).?.xtal_hz;
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
+        periph.analog_inputs = b.analog;
         for (periph.i2cs(), b.i2c_buses) |*controller, *bus| controller.bus = bus;
     }
     var bridges: std.ArrayList(*CanBridge) = .empty;
