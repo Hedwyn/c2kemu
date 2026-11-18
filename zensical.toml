@@ -24,6 +24,7 @@ nav = [
   { "Tutorials" = [
     { "LED blink, from source to waveform" = "tutorials/led-blink.md" },
     { "Talk to emulated firmware over CAN" = "tutorials/can-echo.md" },
+    { "Run a converter control loop" = "tutorials/control-loop.md" },
   ] },
   { "How-to guides" = [
     { "Control a run" = "how-to/run-control.md" },

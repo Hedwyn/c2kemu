@@ -16,6 +16,8 @@ Times are emulated time in picoseconds.
 | `cpu.int_vector` | 5 | CPU vector number of the last interrupt taken (`INTR`, `TRAP` included) |
 | `cpu.int_depth` | 8 | nesting depth of interrupt service routines: +1 at each entry, -1 at each `IRET` |
 | `pie.INT1` .. `pie.INT12` | 1 | PIE group interrupt request to the CPU, until its vector fetch |
+| `epwm1.A`, `epwm1.B` .. `epwm3.*` | 1 | ePWM output levels, before the pin mux |
+| `epwm1.INT`, `epwm1.SOCA`, `epwm1.SOCB` .. `epwm3.*` | 1 | ETFLG.INT interrupt request; start-of-conversion pulses (toggling at each pulse) |
 | `adca.INT1` .. `adca.INT4`, `adcb.*`, `adcc.*` | 1 | ADCINTFLG bits of each ADC |
 | `cmpss1.CTRIPH`, `cmpss1.CTRIPL` .. `cmpss7.*` | 1 | CTRIPH and CTRIPL of each comparator module (F28004x), as selected by `CTRIPHSEL`/`CTRIPLSEL` |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |

@@ -1,0 +1,17 @@
+# LaunchPad with a scripted plant: the current sense (A2) is at its zero level
+# (1.70 V, 50 mV of offset) during start-up, settles at 2.5 V (8 A) from 40 ms,
+# then rises past the 14 A trip level (3.1 V) at 90 ms. The interlock is
+# released (active low, pulled up). An EEPROM on I2CA keeps the settings.
+preset = "LAUNCHXL-F280049C"
+
+[analog]
+A2 = { table = [["0s", 1700], ["30ms", 1700], ["40ms", 2500], ["90ms", 2500], ["91ms", 3300]] }
+
+[gpio]
+GPIO8 = 1
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256", file = "eeprom.bin" }

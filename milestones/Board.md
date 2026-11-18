@@ -6,6 +6,8 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] Closed-loop plant: analog inputs that follow device outputs (PWM duty, DAC) through a plugin role or a board-file model, so a control loop regulates something; `control_loop` scripts the current sense open loop #later
+- [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
 - [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, plugin callback telling a GPIO input plugin the level the device drives on its pin (`on_pin`), contention between an external level and a driven pin (pad level on hardware) #later
 - [ ] FSI and SPI follow-ups: PIE interrupts (SPI `SPIINT`, FIFO levels; FSI TX/RX INT1/INT2), board-file wiring of SPI peers and FSI nodes (`Spi.peer`, `Tx.sink`, `Rx.receive` have no board-side user yet), F28P65x build of `fsi_spi_loopback`, SPI peripheral mode, FSI CRC/ping watchdog/external trigger/TDM, check on hardware the FSI TX buffer pointer after a frame (modelled: advances by the frame length), core reset values and TXCLK frame durations #later
 - [ ] [[M11.5.3 ePWM remaining features]] #M11 #later
@@ -92,8 +94,12 @@ kanban-plugin: board
 - [ ] [[M13 Debugger]] #M13
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
+- [ ] [[M7.12 ISR rate regression check]] #M7
+- [ ] [[M7.11 CMPSS and X-BAR idle cost]] #M7
+- [ ] [[M7.10 ePWM event scheduling cost]] #M7
+- [ ] [[M7.9 Selective device sync]] #M7
+- [ ] [[M7.8 Throughput guard and device-heavy bench]] #M7
 - [ ] [[M11.11 Device identification registers]] #M11
-- [ ] [[M11.10 Control loop example]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
@@ -118,6 +124,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.10 Control loop example]] #M11
 - [x] [[M11.9 GPIO inputs]] #M11
 - [x] [[M11.8 FSI and SPI controller stubs]] #M11
 - [x] [[M11.7 CMPSS and XBAR trips]] #M11
