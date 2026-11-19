@@ -222,6 +222,50 @@ pub const Peripherals = struct {
         for (self.fsiRxs(), set.fsi_rx) |*module, entry| {
             try mem.attach(gpa, entry.base, fsi.frame_words, mmio.Device.of(fsi.Rx, module));
         }
+        declareLinks(mem, set);
+    }
+
+    /// Tells `mem` which devices exchange state with others while they run,
+    /// so that it advances only those (`Memory.setLinks`). Devices left out
+    /// are advanced along with all the others.
+    fn declareLinks(mem: *memory.Memory, set: *const PeripheralSet) void {
+        var epwm_bases: [epwm.max_instances]memory.Address = undefined;
+        for (set.epwm.modules, 0..) |entry, i| epwm_bases[i] = entry.base;
+        var adc_bases: [adc.max_instances]memory.Address = undefined;
+        for (set.adc.modules, 0..) |entry, i| adc_bases[i] = entry.base;
+        var cmpss_bases: [cmpss.max_instances]memory.Address = undefined;
+        for (set.cmpss.modules, 0..) |entry, i| cmpss_bases[i] = entry.base;
+        const epwm_list = epwm_bases[0..set.epwm.modules.len];
+        const adcs_ = adc_bases[0..set.adc.modules.len];
+        const comparators = cmpss_bases[0..set.cmpss.modules.len];
+
+        // ePWM modules advance together and pulse the ADCs and comparators.
+        var epwm_links: [epwm.max_instances + adc.max_instances + cmpss.max_instances]memory.Address = undefined;
+        @memcpy(epwm_links[0..epwm_list.len], epwm_list);
+        @memcpy(epwm_links[epwm_list.len..][0..adcs_.len], adcs_);
+        @memcpy(epwm_links[epwm_list.len + adcs_.len ..][0..comparators.len], comparators);
+        const epwm_link_count = epwm_list.len + adcs_.len + comparators.len;
+        for (epwm_list) |base| mem.setLinks(base, epwm_links[0..epwm_link_count]);
+        mem.setLinks(set.epwm.pclkcr0, epwm_list);
+
+        // Comparators trip the ePWM modules and share their inputs.
+        var cmpss_links: [cmpss.max_instances + epwm.max_instances]memory.Address = undefined;
+        @memcpy(cmpss_links[0..comparators.len], comparators);
+        @memcpy(cmpss_links[comparators.len..][0..epwm_list.len], epwm_list);
+        for (comparators) |base| mem.setLinks(base, cmpss_links[0 .. comparators.len + epwm_list.len]);
+        if (comparators.len != 0) {
+            mem.setLinks(set.cmpss.mux, cmpss_links[0 .. comparators.len + epwm_list.len]);
+            mem.setLinks(set.cmpss.xbar, cmpss_links[0 .. comparators.len + epwm_list.len]);
+        }
+
+        // ADC pulses only reach the PIE, which has no time-dependent state.
+        for (set.adc.modules, set.adc.result_bases) |entry, result_base| {
+            mem.setLinks(entry.base, &.{});
+            mem.setLinks(result_base, &.{});
+        }
+        for (set.cpu_timers) |base| mem.setLinks(base, adcs_);
+        mem.setLinks(pie.base, &.{});
+        mem.setLinks(set.gpio.base, &.{});
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then

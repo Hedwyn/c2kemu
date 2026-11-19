@@ -113,13 +113,12 @@ pub fn main(init: std.process.Init) !void {
             name, emulated_s, result.instructions, wall_s, mips, emulated_s / wall_s,
         });
         if (stats) {
-            try out.print("|   | device syncs {d}, register reads {d}, writes {d}; devices ticking more or less than once per sync:", .{
-                result.stats.syncs, result.stats.reads, result.stats.writes,
+            var advances: u64 = 0;
+            for (result.device_ticks) |device| advances += device.ticks;
+            const per_sync = @as(f64, @floatFromInt(advances)) / @as(f64, @floatFromInt(@max(result.stats.syncs, 1)));
+            try out.print("|   | device syncs {d}, register reads {d}, writes {d}, device advances {d} ({d:.1} per sync) | | | | |\n", .{
+                result.stats.syncs, result.stats.reads, result.stats.writes, advances, per_sync,
             });
-            for (result.device_ticks) |device| {
-                if (device.ticks != result.stats.syncs) try out.print(" 0x{x:0>6}={d}", .{ device.start, device.ticks });
-            }
-            try out.print(" | | | | |\n", .{});
         }
         if (check) for (floors) |floor| {
             if (!std.mem.eql(u8, floor.name, name)) continue;
