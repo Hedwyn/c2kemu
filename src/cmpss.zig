@@ -42,6 +42,7 @@ const clk = @import("clocks.zig");
 const trace = @import("trace.zig");
 const analog = @import("analog.zig");
 const epwm = @import("epwm.zig");
+const memory = @import("memory.zig");
 
 /// Instance capacity of a `Bank`.
 pub const max_instances = 8;
@@ -238,7 +239,9 @@ pub const Cmpss = struct {
     /// EPWMSYNCPER of ePWM module `module` at time `t`.
     fn syncPeriod(self: *Cmpss, module: usize, t: u64) void {
         if ((self.regs.get("COMPDACCTL") & dac_rampsource) >> 1 != module) return;
-        if (self.syncper_at == never) self.syncper_at = @max(t, self.now);
+        if (self.syncper_at != never) return;
+        self.syncper_at = @max(t, self.now);
+        if (self.bank.sink) |target| target.pushed();
     }
 
     /// CTRIPH or CTRIPL level as selected by CTRIPxSEL.
@@ -747,12 +750,48 @@ pub const Router = struct {
     }
 };
 
+/// Register frame of the first module, as the device attached to memory that
+/// advances every module of the bank: the other frames are attached as owned
+/// by it (`Memory.setOwner`), so that a device sync visits the comparators
+/// once, however many there are.
+pub const Lead = struct {
+    bank: *Bank,
+    /// CPU cycles since reset the modules were advanced to.
+    synced: u64 = 0,
+
+    pub fn read(self: *Lead, offset: mmio.Offset, width: mmio.Width) u32 {
+        return self.bank.modules[0].read(offset, width);
+    }
+
+    pub fn write(self: *Lead, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        self.bank.modules[0].write(offset, value, width);
+    }
+
+    /// Modules are advanced in order, as if each were attached on its own.
+    pub fn tick(self: *Lead, cycles: u64) void {
+        self.synced += cycles;
+        for (self.bank.active()) |*module| module.advanceTo(self.synced);
+    }
+
+    pub fn cyclesUntilChange(self: *const Lead) u64 {
+        var best: u64 = never;
+        for (self.bank.modules[0..self.bank.count]) |*module| best = @min(best, module.cyclesUntilChange());
+        return best;
+    }
+
+    pub fn reset(self: *Lead, kind: mmio.ResetKind) void {
+        self.synced = 0;
+        self.bank.modules[0].reset(kind);
+    }
+};
+
 /// Every comparator module of the device, the input mux and the ePWM X-BAR.
 pub const Bank = struct {
     modules: [max_instances]Cmpss = undefined,
     count: u8 = 0,
     mux: Mux = undefined,
     xbar: Xbar = undefined,
+    lead: Lead = undefined,
     inputs: []const Inputs = &.{},
     /// Input voltages, null for mid-scale everywhere.
     analog: ?*const analog.Analog = null,
@@ -762,6 +801,9 @@ pub const Bank = struct {
     trip_levels: u8 = 0,
     /// A CTRIPH / CTRIPL level changed since the X-BAR was last evaluated.
     trips_dirty: bool = false,
+    /// Reports EPWMSYNCPER pulses to memory, which then advances the modules
+    /// in the same device sync.
+    sink: ?memory.Sink = null,
 
     pub fn init(self: *Bank, clocks: *const clk.Clocks, inputs: []const Inputs) void {
         std.debug.assert(inputs.len <= max_instances);
@@ -771,6 +813,7 @@ pub const Bank = struct {
         }
         self.mux = .{ .bank = self };
         self.xbar = .{ .bank = self };
+        self.lead = .{ .bank = self };
     }
 
     pub fn active(self: *Bank) []Cmpss {

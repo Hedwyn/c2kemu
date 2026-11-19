@@ -187,8 +187,9 @@ pub const Peripherals = struct {
             try mem.attach(gpa, result_base, adc.resultWords(set.adc.variant), mmio.Device.of(adc.Results, &self.adc_results[i]));
         }
         // After the ePWM modules: a trip reaches an ePWM that is already advanced.
-        for (self.cmpss_bank.active(), set.cmpss.modules) |*module, entry| {
-            try mem.attach(gpa, entry.base, cmpss.frame_words, mmio.Device.of(cmpss.Cmpss, module));
+        for (self.cmpss_bank.active(), set.cmpss.modules, 0..) |*module, entry, i| {
+            const frame = if (i == 0) mmio.Device.of(cmpss.Lead, &self.cmpss_bank.lead) else mmio.Device.of(cmpss.Cmpss, module);
+            try mem.attach(gpa, entry.base, cmpss.frame_words, frame);
         }
         if (set.cmpss.modules.len != 0) {
             try mem.attach(gpa, set.cmpss.mux, cmpss.Mux.frame_words, mmio.Device.of(cmpss.Mux, &self.cmpss_bank.mux));
@@ -223,6 +224,8 @@ pub const Peripherals = struct {
             try mem.attach(gpa, entry.base, fsi.frame_words, mmio.Device.of(fsi.Rx, module));
         }
         declareLinks(mem, set);
+        for (self.adcs(), set.adc.modules) |*module, entry| module.sink = mem.sink(entry.base);
+        if (set.cmpss.modules.len != 0) self.cmpss_bank.sink = mem.sink(set.cmpss.modules[0].base);
     }
 
     /// Tells `mem` which devices exchange state with others while they run,
@@ -239,21 +242,25 @@ pub const Peripherals = struct {
         const adcs_ = adc_bases[0..set.adc.modules.len];
         const comparators = cmpss_bases[0..set.cmpss.modules.len];
 
-        // ePWM modules advance together and pulse the ADCs and comparators.
-        var epwm_links: [epwm.max_instances + adc.max_instances + cmpss.max_instances]memory.Address = undefined;
-        @memcpy(epwm_links[0..epwm_list.len], epwm_list);
-        @memcpy(epwm_links[epwm_list.len..][0..adcs_.len], adcs_);
-        @memcpy(epwm_links[epwm_list.len + adcs_.len ..][0..comparators.len], comparators);
-        const epwm_link_count = epwm_list.len + adcs_.len + comparators.len;
-        for (epwm_list) |base| mem.setLinks(base, epwm_links[0..epwm_link_count]);
+        // ePWM modules advance together, through the frame of the first one
+        // (`epwm.Port.tick`), and pulse the ADCs and comparators.
+        var epwm_links: [adc.max_instances + cmpss.max_instances]memory.Address = undefined;
+        @memcpy(epwm_links[0..adcs_.len], adcs_);
+        @memcpy(epwm_links[adcs_.len..][0..comparators.len], comparators);
+        if (epwm_list.len != 0) {
+            mem.setLinks(epwm_list[0], epwm_links[0 .. adcs_.len + comparators.len]);
+            for (epwm_list[1..]) |base| mem.setOwner(base, epwm_list[0]);
+        }
         mem.setLinks(set.epwm.pclkcr0, epwm_list);
 
         // Comparators trip the ePWM modules and share their inputs.
         var cmpss_links: [cmpss.max_instances + epwm.max_instances]memory.Address = undefined;
         @memcpy(cmpss_links[0..comparators.len], comparators);
         @memcpy(cmpss_links[comparators.len..][0..epwm_list.len], epwm_list);
-        for (comparators) |base| mem.setLinks(base, cmpss_links[0 .. comparators.len + epwm_list.len]);
         if (comparators.len != 0) {
+            // Advanced together, through the frame of the first one (`cmpss.Lead`).
+            mem.setLinks(comparators[0], cmpss_links[0 .. comparators.len + epwm_list.len]);
+            for (comparators[1..]) |base| mem.setOwner(base, comparators[0]);
             mem.setLinks(set.cmpss.mux, cmpss_links[0 .. comparators.len + epwm_list.len]);
             mem.setLinks(set.cmpss.xbar, cmpss_links[0 .. comparators.len + epwm_list.len]);
         }

@@ -88,6 +88,7 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] Pacing wake-up jitter: waits of `accurate` pacing end up to ~1.3 ms late at any load (0.3 % load image too), so paced `control_loop` sends 1-7 of 497 CAN frames late by up to 1.7 ms over 5 s; look at timer slack, a busy-wait tail before the deadline, scheduling class #M8
 - [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
 - [ ] [[M13.11 Neovim integration and docs]] #M13
 - [ ] [[M13.1 DWARF sections and line table]] #M13
@@ -95,7 +96,6 @@ kanban-plugin: board
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.17 Observable-only device events]] #M11 #later
-- [ ] [[M11.16 Control loop at real time]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
@@ -107,7 +107,6 @@ kanban-plugin: board
 ## In progress
 
 - [ ] [[M11.13 Selective device sync]] #M11
-- [ ] [[M11.14 ePWM event scheduling cost]] #M11
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
 - [ ] [[M12.2 Platform wake-up layer]] #M12
 - [ ] [[M11.4 Full ISA sweep]] #M11
@@ -122,6 +121,8 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.16 Control loop at real time]] #M11
+- [x] [[M11.14 ePWM event scheduling cost]] #M11
 - [x] [[M11.15 CMPSS and X-BAR idle cost]] #M11
 - [x] [[M11.12 Throughput guard and device-heavy bench]] #M11
 - [x] [[M11.11 Device identification registers]] #M11

@@ -217,13 +217,14 @@ duty in 1/1000 (`0x01B5` is 43.7 %), byte 4 the state (1 running, 2 interlock, 3
 tripped, 4 fault), byte 5 the boot count and bytes 6-7 a frame counter. The
 second line is after the trip: 15.99 A, duty 0, state 3.
 
-!!! warning "Not real time"
+!!! note "Real time"
 
-    This firmware might runs slower than real time in the emulator. With `--can` the run
-    is paced to the wall clock, so frames reach the host late and the
-    end-of-run report lists them with the largest lag. The emulated time is
-    right: the timing in the waveforms is unaffected. See
-    [Choose a real-time profile](../how-to/real-time.md).
+    Three PWM channels at 50 kHz with an ISR per period keep the emulator busy:
+    this firmware needs a host core at about 2.5 GHz to keep up with real
+    time (1.7x real time at 4.3 GHz). On a slower host, frames sent with
+    `--can` reach the host late and the end-of-run report lists them with the
+    largest lag. The emulated time stays right: the timing in the waveforms is
+    unaffected. See [Choose a real-time profile](../how-to/real-time.md).
 
 ## What next
 

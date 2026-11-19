@@ -192,6 +192,9 @@ fn runImage(arena: Allocator, io: Io, image: Image, cycles: u64) !Result {
 
     var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, device.flash_entry));
     cpu.reset_controller = &periph.reset_controller;
+    cpu.pie = &periph.pie;
+    cpu.lpmcr = device.peripherals.lpmcr;
+    cpu.extensions = device.cpu_extensions;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
     var gpio_inputs: emu.gpio_input.Inputs = if (board) |b| b.gpioInputs() else .{};

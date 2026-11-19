@@ -46,6 +46,7 @@ const clk = @import("clocks.zig");
 const pie = @import("pie.zig");
 const trace = @import("trace.zig");
 const analog = @import("analog.zig");
+const memory = @import("memory.zig");
 
 /// Instance capacity of a `Peripherals`.
 pub const max_instances = 3;
@@ -192,6 +193,9 @@ pub const Adc = struct {
     interrupts: [int_count]?pie.Line = @splat(null),
     trace: ?*trace.Bus = null,
     int_signals: [int_count]trace.SignalId = @splat(0),
+    /// Reports triggers from other devices (ePWM, CPU timers) to memory, which
+    /// then advances the module in the same device sync.
+    sink: ?memory.Sink = null,
 
     /// Time the module has been advanced to, in CPU cycles since reset.
     now: u64 = 0,
@@ -296,6 +300,7 @@ pub const Adc = struct {
             .interrupts = self.interrupts,
             .trace = self.trace,
             .int_signals = self.int_signals,
+            .sink = self.sink,
         };
         self.publishFlags(old_flags, 0);
     }
@@ -369,6 +374,7 @@ pub const Adc = struct {
             self.ready_at[n] = t + trigger_latency;
         }
         self.refresh();
+        if (self.sink) |target| target.pushed();
     }
 
     /// ePWM `module` raised its SOCA (`b` false) or SOCB pulse at time `t`.
@@ -406,23 +412,20 @@ pub const Adc = struct {
 
     /// Earliest thing to happen: a result, an interrupt pulse or an
     /// arbitration.
+    /// At equal times, the lowest SOC number.
     fn nextEvent(self: *const Adc) Event {
         var best: Event = .{ .time = never, .kind = .arbitrate };
         if (self.pending != 0) {
             var first_ready: u64 = never;
-            for (0..soc_count) |n| {
-                if (self.pending & (@as(u16, 1) << @intCast(n)) != 0) first_ready = @min(first_ready, self.ready_at[n]);
-            }
+            var socs = self.pending;
+            while (socs != 0) : (socs &= socs - 1) first_ready = @min(first_ready, self.ready_at[@ctz(socs)]);
             best.time = @max(first_ready, self.sample_free_at);
         }
-        for (0..soc_count) |n| {
-            const bit = @as(u16, 1) << @intCast(n);
-            if (self.converting & bit != 0) {
-                const candidate: Event = .{ .time = self.done_at[n], .kind = .done, .soc = @intCast(n) };
-                if (earlier(candidate, best)) best = candidate;
-            }
-            if (self.pulse_due & bit != 0) {
-                const candidate: Event = .{ .time = self.pulse_at[n], .kind = .pulse, .soc = @intCast(n) };
+        inline for (.{ .{ "converting", "done_at", EventKind.done }, .{ "pulse_due", "pulse_at", EventKind.pulse } }) |spec| {
+            var socs = @field(self, spec[0]);
+            while (socs != 0) : (socs &= socs - 1) {
+                const n: u4 = @intCast(@ctz(socs));
+                const candidate: Event = .{ .time = @field(self, spec[1])[n], .kind = spec[2], .soc = n };
                 if (earlier(candidate, best)) best = candidate;
             }
         }

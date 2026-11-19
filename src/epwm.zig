@@ -1382,8 +1382,8 @@ pub const Port = struct {
         self.bank.pwms[self.index].write(self.bank, offset, value, width);
     }
 
-    /// Modules are advanced together: whichever port is ticked first carries
-    /// them all to the time the others then reach.
+    /// Modules are advanced together: memory ticks the port of the first
+    /// module only (`Memory.setOwner`), which carries them all.
     pub fn tick(self: *Port, cycles: u64) void {
         self.synced += cycles;
         if (self.synced > self.bank.now) self.bank.advanceTo(self.synced);

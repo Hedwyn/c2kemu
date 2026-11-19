@@ -117,6 +117,29 @@ pub const Stats = struct {
 /// Set of device indices.
 const Links = std.StaticBitSet(multi_device);
 
+/// Handle a device keeps on another device it pushes state into while it is
+/// advanced (e.g. an ePWM triggering an ADC conversion). The receiving device
+/// reports each push that changes its schedule, so that a sync advances and
+/// reschedules it along with the sender only when a push actually happened.
+pub const Sink = struct {
+    mem: *Memory,
+    index: u8,
+
+    pub fn pushed(self: Sink) void {
+        self.mem.notePush(self.index);
+    }
+};
+
+/// Ticking devices advanced and rescheduled around a register write.
+const WriteGroup = struct {
+    /// Larger groups are not cached: found again at each write.
+    const capacity = 15;
+
+    state: enum { unknown, listed, all } = .unknown,
+    len: u8 = 0,
+    indices: [capacity]u8 = undefined,
+};
+
 /// Device attached to an address range.
 pub const Mapping = struct {
     start: Address,
@@ -130,8 +153,12 @@ pub const Mapping = struct {
     due_at: u64 = std.math.maxInt(u64),
     /// Times the device was advanced (`tick` called).
     ticks: u64 = 0,
-    /// Whether the device has time-dependent state (`tick`).
+    /// Whether the device has time-dependent state (`tick`) of its own: false
+    /// for a device whose state another mapping advances (`owner`).
     ticking: bool = false,
+    /// Index of the mapping that advances this device's state, for register
+    /// frames of a module bank advanced as a whole (`Memory.setOwner`).
+    owner: ?u8 = null,
     /// Devices this one pushes state into or pulls state from while it is
     /// advanced or written (`Memory.setLinks`).
     links: Links = .empty,
@@ -140,7 +167,9 @@ pub const Mapping = struct {
     links_all: bool = true,
     /// Set while a sync is going on (`Memory.syncDevices`).
     visited: bool = false,
-    dirty: bool = false,
+    /// Devices a write to this one advances and reschedules
+    /// (`Memory.writeGroup`), found once after the link declarations.
+    write_group: WriteGroup = .{},
 
     pub fn contains(self: Mapping, addr: Address) bool {
         return addr >= self.start and addr - self.start < self.len;
@@ -270,6 +299,15 @@ pub const Memory = struct {
     last_sync_at: u64 = 0,
     /// The next sync advances every device (`requestSync`).
     full_sync: bool = false,
+    /// Set while `syncDevices` runs or a device is written: pushes into
+    /// devices (`Sink`) mark them to be advanced and rescheduled.
+    collecting_pushes: bool = false,
+    /// Devices pushed into during the current sync or write, still to be
+    /// advanced.
+    dirty: Links = .empty,
+    /// Indices of the ticking devices, in attach order.
+    ticking: [multi_device]u8 = undefined,
+    ticking_count: u8 = 0,
     /// Elapsed cycle count at which the CPU block being run must end: set by
     /// the CPU from `next_change_at` and its cycle budget, lowered to 0 as soon
     /// as a device is written or decoded code is overwritten (the instructions
@@ -424,10 +462,16 @@ pub const Memory = struct {
     }
 
     fn devicePeek(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
-        self.syncDevice(m);
+        const clock = self.clockOf(m);
+        self.syncDevice(clock);
         const value = m.device.vtable.peek(m.device.ctx, offset, width);
-        self.rescheduleDevice(m);
+        self.rescheduleDevice(clock);
         return value;
+    }
+
+    /// The mapping advancing the state of `m`: its owner, or itself.
+    fn clockOf(self: *Memory, m: *Mapping) *Mapping {
+        return if (m.owner) |owner| &self.devices.items[owner] else m;
     }
 
     /// Writes `value` at `addr` for the debugger: as a CPU write (device side
@@ -476,6 +520,8 @@ pub const Memory = struct {
 
         const index: u8 = @intCast(self.devices.items.len);
         try self.devices.append(gpa, mapping);
+        self.refreshTicking();
+        self.forgetWriteGroups();
         const first = start / page_words;
         const last = (@as(u23, start) + len - 1) / page_words;
         for (self.page_device[first .. last + 1]) |*slot| {
@@ -501,15 +547,69 @@ pub const Memory = struct {
 
     /// Declares the devices the one at `from` touches while it is advanced or
     /// written: those it pushes state into (e.g. an ePWM pulsing an ADC) and
-    /// those whose state it reads. They are advanced along with it, in the
-    /// order they were attached, so that the exchange sees them at the time
-    /// it would if every device were advanced at every sync. Devices without
-    /// a declaration are taken to touch every other device.
+    /// those whose state it reads. A sync or a write advances first those
+    /// attached before it (it sees them at the time it reaches), and those
+    /// attached after it only when they report a push (`Sink`): devices pushed
+    /// into from a device attached before them must report every push. Links
+    /// of devices without time-dependent state (register frames forwarding to
+    /// other devices) are all advanced around a write to them. Devices without
+    /// a declaration are taken to touch every other device, all advanced
+    /// along with them.
     pub fn setLinks(self: *Memory, from: Address, to: []const Address) void {
         const mapping = &self.devices.items[self.deviceIndex(from)];
         mapping.links_all = false;
         mapping.links = .empty;
         for (to) |address| mapping.links.set(self.deviceIndex(address));
+        self.forgetWriteGroups();
+    }
+
+    /// The device at `from` is a register frame of a bank whose state the
+    /// device at `owner` advances: it is never advanced or scheduled itself,
+    /// accesses to it bring the owner up to date instead. One ticking mapping
+    /// per bank keeps the per-sync bookkeeping independent of the number of
+    /// frames.
+    pub fn setOwner(self: *Memory, from: Address, owner: Address) void {
+        const index = self.deviceIndex(owner);
+        const mapping = &self.devices.items[self.deviceIndex(from)];
+        mapping.owner = @intCast(index);
+        mapping.ticking = false;
+        mapping.due_at = std.math.maxInt(u64);
+        mapping.links_all = false;
+        mapping.links = .empty;
+        mapping.links.set(index);
+        self.refreshTicking();
+        self.forgetWriteGroups();
+        self.updateNextChange();
+    }
+
+    fn forgetWriteGroups(self: *Memory) void {
+        for (self.devices.items) |*mapping| mapping.write_group = .{};
+    }
+
+    fn refreshTicking(self: *Memory) void {
+        self.ticking_count = 0;
+        for (self.devices.items, 0..) |mapping, i| {
+            if (!mapping.ticking) continue;
+            self.ticking[self.ticking_count] = @intCast(i);
+            self.ticking_count += 1;
+        }
+    }
+
+    fn tickingIndices(self: *const Memory) []const u8 {
+        return self.ticking[0..self.ticking_count];
+    }
+
+    /// Handle for devices pushing state into the device at `start`.
+    pub fn sink(self: *Memory, start: Address) Sink {
+        const index = self.deviceIndex(start);
+        return .{ .mem = self, .index = self.devices.items[index].owner orelse @intCast(index) };
+    }
+
+    /// Device `index` received state from a device being advanced or
+    /// written: it is advanced and rescheduled by the same sync or write.
+    fn notePush(self: *Memory, index: u8) void {
+        if (!self.collecting_pushes) return;
+        if (!self.devices.items[index].visited) self.dirty.set(index);
     }
 
     fn deviceIndex(self: *const Memory, start: Address) usize {
@@ -529,29 +629,46 @@ pub const Memory = struct {
         self.last_sync_at = self.elapsed;
         const full = self.full_sync;
         self.full_sync = false;
+        self.collecting_pushes = true;
         var touched: Touched = .{};
-        for (self.devices.items, 0..) |*mapping, i| {
-            if (!mapping.ticking) continue;
-            if (full or mapping.due_at <= self.elapsed) self.visit(i, previous, &touched);
+        for (self.tickingIndices()) |i| {
+            if (full or self.devices.items[i].due_at <= self.elapsed) self.visit(i, previous, &touched);
         }
-        // Devices pushed into by one advanced after them still have to catch up.
+        // Devices pushed into by one advanced after them still have to catch
+        // up, in attach order, pass after pass.
         var progressed = true;
         while (progressed) {
             progressed = false;
-            for (self.devices.items, 0..) |*mapping, i| {
-                if (mapping.dirty and !mapping.visited) {
-                    self.visit(i, previous, &touched);
-                    progressed = true;
-                }
+            var from: usize = 0;
+            while (self.nextDirty(from)) |i| {
+                from = i + 1;
+                if (self.devices.items[i].visited) continue;
+                self.visit(i, previous, &touched);
+                progressed = true;
             }
         }
+        self.collecting_pushes = false;
+        self.dirty = .empty;
         for (touched.slice()) |i| {
             const mapping = &self.devices.items[i];
             mapping.visited = false;
-            mapping.dirty = false;
             scheduleDevice(mapping, self.elapsed);
         }
         self.updateNextChange();
+    }
+
+    /// First device index at or after `from` in `dirty`.
+    fn nextDirty(self: *const Memory, from: usize) ?usize {
+        const bits = @bitSizeOf(usize);
+        var word = from / bits;
+        if (word >= self.dirty.masks.len) return null;
+        var mask = self.dirty.masks[word] & (~@as(usize, 0) << @intCast(from % bits));
+        while (true) {
+            if (mask != 0) return word * bits + @ctz(mask);
+            word += 1;
+            if (word == self.dirty.masks.len) return null;
+            mask = self.dirty.masks[word];
+        }
     }
 
     const Touched = struct {
@@ -570,34 +687,34 @@ pub const Memory = struct {
 
     /// Advances one device to `elapsed`, after the devices it touches that
     /// come before it in attach order (advanced to `elapsed` too, as they were
-    /// when it ran), and with those that come after it brought to `previous`
-    /// (where they stood when it ran), to be advanced later in the sync.
+    /// when it ran). Devices that come after it are advanced later in the
+    /// sync when it pushed state into them (`Sink`), or, for a device without
+    /// link declaration, all of them, brought to `previous` (where they stood
+    /// when it ran) first.
     fn visit(self: *Memory, index: usize, previous: u64, touched: *Touched) void {
         const mapping = &self.devices.items[index];
         if (mapping.visited) return;
         mapping.visited = true;
         touched.add(index);
         if (mapping.links_all) {
-            for (self.devices.items, 0..) |*other, j| {
-                if (j != index and other.ticking) self.visitLinked(index, j, previous, touched);
+            for (self.tickingIndices()) |j| {
+                if (j < index) {
+                    self.visit(j, previous, touched);
+                } else if (j > index) {
+                    const other = &self.devices.items[j];
+                    if (other.visited) continue;
+                    self.dirty.set(j);
+                    if (other.synced_at < previous) self.syncDeviceTo(other, previous);
+                }
             }
         } else {
             var links = mapping.links.iterator(.{});
-            while (links.next()) |j| if (self.devices.items[j].ticking) self.visitLinked(index, j, previous, touched);
+            while (links.next()) |j| {
+                if (j >= index) break;
+                if (self.devices.items[j].ticking) self.visit(j, previous, touched);
+            }
         }
         self.syncDevice(mapping);
-    }
-
-    fn visitLinked(self: *Memory, index: usize, linked: usize, previous: u64, touched: *Touched) void {
-        if (linked < index) {
-            self.visit(linked, previous, touched);
-            return;
-        }
-        const other = &self.devices.items[linked];
-        if (!other.visited) {
-            other.dirty = true;
-            if (other.synced_at < previous) self.syncDeviceTo(other, previous);
-        }
     }
 
     /// Advances one device up to `elapsed`. Devices are advanced separately:
@@ -610,7 +727,7 @@ pub const Memory = struct {
         _ = self;
         const cycles = time - mapping.synced_at;
         mapping.synced_at = time;
-        if (cycles == 0) return;
+        if (cycles == 0 or !mapping.ticking) return;
         if (mapping.device.vtable.tick) |tick| {
             mapping.ticks += 1;
             tick(mapping.device.ctx, cycles);
@@ -618,13 +735,14 @@ pub const Memory = struct {
     }
 
     fn scheduleDevice(mapping: *Mapping, now: u64) void {
+        if (!mapping.ticking) return;
         const until = mapping.device.vtable.cycles_until_change orelse return;
         mapping.due_at = now +| until(mapping.device.ctx);
     }
 
     fn updateNextChange(self: *Memory) void {
         var next: u64 = std.math.maxInt(u64);
-        for (self.devices.items) |mapping| next = @min(next, mapping.due_at);
+        for (self.tickingIndices()) |i| next = @min(next, self.devices.items[i].due_at);
         self.next_change_at = next;
     }
 
@@ -667,9 +785,10 @@ pub const Memory = struct {
         @branchHint(.cold);
         if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
         self.stats.reads += 1;
-        self.syncDevice(m);
+        const clock = self.clockOf(m);
+        self.syncDevice(clock);
         const value = m.device.read(offset, width);
-        self.rescheduleDevice(m);
+        self.rescheduleDevice(clock);
         return value;
     }
 
@@ -697,26 +816,62 @@ pub const Memory = struct {
         self.device_activity = true;
         if (self.next_change_at <= self.elapsed) self.syncDevices();
         self.last_sync_at = self.elapsed;
-        var group: Touched = .{};
-        if (!self.collectLinked(m, &group)) {
+        var scratch: Touched = .{};
+        const group = self.writeGroup(m, &scratch) orelse {
             self.syncAll();
             m.device.write(offset, value, width);
             for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
             self.updateNextChange();
             return;
-        }
-        for (group.slice()) |i| self.syncDevice(&self.devices.items[i]);
+        };
+        for (group) |i| self.syncDevice(&self.devices.items[i]);
+        self.collecting_pushes = true;
         m.device.write(offset, value, width);
-        for (group.slice()) |i| scheduleDevice(&self.devices.items[i], self.elapsed);
+        self.collecting_pushes = false;
+        for (group) |i| scheduleDevice(&self.devices.items[i], self.elapsed);
+        // Devices pushed into by the write, left behind until then.
+        var from: usize = 0;
+        while (self.nextDirty(from)) |i| {
+            from = i + 1;
+            const mapping = &self.devices.items[i];
+            self.syncDevice(mapping);
+            scheduleDevice(mapping, self.elapsed);
+        }
+        self.dirty = .empty;
         self.updateNextChange();
+    }
+
+    /// The ticking devices a write to `m` advances (`collectLinked`), cached
+    /// in the mapping when small enough, otherwise collected into `scratch`.
+    /// Null when the write must advance every device.
+    fn writeGroup(self: *Memory, m: *const Mapping, scratch: *Touched) ?[]const u8 {
+        const index = (@intFromPtr(m) - @intFromPtr(self.devices.items.ptr)) / @sizeOf(Mapping);
+        const cached = &self.devices.items[index].write_group;
+        switch (cached.state) {
+            .listed => return cached.indices[0..cached.len],
+            .all => return null,
+            .unknown => {},
+        }
+        if (!self.collectLinked(m, scratch)) {
+            cached.state = .all;
+            return null;
+        }
+        const group = scratch.slice();
+        if (group.len > WriteGroup.capacity) return group;
+        @memcpy(cached.indices[0..group.len], group);
+        cached.len = @intCast(group.len);
+        cached.state = .listed;
+        return cached.indices[0..cached.len];
     }
 
     fn syncAll(self: *Memory) void {
         for (self.devices.items) |*mapping| self.syncDevice(mapping);
     }
 
-    /// Collects the ticking devices `m` touches, directly or not, with `m`
-    /// itself. False when one of them touches every device.
+    /// Collects the ticking devices a write to `m` must advance first: `m`
+    /// itself, the devices it touches, and, transitively, those the ticking
+    /// ones among them touch that were attached before them (see `setLinks`).
+    /// False when one of them touches every device.
     fn collectLinked(self: *Memory, m: *const Mapping, group: *Touched) bool {
         var seen: Links = .empty;
         var pending: Touched = .{};
@@ -731,6 +886,7 @@ pub const Memory = struct {
             if (mapping.ticking) group.add(index);
             var links = mapping.links.iterator(.{});
             while (links.next()) |j| {
+                if (mapping.ticking and j >= index) break;
                 if (seen.isSet(j)) continue;
                 seen.set(j);
                 pending.add(j);
@@ -1030,4 +1186,124 @@ test "reset: warm keeps RAM, power-on clears it, flash kept, peripheral storage 
     mem.reset(.power_on);
     try std.testing.expectEqual(0, try mem.read16(0xB000));
     try std.testing.expectEqual(0x5678, try mem.read16(0x080000));
+}
+
+/// Test device with an event every `period` cycles, pushing into `receiver`
+/// at each one.
+const PeriodicDevice = struct {
+    now: u64 = 0,
+    period: u64 = 10,
+    receiver: ?*ReceivingDevice = null,
+    receiver_sink: ?Sink = null,
+
+    pub fn read(self: *PeriodicDevice, offset: mmio.Offset, width: mmio.Width) u32 {
+        _ = .{ offset, width };
+        return @intCast(self.now);
+    }
+
+    pub fn write(self: *PeriodicDevice, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    pub fn tick(self: *PeriodicDevice, cycles: u64) void {
+        const events = (self.now + cycles) / self.period - self.now / self.period;
+        self.now += cycles;
+        if (events == 0) return;
+        const receiver = self.receiver orelse return;
+        receiver.pending = true;
+        self.receiver_sink.?.pushed();
+    }
+
+    pub fn cyclesUntilChange(self: *const PeriodicDevice) u64 {
+        return self.period - self.now % self.period;
+    }
+};
+
+/// Test device handling the pushes of a `PeriodicDevice` at its next advance.
+const ReceivingDevice = struct {
+    pending: bool = false,
+    handled: u32 = 0,
+
+    pub fn read(self: *ReceivingDevice, offset: mmio.Offset, width: mmio.Width) u32 {
+        _ = .{ offset, width };
+        return self.handled;
+    }
+
+    pub fn write(self: *ReceivingDevice, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    pub fn tick(self: *ReceivingDevice, cycles: u64) void {
+        _ = cycles;
+        if (!self.pending) return;
+        self.pending = false;
+        self.handled += 1;
+    }
+
+    pub fn cyclesUntilChange(self: *const ReceivingDevice) u64 {
+        return if (self.pending) 1 else std.math.maxInt(u64);
+    }
+};
+
+/// Test register frame of a bank advanced through another frame.
+const OwnedFrame = struct {
+    owner: *const PeriodicDevice,
+    ticks: u32 = 0,
+
+    pub fn read(self: *OwnedFrame, offset: mmio.Offset, width: mmio.Width) u32 {
+        _ = .{ offset, width };
+        return @intCast(self.owner.now);
+    }
+
+    pub fn write(self: *OwnedFrame, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    pub fn tick(self: *OwnedFrame, cycles: u64) void {
+        _ = cycles;
+        self.ticks += 1;
+    }
+
+    pub fn cyclesUntilChange(self: *const OwnedFrame) u64 {
+        _ = self;
+        return 1;
+    }
+};
+
+test "sync: a linked device attached after the sender is advanced only when pushed into" {
+    var mem = try Memory.init(std.testing.allocator, test_device.regions);
+    defer mem.deinit(std.testing.allocator);
+    var receiver: ReceivingDevice = .{};
+    var idle: ReceivingDevice = .{};
+    var sender: PeriodicDevice = .{ .receiver = &receiver };
+    try mem.attach(std.testing.allocator, 0x05D300, 2, mmio.Device.of(PeriodicDevice, &sender));
+    try mem.attach(std.testing.allocator, 0x05D302, 2, mmio.Device.of(ReceivingDevice, &receiver));
+    try mem.attach(std.testing.allocator, 0x05D304, 2, mmio.Device.of(ReceivingDevice, &idle));
+    mem.setLinks(0x05D300, &.{ 0x05D302, 0x05D304 });
+    mem.setLinks(0x05D302, &.{});
+    mem.setLinks(0x05D304, &.{});
+    sender.receiver_sink = mem.sink(0x05D302);
+    mem.reset(.warm);
+
+    for (0..100) |_| mem.advance(1);
+    // One push per event, handled in the sync of the event.
+    try std.testing.expectEqual(10, receiver.handled);
+    try std.testing.expectEqual(10, mem.devices.items[1].ticks);
+    try std.testing.expectEqual(0, mem.devices.items[2].ticks);
+}
+
+test "sync: reading a frame owned by another device advances the owner" {
+    var mem = try Memory.init(std.testing.allocator, test_device.regions);
+    defer mem.deinit(std.testing.allocator);
+    var lead: PeriodicDevice = .{};
+    var frame: OwnedFrame = .{ .owner = &lead };
+    try mem.attach(std.testing.allocator, 0x05D300, 2, mmio.Device.of(PeriodicDevice, &lead));
+    try mem.attach(std.testing.allocator, 0x05D302, 2, mmio.Device.of(OwnedFrame, &frame));
+    mem.setOwner(0x05D302, 0x05D300);
+    mem.reset(.warm);
+
+    for (0..25) |_| mem.advance(1);
+    try std.testing.expectEqual(25, try mem.read16(0x05D302));
+    try std.testing.expectEqual(0, frame.ticks);
+    try std.testing.expectEqual(30, mem.next_change_at);
 }
