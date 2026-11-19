@@ -318,6 +318,10 @@ pub const Pwm = struct {
     /// changes (register writes, landings, phase loads, dead band delays
     /// starting); `advance` keeps it in step with the counter.
     steps_cache: ?u64 = null,
+    /// `stepsToObservable` of the current counter, kept like `steps_cache`
+    /// (and dropped when the comparators' wishes change, see
+    /// `Bank.cyclesToObservable`).
+    obs_cache: ?u64 = null,
     /// TBCLK divider from EPWMCLK (HSPCLKDIV * CLKDIV), following TBCTL.
     tb_div: u64 = 1,
 
@@ -472,15 +476,83 @@ pub const Pwm = struct {
         return best;
     }
 
+    /// Whether the events of a counter position are seen beyond the module's
+    /// registers and outputs: an interrupt or SOC (event trigger), a
+    /// synchronisation pulse on another module, or a period pulse for the
+    /// comparators. Directions are not told apart.
+    fn reachesOutside(self: *const Pwm, bank: *const Bank, position: u16) bool {
+        var ev: Events = .{ .zero = position == 0, .period = position == self.period_active };
+        for (self.compare_active, 0..) |value, k| {
+            if (value != position) continue;
+            ev.compare[k] = true;
+            ev.up[k] = true;
+            ev.down[k] = true;
+        }
+        const etsel = self.regs.get("ETSEL");
+        if (etsel & etsel_inten != 0 and eventSelected(etsel, etsel & etsel_intselcmp != 0, ev)) return true;
+        if (etsel & etsel_socaen != 0 and eventSelected(etsel >> 8, etsel & etsel_socaselcmp != 0, ev)) return true;
+        if (etsel & etsel_socben != 0 and eventSelected(etsel >> 12, etsel & etsel_socbselcmp != 0, ev)) return true;
+        if (self.drivesSyncOut(bank.sync_model, ev)) return true;
+        if (bank.cmpss_router) |router| {
+            const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
+            if ((if (at_zero) ev.zero else ev.period) and router.wantsSyncPeriod(self.index)) return true;
+        }
+        return false;
+    }
+
+    fn observableSteps(self: *Pwm, bank: *const Bank) u64 {
+        if (self.obs_cache) |cached| return cached;
+        const steps = self.stepsToObservable(bank);
+        self.obs_cache = steps;
+        return steps;
+    }
+
+    /// TBCLK steps until the counter lands on a position whose events reach
+    /// beyond the module (`reachesOutside`), `maxInt(u64)` when none does.
+    /// Pin edges, dead-band delays, action qualifier and shadow load events
+    /// in between stay inside the module, which catches up with them when it
+    /// is next advanced. Shadow loads happen at zero and period events, and
+    /// move the positions of compare, period and synchronisation events:
+    /// when one of those reaches outside, the loads are taken as reaching
+    /// outside too.
+    fn stepsToObservable(self: *const Pwm, bank: *const Bank) u64 {
+        const circ = self.circle();
+        var best: u64 = std.math.maxInt(u64);
+        var later_positions = false;
+        var zero_observed = self.reachesOutside(bank, 0);
+        const period = self.period_active;
+        for (self.compare_active) |value| {
+            if (value > period) continue;
+            if (!self.reachesOutside(bank, value)) continue;
+            later_positions = true;
+            if (self.stepsTo(circ, value)) |steps| best = @min(best, steps);
+        }
+        const period_observed = self.reachesOutside(bank, period);
+        if (later_positions or period_observed) zero_observed = true;
+        if (zero_observed) best = @min(best, self.stepsTo(circ, 0).?);
+        if (period_observed or later_positions) {
+            if (self.stepsTo(circ, period)) |steps| best = @min(best, steps);
+        }
+        return best;
+    }
+
+    /// CPU cycles until the counter has moved by `steps` TBCLK steps,
+    /// `maxInt(u64)` when it does not run.
+    fn cyclesForSteps(self: *const Pwm, rate: ?Rate, steps: u64) u64 {
+        const r = rate orelse return std.math.maxInt(u64);
+        if (steps == std.math.maxInt(u64)) return steps;
+        // One CPU cycle per TBCLK: no phase.
+        if (r.den == 1) return steps;
+        const need: u128 = @as(u128, steps) * r.den - self.phase;
+        const cycles = (need + r.num - 1) / r.num;
+        return std.math.cast(u64, cycles) orelse std.math.maxInt(u64);
+    }
+
     /// CPU cycles until the next position with events, `maxInt(u64)` when the
     /// counter is not running.
     fn cyclesToEvent(self: *Pwm, rate: ?Rate) u64 {
         const r = rate orelse return std.math.maxInt(u64);
-        // One CPU cycle per TBCLK: no phase.
-        if (r.den == 1) return self.stepsToEvent();
-        const need: u128 = @as(u128, self.stepsToEvent()) * r.den - self.phase;
-        const cycles = (need + r.num - 1) / r.num;
-        return std.math.cast(u64, cycles) orelse std.math.maxInt(u64);
+        return self.cyclesForSteps(r, self.stepsToEvent());
     }
 
     /// Moves the counter by `cycles` CPU cycles: no more than the steps to
@@ -496,6 +568,9 @@ pub const Pwm = struct {
         if (steps == 0) return;
         if (self.steps_cache) |cached| {
             self.steps_cache = if (steps < cached) cached - steps else null;
+        }
+        if (self.obs_cache) |cached| {
+            self.obs_cache = if (steps < cached) cached - steps else null;
         }
         for (&self.db) |*block| {
             if (block.pending) |remaining| block.pending = remaining -| steps;
@@ -555,6 +630,7 @@ pub const Pwm = struct {
     /// as at a zero event, so that the first period uses them.
     fn startLoad(self: *Pwm) void {
         self.steps_cache = null;
+        self.obs_cache = null;
         if (self.counter != 0) return;
         if (self.regs.get("TBCTL") & tbctl_prdld == 0) self.period_active = @intCast(self.regs.get("TBPRD"));
         self.loadShadows(.{ .zero = true, .period = self.period_active == 0 });
@@ -648,6 +724,7 @@ pub const Pwm = struct {
     /// change.
     fn updatePins(self: *Pwm, bank: *Bank, t: u64) void {
         self.steps_cache = null;
+        self.obs_cache = null;
         for (0..2) |channel| {
             const force: u2 = @truncate(self.force_active >> @intCast(2 * channel));
             self.shaped[channel] = switch (force) {
@@ -962,6 +1039,7 @@ pub const Pwm = struct {
     /// in up-down mode.
     fn loadPhase(self: *Pwm) void {
         self.steps_cache = null;
+        self.obs_cache = null;
         const tbctl = self.regs.get("TBCTL");
         self.counter = @intCast(self.regs.get("TBPHS"));
         self.dir = switch (self.mode()) {
@@ -975,6 +1053,7 @@ pub const Pwm = struct {
     /// Processes the events of the instant `t` the counter has just landed on.
     fn landing(self: *Pwm, bank: *Bank, t: u64) void {
         self.steps_cache = null;
+        self.obs_cache = null;
         var ev: Events = .{ .zero = self.counter == 0 };
         if (ev.zero and self.regs.get("TBCTL") & tbctl_prdld == 0) self.period_active = @intCast(self.regs.get("TBPRD"));
         ev.period = self.counter == self.period_active;
@@ -1003,6 +1082,7 @@ pub const Pwm = struct {
 
     fn write(self: *Pwm, bank: *Bank, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         self.steps_cache = null;
+        self.obs_cache = null;
         // Register lookups by name in the switch below walk the whole table.
         @setEvalBranchQuota(100_000);
         if (width == .w32) {
@@ -1137,6 +1217,12 @@ pub const Bank = struct {
     /// relative to it.
     anchor_cycle: u64 = 0,
     anchor_now: u64 = 0,
+    /// `outputsTraced`, once the trace selection is known.
+    traced: bool = false,
+    traced_known: bool = false,
+    /// Modules whose period pulse a comparator takes, as of the last
+    /// `cyclesToObservable`.
+    cmpss_wants: u32 = 0,
 
     pub fn init(clocks: *const clk.Clocks, sync_model: SyncModel, count: u8) Bank {
         std.debug.assert(count <= max_instances);
@@ -1166,6 +1252,7 @@ pub const Bank = struct {
             };
         }
         self.trace = bus;
+        self.traced_known = false;
     }
 
     /// Routes the outputs to the pins of `pins` listed in `routes`.
@@ -1214,6 +1301,49 @@ pub const Bank = struct {
         const epwm_div: u64 = if (self.clocks.regs.get("PERCLKDIVSEL") & 3 != 0) 2 else 1;
         const den = epwm_div * pwm.tb_div;
         return .{ .num = @min(self.clocks.sysclkDivider(), den), .den = den };
+    }
+
+    /// Whether anything records the outputs of the modules: trace subscribers
+    /// receiving their signals or the pins they are routed to. Edges are then
+    /// reported in the order they happen, which catching up later would
+    /// change.
+    fn outputsTraced(self: *Bank) bool {
+        const bus = self.trace orelse return false;
+        if (!bus.started) return true;
+        if (self.traced_known) return self.traced;
+        var traced = false;
+        for (self.pwms[0..self.count]) |pwm| {
+            for ([_]trace.SignalId{ pwm.signals.a, pwm.signals.b, pwm.signals.int, pwm.signals.soca, pwm.signals.socb }) |id| {
+                if (bus.isSelected(id)) traced = true;
+            }
+        }
+        if (self.pins) |pins| {
+            for (self.pin_routes) |route| {
+                if (pins.pinSignal(route.pin)) |id| if (bus.isSelected(id)) {
+                    traced = true;
+                };
+            }
+        }
+        self.traced = traced;
+        self.traced_known = true;
+        return traced;
+    }
+
+    /// CPU cycles until a module next has something to do that reaches
+    /// beyond the bank (`Pwm.reachesOutside`), `maxInt(u64)` when none does.
+    fn cyclesToObservable(self: *Bank) u64 {
+        if (self.outputsTraced()) return self.cyclesToEvent();
+        const wants: u32 = if (self.cmpss_router) |router| router.wantedModules() else 0;
+        if (wants != self.cmpss_wants) {
+            self.cmpss_wants = wants;
+            for (self.pwms[0..self.count]) |*pwm| pwm.obs_cache = null;
+        }
+        var best: u64 = std.math.maxInt(u64);
+        for (self.pwms[0..self.count]) |*pwm| {
+            const tbclk = self.rate(pwm) orelse continue;
+            best = @min(best, pwm.cyclesForSteps(tbclk, pwm.observableSteps(self)));
+        }
+        return best;
     }
 
     /// CPU cycles until a module next has something to do, `maxInt(u64)` when
@@ -1391,6 +1521,14 @@ pub const Port = struct {
 
     pub fn cyclesUntilChange(self: *const Port) u64 {
         const until = self.bank.cyclesToEvent();
+        if (until == std.math.maxInt(u64)) return until;
+        return self.bank.now + until - self.synced;
+    }
+
+    /// Cycles until the next change reaching beyond the modules (see
+    /// `Pwm.reachesOutside`): the memory leaves the bank behind until then.
+    pub fn cyclesUntilObservable(self: *const Port) u64 {
+        const until = @constCast(self.bank).cyclesToObservable();
         if (until == std.math.maxInt(u64)) return until;
         return self.bank.now + until - self.synced;
     }
@@ -1886,4 +2024,33 @@ test "output A reaches GPIO0 at the cycle of its edges once the pin is muxed to 
     try testing.expectEqual([2]u64{ 20, 1 }, edges[2]);
     try testing.expectEqual([2]u64{ 23, 0 }, edges[3]);
     try testing.expectEqual(0, f.pins.read(gpio.data_read_offset, .w32));
+}
+
+test "observable events: edges and dead band delays stay inside, interrupts and SOCs reach outside" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    // Nothing records the outputs.
+    f.bank.trace = null;
+    f.poke(0, "TBPRD", 1000);
+    f.poke(0, "CMPCTL", cmpctl_shdwamode | cmpctl_shdwbmode);
+    f.poke(0, "CMPA", 500);
+    f.poke(0, "AQCTLA", 0x2 | 0x1 << 4 | 0x2 << 2); // ZRO: set, CAU: clear, PRD: set
+    f.poke(0, "TBCTL", 0);
+    // Edges at the compare match and the period: no observer.
+    try testing.expectEqual(500, f.port(0).cyclesUntilChange());
+    try testing.expectEqual(std.math.maxInt(u64), f.port(0).cyclesUntilObservable());
+    // An interrupt at the period.
+    f.poke(0, "ETSEL", etsel_inten | 2);
+    f.poke(0, "ETPS", 1);
+    try testing.expectEqual(1000, f.port(0).cyclesUntilObservable());
+    // On the compare, the zero and period events that load shadows count too.
+    f.poke(0, "ETSEL", etsel_inten | 4);
+    try testing.expectEqual(500, f.port(0).cyclesUntilObservable());
+    f.run(500);
+    try testing.expectEqual(500, f.port(0).cyclesUntilObservable());
+    // Edges are in the trace again once something records them.
+    f.bank.trace = &f.bus;
+    f.poke(0, "ETSEL", 0);
+    try testing.expectEqual(f.port(0).cyclesUntilChange(), f.port(0).cyclesUntilObservable());
 }

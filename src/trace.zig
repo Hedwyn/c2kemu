@@ -147,6 +147,14 @@ pub const Bus = struct {
         }
     }
 
+    /// Whether any subscriber receives signal `id`. Always true before `begin`,
+    /// when the selection is not known yet.
+    pub fn isSelected(self: *const Bus, id: SignalId) bool {
+        if (!self.started) return true;
+        for (self.entries.items) |entry| if (entry.selected.isSet(id)) return true;
+        return false;
+    }
+
     /// First drain error, in subscription order.
     pub fn firstError(self: *const Bus) ?anyerror {
         for (self.entries.items) |entry| if (entry.err) |e| return e;

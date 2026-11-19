@@ -289,6 +289,41 @@ pub const Adc = struct {
         return @max(at, self.now + 1) - self.now;
     }
 
+    /// Cycles until the next change reaching beyond the module: an interrupt
+    /// pulse that some ADCINT selects (flag, PIE request, SOCs it triggers).
+    /// Arbitrations, results and the other pulses only change registers the
+    /// CPU reads through the module, which then catches up. For SOCs still to
+    /// be arbitrated, a lower bound of their pulse: the arbitration, then
+    /// the shortest acquisition.
+    pub fn cyclesUntilObservable(self: *const Adc) u64 {
+        if (!self.pulsesObserved()) return never;
+        var at: u64 = never;
+        var socs = self.pulse_due;
+        while (socs != 0) : (socs &= socs - 1) at = @min(at, self.pulse_at[@ctz(socs)]);
+        if (self.pending != 0) {
+            var first_ready: u64 = never;
+            var shortest: u64 = never;
+            socs = self.pending;
+            while (socs != 0) : (socs &= socs - 1) {
+                const n = @ctz(socs);
+                first_ready = @min(first_ready, self.ready_at[n]);
+                shortest = @min(shortest, self.acquisitionCycles(n));
+            }
+            at = @min(at, @max(first_ready, self.sample_free_at) +| shortest);
+        }
+        if (at == never) return never;
+        return @max(at, self.now + 1) - self.now;
+    }
+
+    /// Whether some ADCINT is enabled.
+    fn pulsesObserved(self: *const Adc) bool {
+        inline for (.{ "INTSEL1N2", "INTSEL3N4" }) |name| {
+            const value = self.regs.get(name);
+            if ((value | value >> 8) & intsel_enable != 0) return true;
+        }
+        return false;
+    }
+
     pub fn reset(self: *Adc, kind: mmio.ResetKind) void {
         _ = kind;
         const old_flags = self.int_flags;
@@ -381,14 +416,29 @@ pub const Adc = struct {
     pub fn epwmPulse(self: *Adc, module: u8, b: bool, t: u64) void {
         const code = epwmTrigsel(module, b);
         for (0..soc_count) |n| {
-            if (self.trigsel(n) == code) self.trigger(@intCast(n), t);
+            if (self.trigsel(n) != code) continue;
+            self.catchUpBefore(t);
+            self.trigger(@intCast(n), t);
         }
+    }
+
+    /// The module was left behind with changes of its own due
+    /// (`cyclesUntilObservable`): those before time `t` happen before a
+    /// trigger at `t` is registered (a SOC arbitrated by then is not pending
+    /// any more).
+    fn catchUpBefore(self: *Adc, t: u64) void {
+        const target = self.sink orelse return;
+        if (self.now >= t) return;
+        self.horizon = target.elapsed();
+        self.processBefore(t);
     }
 
     /// CPU timer `timer` (0 to 2) interrupted at time `t`.
     pub fn timerPulse(self: *Adc, timer: u2, t: u64) void {
         for (0..soc_count) |n| {
-            if (self.trigsel(n) == @as(u32, timer) + 1) self.trigger(@intCast(n), t);
+            if (self.trigsel(n) != @as(u32, timer) + 1) continue;
+            self.catchUpBefore(t);
+            self.trigger(@intCast(n), t);
         }
     }
 
@@ -434,17 +484,22 @@ pub const Adc = struct {
 
     fn advanceTo(self: *Adc, target: u64) void {
         self.horizon = target;
+        self.processBefore(target +| 1);
+        self.now = @max(self.now, target);
+        self.refresh();
+    }
+
+    /// Processes the events at times before `bound`, in order.
+    fn processBefore(self: *Adc, bound: u64) void {
         while (true) {
             const event = self.nextEvent();
-            if (event.time > target) break;
+            if (event.time >= bound) break;
             switch (event.kind) {
                 .arbitrate => self.arbitrate(event.time),
                 .pulse => self.firePulse(event.soc, event.time),
                 .done => self.finish(event.soc, event.time),
             }
         }
-        self.now = @max(self.now, target);
-        self.refresh();
     }
 
     /// Grants the sample-and-hold unit at time `t` to the pending SOC that has
@@ -608,6 +663,10 @@ pub const Control = struct {
 
     pub fn cyclesUntilChange(self: *const Control) u64 {
         return self.adc.cyclesUntilChange();
+    }
+
+    pub fn cyclesUntilObservable(self: *const Control) u64 {
+        return self.adc.cyclesUntilObservable();
     }
 
     pub fn reset(self: *Control, kind: mmio.ResetKind) void {
@@ -917,4 +976,25 @@ test "16-bit mode (F28P65x): longer conversion, 16-bit range" {
     try testing.expectEqual(0, f.adc.results[0]);
     f.adc.tick(1);
     try testing.expectEqual(32768, f.adc.results[0]);
+}
+
+test "observable events: only interrupt pulses, a SOC not arbitrated yet bounded by its shortest pulse" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    f.poke("CTL1", ctl1_adcpwdnz);
+    f.poke("CTL2", 2);
+    f.setSoc(0, 0, 14, 0);
+    f.poke("SOCFRC1", 1);
+    // No ADCINT selected: arbitration and result stay inside the module.
+    try testing.expectEqual(trigger_latency, f.adc.cyclesUntilChange());
+    try testing.expectEqual(never, f.adc.cyclesUntilObservable());
+    f.poke("INTSEL1N2", intsel_enable);
+    try testing.expectEqual(trigger_latency + 15, f.adc.cyclesUntilObservable());
+    f.adc.tick(trigger_latency);
+    // Pulse when the conversion starts, then the result.
+    try testing.expectEqual(15, f.adc.cyclesUntilObservable());
+    try testing.expectEqual(15, f.adc.cyclesUntilChange());
+    f.adc.tick(15);
+    try testing.expectEqual(never, f.adc.cyclesUntilObservable());
+    try testing.expectEqual(21, f.adc.cyclesUntilChange());
 }

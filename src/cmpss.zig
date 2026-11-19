@@ -176,6 +176,7 @@ pub const Cmpss = struct {
     pub fn write(self: *Cmpss, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         const before_ctl = self.regs.get("COMPDACCTL");
         self.regs.write(offset, value, width);
+        defer self.bank.refreshRampSources();
         const t = self.now;
         self.horizon = t;
         self.maskRegisters();
@@ -225,6 +226,7 @@ pub const Cmpss = struct {
         _ = kind;
         self.* = .{ .index = self.index, .clocks = self.clocks, .bank = self.bank, .trace = self.trace, .trip_signals = self.trip_signals };
         self.publishTrips(.{ false, false });
+        self.bank.refreshRampSources();
         self.bank.updateTrips();
     }
 
@@ -748,6 +750,16 @@ pub const Router = struct {
     pub fn syncPeriod(self: *const Router, module: usize, t: u64) void {
         for (self.bank.modules[0..self.bank.count]) |*cmpss| cmpss.syncPeriod(module, t);
     }
+
+    /// Whether a comparator takes the period pulse of ePWM `module`.
+    pub fn wantsSyncPeriod(self: *const Router, module: usize) bool {
+        return self.bank.ramp_sources >> @intCast(module) & 1 != 0;
+    }
+
+    /// `wantsSyncPeriod` of every module, a bit each.
+    pub fn wantedModules(self: *const Router) u32 {
+        return self.bank.ramp_sources;
+    }
 };
 
 /// Register frame of the first module, as the device attached to memory that
@@ -801,9 +813,21 @@ pub const Bank = struct {
     trip_levels: u8 = 0,
     /// A CTRIPH / CTRIPL level changed since the X-BAR was last evaluated.
     trips_dirty: bool = false,
+    /// ePWM modules (bit per module) whose period pulse a comparator takes.
+    ramp_sources: u32 = 0,
     /// Reports EPWMSYNCPER pulses to memory, which then advances the modules
     /// in the same device sync.
     sink: ?memory.Sink = null,
+
+    /// Finds out again which ePWM modules a comparator takes the period
+    /// pulse of (`ramp_sources`).
+    fn refreshRampSources(self: *Bank) void {
+        var mask: u32 = 0;
+        for (self.modules[0..self.count]) |*cmpss| {
+            mask |= @as(u32, 1) << @intCast((cmpss.regs.get("COMPDACCTL") & dac_rampsource) >> 1);
+        }
+        self.ramp_sources = mask;
+    }
 
     pub fn init(self: *Bank, clocks: *const clk.Clocks, inputs: []const Inputs) void {
         std.debug.assert(inputs.len <= max_instances);
@@ -814,6 +838,7 @@ pub const Bank = struct {
         self.mux = .{ .bank = self };
         self.xbar = .{ .bank = self };
         self.lead = .{ .bank = self };
+        self.refreshRampSources();
     }
 
     pub fn active(self: *Bank) []Cmpss {

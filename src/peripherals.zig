@@ -269,10 +269,19 @@ pub const Peripherals = struct {
         for (set.adc.modules, set.adc.result_bases) |entry, result_base| {
             mem.setLinks(entry.base, &.{});
             mem.setLinks(result_base, &.{});
+            // Results latch while the module is left behind (`adc.Adc.cyclesUntilObservable`).
+            mem.setSources(result_base, &.{entry.base}, .{});
         }
         for (set.cpu_timers) |base| mem.setLinks(base, adcs_);
         mem.setLinks(pie.base, &.{});
+        // Pins show the ePWM outputs, which are only brought up to date when
+        // an event reaches beyond the modules (`epwm.Port.cyclesUntilObservable`).
+        // Reading a pin, or changing what drives it (mux, direction), needs
+        // them up to date; the data registers only set the latches.
         mem.setLinks(set.gpio.base, &.{});
+        if (epwm_list.len != 0) {
+            mem.setSources(set.gpio.base, epwm_list[0..1], .{ .read_from = gpio.data_offset, .write_below = gpio.data_offset });
+        }
     }
 
     /// Registers the signals of every device on `bus`: GPIO pins first, then

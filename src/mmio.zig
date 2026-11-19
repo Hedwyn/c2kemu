@@ -64,6 +64,13 @@ pub const Device = struct {
         /// CPU cycles until the device state next changes on its own,
         /// `maxInt(u64)` when it never does. Set along with `tick`.
         cycles_until_change: ?*const fn (ctx: *anyopaque) u64,
+        /// CPU cycles until the next change the CPU can observe or that
+        /// reaches another device: interrupt requests, reset or NMI requests,
+        /// pushes into other devices (`memory.Sink`) and trace edges stamped
+        /// at the time they are reported. Changes before then stay inside the
+        /// device and are caught up when it is next accessed or advanced.
+        /// Null stands for `cycles_until_change`; never later than it.
+        cycles_until_observable: ?*const fn (ctx: *anyopaque) u64 = null,
         /// Reads at `offset` without advancing the device first, or returns
         /// null when the read must see the device advanced (then made through
         /// `read`). Registers only changing at the times reported by
@@ -83,7 +90,7 @@ pub const Device = struct {
 
     /// Wraps `ptr`, whose type provides `read` and `write` with the `VTable`
     /// signatures (minus the context), optionally `tick` along with
-    /// `cyclesUntilChange` and `readNeedsSync` (`fn (Offset) bool`), `reset`, and
+    /// `cyclesUntilChange`, `cyclesUntilObservable` and `readNeedsSync` (`fn (Offset) bool`), `reset`, and
     /// `peek` (`read`'s signature, on `*const T`), all public. Without
     /// `readNeedsSync`, every read of a device with `tick` sees it advanced;
     /// devices without `tick` never need it. Devices whose reads have side
@@ -123,6 +130,11 @@ pub const Device = struct {
                 return self.cyclesUntilChange();
             }
 
+            fn cyclesUntilObservableFn(ctx: *anyopaque) u64 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.cyclesUntilObservable();
+            }
+
             fn resetFn(ctx: *anyopaque, kind: ResetKind) void {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 self.reset(kind);
@@ -133,6 +145,7 @@ pub const Device = struct {
                 .write = writeFn,
                 .tick = if (@hasDecl(T, "tick")) tickFn else null,
                 .cycles_until_change = if (@hasDecl(T, "tick")) cyclesUntilChangeFn else null,
+                .cycles_until_observable = if (@hasDecl(T, "cyclesUntilObservable")) cyclesUntilObservableFn else null,
                 .read_unsynced = readUnsyncedFn,
                 .peek = peekFn,
                 .reset = if (@hasDecl(T, "reset")) resetFn else null,

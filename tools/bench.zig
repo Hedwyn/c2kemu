@@ -119,6 +119,10 @@ pub fn main(init: std.process.Init) !void {
             try out.print("|   | device syncs {d}, register reads {d}, writes {d}, device advances {d} ({d:.1} per sync) | | | | |\n", .{
                 result.stats.syncs, result.stats.reads, result.stats.writes, advances, per_sync,
             });
+            for (result.device_ticks) |device| {
+                if (device.ticks == 0) continue;
+                try out.print("|   | device 0x{X:0>6}: {d} advances | | | | |\n", .{ device.start, device.ticks });
+            }
         }
         if (check) for (floors) |floor| {
             if (!std.mem.eql(u8, floor.name, name)) continue;

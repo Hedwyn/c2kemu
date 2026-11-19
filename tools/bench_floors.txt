@@ -9,6 +9,6 @@ rts_math mips 130
 watchdog_reset mips 140
 mcan_echo mips 130
 tick_poll mips 170
-control_loop real_time 0.8
+control_loop real_time 1.0
 epwm_soc real_time 1.9
 adc_isr real_time 5

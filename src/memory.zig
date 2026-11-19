@@ -128,6 +128,20 @@ pub const Sink = struct {
     pub fn pushed(self: Sink) void {
         self.mem.notePush(self.index);
     }
+
+    /// CPU cycles accounted for so far: the time the device pushed into is
+    /// being advanced to.
+    pub fn elapsed(self: Sink) u64 {
+        return self.mem.elapsed;
+    }
+};
+
+/// Registers of a device whose accesses depend on the state of its sources
+/// (`Memory.setSources`), as word offsets: reads at or after `read_from`,
+/// writes before `write_below`.
+pub const SourceRanges = struct {
+    read_from: mmio.Offset = 0,
+    write_below: mmio.Offset = 0,
 };
 
 /// Ticking devices advanced and rescheduled around a register write.
@@ -148,9 +162,29 @@ pub const Mapping = struct {
     device: mmio.Device,
     /// `Memory.elapsed` when the device was last advanced.
     synced_at: u64 = 0,
-    /// `Memory.elapsed` at the device's next state change, `maxInt(u64)` when
-    /// none is expected.
+    /// `Memory.elapsed` at the device's next state change that the CPU can
+    /// observe or that reaches another device (`VTable.cycles_until_observable`),
+    /// `maxInt(u64)` when none is expected: when the device must be advanced.
     due_at: u64 = std.math.maxInt(u64),
+    /// `Memory.elapsed` at the device's next state change of any kind, never
+    /// later than `due_at`. Changes between the two stay inside the device:
+    /// it is left behind until `due_at`, or until an access needs it up to
+    /// date.
+    internal_due_at: u64 = std.math.maxInt(u64),
+    /// Devices that push state into this one while they are advanced
+    /// (`Memory.setSources`): accesses to this device first bring those that
+    /// were left behind up to date.
+    sources: Links = .empty,
+    has_sources: bool = false,
+    /// Reads go through the slow path: the device has an owner, sources, or
+    /// defers its internal changes (`VTable.cycles_until_observable`), so
+    /// that it may have been left behind with changes due.
+    coupled: bool = false,
+    /// Accesses that catch the sources up: reads at or after
+    /// `sources_read_from`, writes before `sources_write_below` (word
+    /// offsets in the device).
+    sources_read_from: mmio.Offset = 0,
+    sources_write_below: mmio.Offset = 0,
     /// Times the device was advanced (`tick` called).
     ticks: u64 = 0,
     /// Whether the device has time-dependent state (`tick`) of its own: false
@@ -253,6 +287,12 @@ const WatchedDevice = struct {
         return f(self.inner.ctx);
     }
 
+    fn cyclesUntilObservable(ctx: *anyopaque) u64 {
+        const self = of(ctx);
+        const f = self.inner.vtable.cycles_until_observable orelse return cyclesUntilChange(ctx);
+        return f(self.inner.ctx);
+    }
+
     fn reset(ctx: *anyopaque, kind: mmio.ResetKind) void {
         const self = of(ctx);
         if (self.inner.vtable.reset) |f| f(self.inner.ctx, kind);
@@ -263,6 +303,7 @@ const WatchedDevice = struct {
         .write = write,
         .tick = tick,
         .cycles_until_change = cyclesUntilChange,
+        .cycles_until_observable = cyclesUntilObservable,
         .read_unsynced = readUnsynced,
         .peek = peek,
         .reset = reset,
@@ -463,6 +504,7 @@ pub const Memory = struct {
 
     fn devicePeek(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         const clock = self.clockOf(m);
+        if (m.has_sources and offset >= m.sources_read_from) self.catchUpSources(m);
         self.syncDevice(clock);
         const value = m.device.vtable.peek(m.device.ctx, offset, width);
         self.rescheduleDevice(clock);
@@ -521,6 +563,7 @@ pub const Memory = struct {
         const index: u8 = @intCast(self.devices.items.len);
         try self.devices.append(gpa, mapping);
         self.refreshTicking();
+        self.refreshCoupling();
         self.forgetWriteGroups();
         const first = start / page_words;
         const last = (@as(u23, start) + len - 1) / page_words;
@@ -563,6 +606,23 @@ pub const Memory = struct {
         self.forgetWriteGroups();
     }
 
+    /// Declares the devices pushing state into the one at `to` (e.g. the ePWM
+    /// outputs a GPIO pin shows): its accesses first catch up those left
+    /// behind with changes that stay inside them (`Mapping.internal_due_at`),
+    /// for the registers `ranges` tells.
+    pub fn setSources(self: *Memory, to: Address, from: []const Address, ranges: SourceRanges) void {
+        const mapping = &self.devices.items[self.deviceIndex(to)];
+        mapping.sources_read_from = ranges.read_from;
+        mapping.sources_write_below = ranges.write_below;
+        mapping.sources = .empty;
+        for (from) |address| {
+            const index = self.deviceIndex(address);
+            mapping.sources.set(self.devices.items[index].owner orelse index);
+        }
+        mapping.has_sources = mapping.sources.count() != 0;
+        self.refreshCoupling();
+    }
+
     /// The device at `from` is a register frame of a bank whose state the
     /// device at `owner` advances: it is never advanced or scheduled itself,
     /// accesses to it bring the owner up to date instead. One ticking mapping
@@ -574,12 +634,22 @@ pub const Memory = struct {
         mapping.owner = @intCast(index);
         mapping.ticking = false;
         mapping.due_at = std.math.maxInt(u64);
+        mapping.internal_due_at = std.math.maxInt(u64);
         mapping.links_all = false;
         mapping.links = .empty;
         mapping.links.set(index);
         self.refreshTicking();
+        self.refreshCoupling();
         self.forgetWriteGroups();
         self.updateNextChange();
+    }
+
+    /// Finds out again which mappings are `coupled`.
+    fn refreshCoupling(self: *Memory) void {
+        for (self.devices.items) |*mapping| {
+            const clock = self.clockOf(mapping);
+            mapping.coupled = mapping.has_sources or mapping.owner != null or clock.device.vtable.cycles_until_observable != null;
+        }
     }
 
     fn forgetWriteGroups(self: *Memory) void {
@@ -737,7 +807,11 @@ pub const Memory = struct {
     fn scheduleDevice(mapping: *Mapping, now: u64) void {
         if (!mapping.ticking) return;
         const until = mapping.device.vtable.cycles_until_change orelse return;
-        mapping.due_at = now +| until(mapping.device.ctx);
+        mapping.internal_due_at = now +| until(mapping.device.ctx);
+        mapping.due_at = if (mapping.device.vtable.cycles_until_observable) |observable|
+            @max(mapping.internal_due_at, now +| observable(mapping.device.ctx))
+        else
+            mapping.internal_due_at;
     }
 
     fn updateNextChange(self: *Memory) void {
@@ -764,6 +838,11 @@ pub const Memory = struct {
         }
         self.device_activity = true;
         self.last_sync_at = self.elapsed;
+        // Changes devices were left behind with happen before the reset.
+        for (self.tickingIndices()) |i| {
+            const mapping = &self.devices.items[i];
+            if (mapping.internal_due_at <= self.elapsed) self.syncDevice(mapping);
+        }
         for (self.devices.items) |*mapping| {
             mapping.synced_at = self.elapsed;
             if (mapping.device.vtable.reset) |reset_fn| reset_fn(mapping.device.ctx, kind);
@@ -783,13 +862,39 @@ pub const Memory = struct {
     /// It can only move the device's next change, which `exit_at` follows.
     fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         @branchHint(.cold);
-        if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
-        self.stats.reads += 1;
+        if (!m.coupled) {
+            if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
+            self.stats.reads += 1;
+            self.syncDevice(m);
+            const value = m.device.read(offset, width);
+            self.rescheduleDevice(m);
+            return value;
+        }
         const clock = self.clockOf(m);
+        if (m.has_sources and offset >= m.sources_read_from) self.catchUpSources(m);
+        // Registers only changing at the device's events are read as they
+        // stand unless it was left behind with events due.
+        if (clock.internal_due_at > self.elapsed) {
+            if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
+        }
+        self.stats.reads += 1;
         self.syncDevice(clock);
         const value = m.device.read(offset, width);
         self.rescheduleDevice(clock);
         return value;
+    }
+
+    /// Advances the sources of `m` that were left behind with changes of their
+    /// own due. Such changes stay inside the source (they reach no other
+    /// device, nor the CPU), so no push is lost though none is collected.
+    fn catchUpSources(self: *Memory, m: *const Mapping) void {
+        var sources = m.sources.iterator(.{});
+        while (sources.next()) |j| {
+            const source = &self.devices.items[j];
+            if (source.internal_due_at > self.elapsed) continue;
+            self.syncDevice(source);
+            self.rescheduleDevice(source);
+        }
     }
 
     /// Finds out again when the device of `m` next changes state, after an
@@ -815,6 +920,7 @@ pub const Memory = struct {
         self.stats.writes += 1;
         self.device_activity = true;
         if (self.next_change_at <= self.elapsed) self.syncDevices();
+        if (m.has_sources and offset < m.sources_write_below) self.catchUpSources(m);
         self.last_sync_at = self.elapsed;
         var scratch: Touched = .{};
         const group = self.writeGroup(m, &scratch) orelse {
@@ -1306,4 +1412,88 @@ test "sync: reading a frame owned by another device advances the owner" {
     try std.testing.expectEqual(25, try mem.read16(0x05D302));
     try std.testing.expectEqual(0, frame.ticks);
     try std.testing.expectEqual(30, mem.next_change_at);
+}
+
+/// Test device with internal events every 10 cycles, of which every fourth
+/// one (40 cycles) is observable. `read` returns the events handled so far.
+const DeferringDevice = struct {
+    now: u64 = 0,
+    handled: u64 = 0,
+    ticks: u32 = 0,
+
+    pub fn read(self: *DeferringDevice, offset: mmio.Offset, width: mmio.Width) u32 {
+        _ = .{ offset, width };
+        return @intCast(self.handled);
+    }
+
+    pub fn write(self: *DeferringDevice, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        _ = .{ self, offset, value, width };
+    }
+
+    /// Flags only change at events: reads see them as they stand unless the
+    /// device was left behind.
+    pub fn readNeedsSync(offset: mmio.Offset) bool {
+        _ = offset;
+        return false;
+    }
+
+    pub fn tick(self: *DeferringDevice, cycles: u64) void {
+        self.ticks += 1;
+        self.handled += (self.now + cycles) / 10 - self.now / 10;
+        self.now += cycles;
+    }
+
+    pub fn cyclesUntilChange(self: *const DeferringDevice) u64 {
+        return 10 - self.now % 10;
+    }
+
+    pub fn cyclesUntilObservable(self: *const DeferringDevice) u64 {
+        return 40 - self.now % 40;
+    }
+};
+
+test "sync: internal events are left behind until the device is read or observable" {
+    var mem = try Memory.init(std.testing.allocator, test_device.regions);
+    defer mem.deinit(std.testing.allocator);
+    var device: DeferringDevice = .{};
+    try mem.attach(std.testing.allocator, 0x05D300, 2, mmio.Device.of(DeferringDevice, &device));
+    mem.reset(.warm);
+    try std.testing.expectEqual(40, mem.next_change_at);
+
+    for (0..35) |_| mem.advance(1);
+    try std.testing.expectEqual(0, device.ticks);
+    // A read sees the events of the first 35 cycles, though none was observable.
+    try std.testing.expectEqual(3, try mem.read16(0x05D300));
+    try std.testing.expectEqual(1, device.ticks);
+    try std.testing.expectEqual(40, mem.next_change_at);
+
+    for (0..5) |_| mem.advance(1);
+    try std.testing.expectEqual(2, device.ticks);
+    try std.testing.expectEqual(4, device.handled);
+    try std.testing.expectEqual(80, mem.next_change_at);
+
+    // Read after read with nothing due in between: no extra advance.
+    try std.testing.expectEqual(4, try mem.read16(0x05D300));
+    try std.testing.expectEqual(4, try mem.read16(0x05D300));
+    try std.testing.expectEqual(2, device.ticks);
+}
+
+test "sync: reading a device catches up its sources" {
+    var mem = try Memory.init(std.testing.allocator, test_device.regions);
+    defer mem.deinit(std.testing.allocator);
+    var source: DeferringDevice = .{};
+    var reader: ReceivingDevice = .{};
+    try mem.attach(std.testing.allocator, 0x05D300, 2, mmio.Device.of(DeferringDevice, &source));
+    try mem.attach(std.testing.allocator, 0x05D302, 4, mmio.Device.of(ReceivingDevice, &reader));
+    mem.setSources(0x05D302, &.{0x05D300}, .{ .read_from = 2 });
+    mem.reset(.warm);
+
+    for (0..25) |_| mem.advance(1);
+    // Offsets before the range leave the source alone.
+    _ = try mem.read16(0x05D302);
+    try std.testing.expectEqual(0, source.ticks);
+    _ = try mem.read16(0x05D304);
+    try std.testing.expectEqual(1, source.ticks);
+    try std.testing.expectEqual(2, source.handled);
+    try std.testing.expectEqual(40, mem.next_change_at);
 }
