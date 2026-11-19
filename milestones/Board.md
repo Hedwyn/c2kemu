@@ -96,7 +96,6 @@ kanban-plugin: board
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.17 Observable-only device events]] #M11 #later
 - [ ] [[M11.16 Control loop at real time]] #M11
-- [ ] [[M11.15 CMPSS and X-BAR idle cost]] #M11
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
 - [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
@@ -123,6 +122,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M11.15 CMPSS and X-BAR idle cost]] #M11
 - [x] [[M11.12 Throughput guard and device-heavy bench]] #M11
 - [x] [[M11.11 Device identification registers]] #M11
 - [x] [[M11.10 Control loop example]] #M11

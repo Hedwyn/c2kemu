@@ -266,6 +266,12 @@ pub const Cmpss = struct {
 
     fn advanceTo(self: *Cmpss, target: u64) void {
         self.horizon = target;
+        // Idle: nothing due and no ramp moving, so no state or register
+        // changes before the next event.
+        if (self.nextEvent() > target and !self.ramp_running and !self.rampActive()) {
+            self.now = target;
+            return;
+        }
         while (true) {
             const t = self.nextEvent();
             if (t > target) break;
@@ -273,7 +279,7 @@ pub const Cmpss = struct {
         }
         self.now = target;
         self.refreshRegs(target);
-        self.bank.updateTrips();
+        if (self.bank.trips_dirty) self.bank.updateTrips();
     }
 
     /// Handles everything due at instant `t`.
@@ -598,6 +604,7 @@ pub const Cmpss = struct {
         if (levels[0] == self.halves[0].trip and levels[1] == self.halves[1].trip) return;
         self.halves[0].trip = levels[0];
         self.halves[1].trip = levels[1];
+        self.bank.trips_dirty = true;
         self.publishTrips(levels);
     }
 
@@ -753,6 +760,8 @@ pub const Bank = struct {
     epwm: ?*epwm.Bank = null,
     /// TRIP output levels last sent.
     trip_levels: u8 = 0,
+    /// A CTRIPH / CTRIPL level changed since the X-BAR was last evaluated.
+    trips_dirty: bool = false,
 
     pub fn init(self: *Bank, clocks: *const clk.Clocks, inputs: []const Inputs) void {
         std.debug.assert(inputs.len <= max_instances);
@@ -782,6 +791,7 @@ pub const Bank = struct {
     /// Recomputes the X-BAR outputs and sends the changes to the ePWM
     /// modules.
     pub fn updateTrips(self: *Bank) void {
+        self.trips_dirty = false;
         const sink = self.epwm orelse return;
         for (0..trip_numbers.len) |j| {
             const level = self.xbar.level(j);
