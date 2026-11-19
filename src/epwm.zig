@@ -313,6 +313,13 @@ pub const Pwm = struct {
     force_cbc: bool = false,
     force_ost: bool = false,
     signals: Signals = .{},
+    /// TBCLK steps to the next position with events, as of the current
+    /// counter; null when stale. Dropped whenever something it depends on
+    /// changes (register writes, landings, phase loads, dead band delays
+    /// starting); `advance` keeps it in step with the counter.
+    steps_cache: ?u64 = null,
+    /// TBCLK divider from EPWMCLK (HSPCLKDIV * CLKDIV), following TBCTL.
+    tb_div: u64 = 1,
 
     /// One delay block of the dead band: its output level, and the level
     /// change waiting to take effect after this many more TBCLK.
@@ -325,6 +332,12 @@ pub const Pwm = struct {
         soca: trace.SignalId = 0,
         socb: trace.SignalId = 0,
     };
+
+    fn tbclkDivider(tbctl: u32) u64 {
+        const hsp_field = (tbctl & tbctl_hspclkdiv) >> 7;
+        const hsp: u64 = if (hsp_field == 0) 1 else 2 * hsp_field;
+        return hsp * (@as(u64, 1) << @intCast((tbctl & tbctl_clkdiv) >> 10));
+    }
 
     fn mode(self: *const Pwm) CtrMode {
         return @enumFromInt(self.regs.get("TBCTL") & tbctl_ctrmode);
@@ -438,7 +451,14 @@ pub const Pwm = struct {
     }
 
     /// TBCLK steps until the counter lands on a position with events.
-    fn stepsToEvent(self: *const Pwm) u64 {
+    fn stepsToEvent(self: *Pwm) u64 {
+        if (self.steps_cache) |cached| return cached;
+        const steps = self.computeStepsToEvent();
+        self.steps_cache = steps;
+        return steps;
+    }
+
+    fn computeStepsToEvent(self: *const Pwm) u64 {
         const circ = self.circle();
         var best = self.stepsTo(circ, 0).?;
         if (self.stepsTo(circ, self.period_active)) |steps| best = @min(best, steps);
@@ -454,8 +474,10 @@ pub const Pwm = struct {
 
     /// CPU cycles until the next position with events, `maxInt(u64)` when the
     /// counter is not running.
-    fn cyclesToEvent(self: *const Pwm, rate: ?Rate) u64 {
+    fn cyclesToEvent(self: *Pwm, rate: ?Rate) u64 {
         const r = rate orelse return std.math.maxInt(u64);
+        // One CPU cycle per TBCLK: no phase.
+        if (r.den == 1) return self.stepsToEvent();
         const need: u128 = @as(u128, self.stepsToEvent()) * r.den - self.phase;
         const cycles = (need + r.num - 1) / r.num;
         return std.math.cast(u64, cycles) orelse std.math.maxInt(u64);
@@ -465,10 +487,16 @@ pub const Pwm = struct {
     /// the next event.
     fn advance(self: *Pwm, rate: ?Rate, cycles: u64) void {
         const r = rate orelse return;
-        self.phase += @as(u128, cycles) * r.num;
-        const steps: u64 = @intCast(self.phase / r.den);
-        self.phase %= r.den;
+        var steps: u64 = cycles;
+        if (r.den != 1) {
+            self.phase += @as(u128, cycles) * r.num;
+            steps = @intCast(self.phase / r.den);
+            self.phase %= r.den;
+        }
         if (steps == 0) return;
+        if (self.steps_cache) |cached| {
+            self.steps_cache = if (steps < cached) cached - steps else null;
+        }
         for (&self.db) |*block| {
             if (block.pending) |remaining| block.pending = remaining -| steps;
         }
@@ -526,6 +554,7 @@ pub const Pwm = struct {
     /// The counter starts at zero with the shadow registers written: they load
     /// as at a zero event, so that the first period uses them.
     fn startLoad(self: *Pwm) void {
+        self.steps_cache = null;
         if (self.counter != 0) return;
         if (self.regs.get("TBCTL") & tbctl_prdld == 0) self.period_active = @intCast(self.regs.get("TBPRD"));
         self.loadShadows(.{ .zero = true, .period = self.period_active == 0 });
@@ -618,6 +647,7 @@ pub const Pwm = struct {
     /// through the dead band and the trip zone actions, published when they
     /// change.
     fn updatePins(self: *Pwm, bank: *Bank, t: u64) void {
+        self.steps_cache = null;
         for (0..2) |channel| {
             const force: u2 = @truncate(self.force_active >> @intCast(2 * channel));
             self.shaped[channel] = switch (force) {
@@ -931,6 +961,7 @@ pub const Pwm = struct {
     /// Phase load: the counter takes TBPHS, counting in the PHSDIR direction
     /// in up-down mode.
     fn loadPhase(self: *Pwm) void {
+        self.steps_cache = null;
         const tbctl = self.regs.get("TBCTL");
         self.counter = @intCast(self.regs.get("TBPHS"));
         self.dir = switch (self.mode()) {
@@ -943,6 +974,7 @@ pub const Pwm = struct {
 
     /// Processes the events of the instant `t` the counter has just landed on.
     fn landing(self: *Pwm, bank: *Bank, t: u64) void {
+        self.steps_cache = null;
         var ev: Events = .{ .zero = self.counter == 0 };
         if (ev.zero and self.regs.get("TBCTL") & tbctl_prdld == 0) self.period_active = @intCast(self.regs.get("TBPRD"));
         ev.period = self.counter == self.period_active;
@@ -970,6 +1002,7 @@ pub const Pwm = struct {
     // CPU writes.
 
     fn write(self: *Pwm, bank: *Bank, offset: mmio.Offset, value: u32, width: mmio.Width) void {
+        self.steps_cache = null;
         // Register lookups by name in the switch below walk the whole table.
         @setEvalBranchQuota(100_000);
         if (width == .w32) {
@@ -983,6 +1016,7 @@ pub const Pwm = struct {
         const new = value;
         switch (offset) {
             Regs.offsetOf("TBCTL") => {
+                self.tb_div = tbclkDivider(self.regs.get("TBCTL"));
                 if ((old_tbctl ^ new) & (tbctl_ctrmode | tbctl_hspclkdiv | tbctl_clkdiv) != 0) self.phase = 0;
                 if (old_tbctl & tbctl_ctrmode == @intFromEnum(CtrMode.freeze) and self.mode() != .freeze) self.startLoad();
                 if (new & tbctl_swfsync != 0) {
@@ -1175,20 +1209,16 @@ pub const Bank = struct {
     /// TBCLK rate of a module, null when its counter does not run.
     fn rate(self: *const Bank, pwm: *const Pwm) ?Rate {
         if (!self.tbclk_enabled or pwm.mode() == .freeze) return null;
-        const tbctl = pwm.regs.get("TBCTL");
-        const hsp_field = (tbctl & tbctl_hspclkdiv) >> 7;
-        const hsp: u64 = if (hsp_field == 0) 1 else 2 * hsp_field;
-        const clkdiv: u64 = @as(u64, 1) << @intCast((tbctl & tbctl_clkdiv) >> 10);
         // EPWMCLK is the PLL output divided by 1 or 2 where the device has
         // the divider (PERCLKDIVSEL.EPWMCLKDIV).
         const epwm_div: u64 = if (self.clocks.regs.get("PERCLKDIVSEL") & 3 != 0) 2 else 1;
-        const den = epwm_div * hsp * clkdiv;
+        const den = epwm_div * pwm.tb_div;
         return .{ .num = @min(self.clocks.sysclkDivider(), den), .den = den };
     }
 
     /// CPU cycles until a module next has something to do, `maxInt(u64)` when
     /// none does.
-    fn cyclesToEvent(self: *const Bank) u64 {
+    fn cyclesToEvent(self: *Bank) u64 {
         var best: u64 = std.math.maxInt(u64);
         for (self.pwms[0..self.count]) |*pwm| best = @min(best, pwm.cyclesToEvent(self.rate(pwm)));
         return best;
@@ -1200,7 +1230,12 @@ pub const Bank = struct {
         self.anchor_now = target;
         if (self.trace) |bus| self.anchor_cycle = bus.time_base.cycles.*;
         while (self.now < target) {
-            const best = self.cyclesToEvent();
+            var due: [max_instances]u64 = undefined;
+            var best: u64 = std.math.maxInt(u64);
+            for (self.pwms[0..self.count], due[0..self.count]) |*pwm, *cycles| {
+                cycles.* = pwm.cyclesToEvent(self.rate(pwm));
+                best = @min(best, cycles.*);
+            }
             const remaining = target - self.now;
             if (best > remaining) {
                 for (self.pwms[0..self.count]) |*pwm| pwm.advance(self.rate(pwm), remaining);
@@ -1209,9 +1244,8 @@ pub const Bank = struct {
             }
             var landed: u32 = 0;
             for (self.pwms[0..self.count], 0..) |*pwm, i| {
-                const r = self.rate(pwm);
-                if (pwm.cyclesToEvent(r) == best) landed |= @as(u32, 1) << @intCast(i);
-                pwm.advance(r, best);
+                if (due[i] == best) landed |= @as(u32, 1) << @intCast(i);
+                pwm.advance(self.rate(pwm), best);
             }
             self.now += best;
             self.sync_visited = 0;
