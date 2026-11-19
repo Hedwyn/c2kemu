@@ -56,11 +56,22 @@ zig build bench    # throughput on the example images, release build
 
 `zig build bench` runs each example for 2 s of emulated time and reports
 executed instructions, emulated MIPS and speed relative to real time
-(`zig build bench -- [--cycles <n>] <image.out>...` for other images). On a
-recent x86-64 desktop, busy-wait and FPU code runs at about 80-90 MIPS (real
-time at 200 MHz), firmware polling a peripheral register at about 50 MIPS.
+(`zig build bench -- [--cycles <n>] [--board <file>] <image.out>...` for other
+images). On a recent x86-64 desktop, busy-wait and FPU code runs at 200-300 MIPS
+(real time at 200 MHz), firmware polling a peripheral register at about 180 MIPS.
 `examples/tick_poll` is the reference for polled production firmware: free-running
 timer, 64-bit tick to millisecond division, MCAN RX FIFO polling.
+
+The F28004x builds of `control_loop`, `epwm_soc` and `adc_isr` are device-bound:
+the CPU mostly idles and the time goes into peripheral bookkeeping (ePWM events,
+CMPSS, ADC), so they are judged on speed relative to real time rather than MIPS.
+Their board files are in `tools/bench_boards`.
+
+* `--stats` adds the device bookkeeping counters of each run: device advances,
+  register reads and writes that had to advance a device, and the devices
+  advanced more or less often than the others.
+* `--check` exits non-zero when an image runs below its floor in
+  `tools/bench_floors.txt` (loose, to absorb host noise).
 
 ### Profiling
 
@@ -69,6 +80,10 @@ perf stat -e cycles,instructions,branches,branch-misses \
     zig build bench -- examples/tick_poll/tick_poll.out
 perf record -g zig build bench -- examples/tick_poll/tick_poll.out && perf report
 ```
+
+Without `perf` (e.g. ptrace attach blocked), run the bench under `gdb -batch`,
+send SIGINT from a shell loop (`handle SIGINT stop nopass`) and take `bt 8`
+then `continue` per sample: a few hundred samples show where the time goes.
 
 perf follows the child process; the report lists `bench` symbols next to the
 short-lived `zig` ones. Host

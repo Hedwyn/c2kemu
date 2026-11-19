@@ -104,6 +104,16 @@ pub const Error = error{UnmappedAddress};
 pub const AttachError = error{ UnmappedAddress, DeviceOverlap, TooManyDevices } ||
     std.mem.Allocator.Error;
 
+/// Device bookkeeping counters of a `Memory` (all slow paths).
+pub const Stats = struct {
+    /// Advances of every device (`syncDevices`).
+    syncs: u64 = 0,
+    /// Reads that had to advance their device.
+    reads: u64 = 0,
+    /// Device register writes.
+    writes: u64 = 0,
+};
+
 /// Device attached to an address range.
 pub const Mapping = struct {
     start: Address,
@@ -115,6 +125,8 @@ pub const Mapping = struct {
     /// `Memory.elapsed` at the device's next state change, `maxInt(u64)` when
     /// none is expected.
     due_at: u64 = std.math.maxInt(u64),
+    /// Times the device was advanced (`tick` called).
+    ticks: u64 = 0,
 
     pub fn contains(self: Mapping, addr: Address) bool {
         return addr >= self.start and addr - self.start < self.len;
@@ -231,6 +243,8 @@ pub const Memory = struct {
     page_gen: *[page_count]u32,
     /// Set whenever a device ran or was written (see `takeDeviceActivity`).
     device_activity: bool = false,
+    /// Device bookkeeping counters, for throughput diagnosis.
+    stats: Stats = .{},
     /// Index of the device last accessed on a page shared by several devices.
     shared_page_device: u8 = 0,
     /// CPU cycles accounted for by `advance` since `init`.
@@ -470,6 +484,7 @@ pub const Memory = struct {
     fn syncDevices(self: *Memory) void {
         @branchHint(.cold);
         self.device_activity = true;
+        self.stats.syncs += 1;
         for (self.devices.items) |*mapping| self.syncDevice(mapping);
         for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);
         self.updateNextChange();
@@ -481,7 +496,10 @@ pub const Memory = struct {
         const cycles = self.elapsed - mapping.synced_at;
         mapping.synced_at = self.elapsed;
         if (cycles == 0) return;
-        if (mapping.device.vtable.tick) |tick| tick(mapping.device.ctx, cycles);
+        if (mapping.device.vtable.tick) |tick| {
+            mapping.ticks += 1;
+            tick(mapping.device.ctx, cycles);
+        }
     }
 
     fn scheduleDevice(mapping: *Mapping, now: u64) void {
@@ -532,6 +550,7 @@ pub const Memory = struct {
     fn deviceRead(self: *Memory, m: *Mapping, offset: mmio.Offset, width: mmio.Width) u32 {
         @branchHint(.cold);
         if (m.device.vtable.read_unsynced(m.device.ctx, offset, width)) |value| return value;
+        self.stats.reads += 1;
         self.syncDevice(m);
         const value = m.device.read(offset, width);
         self.rescheduleDevice(m);
@@ -557,6 +576,7 @@ pub const Memory = struct {
     fn deviceWrite(self: *Memory, m: *const Mapping, offset: mmio.Offset, value: u32, width: mmio.Width) void {
         @branchHint(.cold);
         self.exit_at = 0;
+        self.stats.writes += 1;
         self.syncDevices();
         m.device.write(offset, value, width);
         for (self.devices.items) |*mapping| scheduleDevice(mapping, self.elapsed);

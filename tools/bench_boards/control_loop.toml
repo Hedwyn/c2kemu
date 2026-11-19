@@ -1,0 +1,9 @@
+# Board of the `control_loop` bench: the example's scripted plant, without the
+# EEPROM (a plugin model, which the bench does not load).
+preset = "LAUNCHXL-F280049C"
+
+[analog]
+A2 = { table = [["0s", 1700], ["30ms", 1700], ["40ms", 2500], ["90ms", 2500], ["91ms", 3300]] }
+
+[gpio]
+GPIO8 = 1

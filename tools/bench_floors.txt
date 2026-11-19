@@ -1,0 +1,14 @@
+# Floors enforced by `zig build bench -- --check`: `<image> mips|real_time <value>`.
+# `mips` for firmware bound by CPU interpretation, `real_time` (emulated time over wall
+# time) for device-bound ones, where the CPU idles. Loose (about half of the values measured
+# on a Ryzen 7 5700U) to absorb host noise: they catch regressions, not drifts.
+led_blink mips 130
+flash_blink mips 130
+timer_poll mips 90
+rts_math mips 130
+watchdog_reset mips 140
+mcan_echo mips 130
+tick_poll mips 170
+control_loop real_time 0.30
+epwm_soc real_time 0.33
+adc_isr real_time 1.5

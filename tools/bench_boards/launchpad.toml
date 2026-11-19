@@ -1,0 +1,2 @@
+# F28004x LaunchPad with nothing attached: board of the `epwm_soc` and `adc_isr` benches.
+preset = "LAUNCHXL-F280049C"
