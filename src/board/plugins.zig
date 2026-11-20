@@ -21,6 +21,7 @@ const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const mmio = @import("../mmio.zig");
 const gpio_input = @import("../gpio_input.zig");
+const analog = @import("../analog.zig");
 
 /// Board models of the plugin `descriptors`, after the startup checks: ABI
 /// version, names unique among plugins and `native` models.
@@ -52,6 +53,7 @@ pub fn toModels(
             .i2c_target = if (descriptor.i2c_target != null) buildTarget else null,
             .i2c_tap = if (descriptor.i2c_tap != null) buildTap else null,
             .gpio_input = if (descriptor.gpio_input != null) buildGpioInput else null,
+            .analog_input = if (descriptor.analog_input != null) buildAnalogInput else null,
         };
     }
     return result;
@@ -67,6 +69,7 @@ pub const RoleList = struct {
             .{ .present = self.descriptor.i2c_target != null, .name = "i2c target" },
             .{ .present = self.descriptor.i2c_tap != null, .name = "i2c tap" },
             .{ .present = self.descriptor.gpio_input != null, .name = "gpio input" },
+            .{ .present = self.descriptor.analog_input != null, .name = "analog input" },
         };
         for (roles) |role| {
             if (!role.present) continue;
@@ -157,6 +160,22 @@ const Instance = struct {
         return if (at == std.math.maxInt(u64)) null else at;
     }
 
+    fn analogInputOps(self: *const Instance) *const c2k.AnalogInputOps {
+        return self.descriptor.analog_input.?;
+    }
+
+    pub fn microvolts(self: *Instance, now_ps: u64, pin: [*:0]const u8) i64 {
+        return self.analogInputOps().microvolts(self.handle, now_ps, pin);
+    }
+
+    pub fn trend(self: *Instance, now_ps: u64, pin: [*:0]const u8) analog.Trend {
+        const slope_fn = self.analogInputOps().slope orelse return .{ .slope = 0, .until_ps = now_ps +| 1 };
+        var slope: f64 = 0;
+        var until: u64 = std.math.maxInt(u64);
+        slope_fn(self.handle, now_ps, pin, &slope, &until);
+        return .{ .slope = slope, .until_ps = if (until == std.math.maxInt(u64)) null else until };
+    }
+
     fn time(now: i2c.Time) c2k.Time {
         return .{ .cycle = now.cycle, .ps = now.ps };
     }
@@ -179,6 +198,10 @@ fn buildTap(build: models.Build) models.BuildError!i2c.Tap {
 
 fn buildGpioInput(build: models.Build) models.BuildError!gpio_input.Driver {
     return .of(Instance, try create(build, .gpio_input));
+}
+
+fn buildAnalogInput(build: models.Build) models.BuildError!analog.Driver {
+    return .of(Instance, try create(build, .analog_input));
 }
 
 /// Creates a plugin instance, released with the board.
@@ -275,7 +298,7 @@ test "startup checks" {
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
     const can: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "can", .create = noCreate, .can_node = &tap_ops };
-    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 2");
+    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 3");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
     try expectRejected(&.{&can}, "plugin 'can': CAN roles are not supported yet");

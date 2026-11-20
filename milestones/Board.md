@@ -6,7 +6,6 @@ kanban-plugin: board
 
 ## Backlog
 
-- [ ] Closed-loop plant: analog inputs that follow device outputs (PWM duty, DAC) through a plugin role or a board-file model, so a control loop regulates something; `control_loop` scripts the current sense open loop #later
 - [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
 - [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, plugin callback telling a GPIO input plugin the level the device drives on its pin (`on_pin`), contention between an external level and a driven pin (pad level on hardware) #later
 - [ ] FSI and SPI follow-ups: PIE interrupts (SPI `SPIINT`, FIFO levels; FSI TX/RX INT1/INT2), board-file wiring of SPI peers and FSI nodes (`Spi.peer`, `Tx.sink`, `Rx.receive` have no board-side user yet), F28P65x build of `fsi_spi_loopback`, SPI peripheral mode, FSI CRC/ping watchdog/external trigger/TDM, check on hardware the FSI TX buffer pointer after a frame (modelled: advances by the frame length), core reset values and TXCLK frame durations #later
@@ -88,6 +87,12 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] [[M14.6 Co-simulation tutorial]] #M14
+- [ ] [[M14.5 Plant plugin example and tutorial]] #M14
+- [ ] [[M14.4 FMI co-simulation adapter]] #M14
+- [ ] [[M14.3 Lockstep run mode]] #M14
+- [ ] [[M14.2 Output tap roles]] #M14
+- [ ] [[M14 Co-simulation]] #M14
 - [ ] Pacing wake-up jitter: waits of `accurate` pacing end up to ~1.3 ms late at any load (0.3 % load image too), so paced `control_loop` sends 1-7 of 497 CAN frames late by up to 1.7 ms over 5 s; look at timer slack, a busy-wait tail before the deadline, scheduling class #M8
 - [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
 - [ ] [[M13.11 Neovim integration and docs]] #M13
@@ -120,6 +125,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M14.1 Analog input plugin role]] #M14
 - [x] [[M11.17 Observable-only device events]] #M11
 
 - [x] [[M11.16 Control loop at real time]] #M11

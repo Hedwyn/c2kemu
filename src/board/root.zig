@@ -46,6 +46,7 @@
 //! A0 = 1650                        # constant
 //! A1 = { from_mv = 0, to_mv = 3300, period = "10ms" }   # repeating ramp
 //! B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
+//! B4 = { source = "plugin", model = "thermistor", params = { beta = 3950 } }
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -242,7 +243,7 @@ pub const Board = struct {
         self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
 
         if (try root.subTable("identity")) |table| try self.addIdentity(table, diag);
-        if (try root.subTable("analog")) |table| try self.addAnalog(table, diag);
+        if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
 
         const reset_tables = try root.tables("reset");
@@ -329,7 +330,7 @@ pub const Board = struct {
     }
 
     /// Reads the `[analog]` section.
-    fn addAnalog(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+    fn addAnalog(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
         const arena = self.arena.allocator();
         const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "analog" };
         if (try fields.integer("seed")) |seed| self.analog.seed = @bitCast(seed);
@@ -351,7 +352,9 @@ pub const Board = struct {
                         parsed.noise_uv = std.math.cast(u32, noise * 1000) orelse
                             return diag.fail(sub.find("noise_mv").?.line, "{s}.noise_mv: out of range", .{field_context});
                     }
-                    if (sub.find("table") != null) {
+                    if (sub.find("source") != null) {
+                        parsed.source = try self.analogPlugin(arena, sub, pin, field_context, registry, diag);
+                    } else if (sub.find("table") != null) {
                         parsed.source = .{ .table = try analogTable(arena, sub, field_context, diag) };
                     } else if (sub.find("period") != null) {
                         const period = try sub_fields.string("period") orelse unreachable;
@@ -375,6 +378,41 @@ pub const Board = struct {
             try entries.append(arena, parsed);
         }
         self.analog.entries = entries.items;
+    }
+
+    /// Source of an `[analog]` entry given by a plugin:
+    /// `{ source = "plugin", model = "<name>", params = { ... } }`.
+    fn analogPlugin(
+        self: *Board,
+        arena: Allocator,
+        sub: *toml.Table,
+        pin: []const u8,
+        context: []const u8,
+        registry: models.Registry,
+        diag: *Diagnostic,
+    ) !analog_mod.Source {
+        const fields: toml.Fields = .{ .table = sub, .diag = diag, .context = context };
+        const kind = try fields.string("source") orelse unreachable;
+        if (!std.mem.eql(u8, kind, "plugin"))
+            return diag.fail(sub.find("source").?.line, "{s}.source: unknown source '{s}' (plugin)", .{ context, kind });
+        const model_name = try fields.string("model") orelse return diag.fail(sub.line, "{s}: missing 'model'", .{context});
+        const params_table = try fields.subTable("params") orelse empty: {
+            const empty = try arena.create(toml.Table);
+            empty.* = .{ .line = sub.line, .origin = .inline_table };
+            break :empty empty;
+        };
+        const model = registry.find(model_name) orelse return diag.fail(
+            sub.find("model").?.line,
+            "unknown model '{s}' (native models: {f}; compiled-in plugins: {f})",
+            .{ model_name, models.NameList{ .models = registry.native }, models.NameList{ .models = registry.plugins } },
+        );
+        const build_fn = model.analog_input orelse return diag.fail(sub.line, "model '{s}' cannot drive an analog pin", .{model_name});
+        const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
+        const driver = try self.instantiate(analog_mod.Driver, build_fn, model, params, sub.line);
+        self.participant_count += 1;
+        const pin_z = try arena.allocSentinel(u8, pin.len, 0);
+        @memcpy(pin_z, pin);
+        return .{ .plugin = .{ .driver = driver, .pin = pin_z } };
     }
 
     /// Pin group (or single channel) named by `key`, a channel such as `A2` of

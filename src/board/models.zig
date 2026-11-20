@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const gpio_input = @import("../gpio_input.zig");
+const analog = @import("../analog.zig");
 
 /// Parameters of a participant (`params` table of the board file). Every
 /// parameter must be read by the model: the others are reported as unknown.
@@ -57,6 +58,9 @@ pub const Model = struct {
     /// Builds a source of the level of a GPIO pin. Null when the model cannot
     /// drive a pin.
     gpio_input: ?*const fn (build: Build) BuildError!gpio_input.Driver = null,
+    /// Builds a source of the voltage of an analog pin. Null when the model
+    /// cannot drive a pin.
+    analog_input: ?*const fn (build: Build) BuildError!analog.Driver = null,
 };
 
 pub const Registry = struct {

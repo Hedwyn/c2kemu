@@ -183,3 +183,114 @@ test "a plugin drives a GPIO pin, edges reach GPxDAT" {
     try testing.expect(!pins.pinLevel(20));
     try testing.expectEqual(null, inputs.nextPs());
 }
+
+const analog_models = [_][]const u8{ "test_analog_zig", "test_analog_c", "test_analog_cpp" };
+
+fn loadAnalog(allocator: std.mem.Allocator, models: board.models.Registry, text: []const u8) !*board.Board {
+    var diag: board.Diagnostic = .{};
+    return board.Board.load(allocator, text, models, &diag) catch |err| {
+        std.debug.print("{f}\n", .{diag});
+        return err;
+    };
+}
+
+test "analog plugins of each language match the scripted ramp, with exact slope" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models = try registry(arena);
+
+    const scripted = try loadAnalog(testing.allocator, models,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[analog]
+        \\A0 = { from_mv = 100, to_mv = 3200, period = "1ms" }
+    );
+    defer scripted.destroy();
+
+    for (analog_models) |model| {
+        const text = try std.fmt.allocPrint(arena,
+            \\preset = "LAUNCHXL-F28P65X"
+            \\[analog]
+            \\A0 = {{ source = "plugin", model = "{s}", params = {{ shape = "ramp", from_uv = 100000, to_uv = 3200000, period_us = 1000 }} }}
+        , .{model});
+        const loaded = try loadAnalog(testing.allocator, models, text);
+        defer loaded.destroy();
+        var ps: u64 = 0;
+        while (ps < 3_500_000_000) : (ps += 7_919_003) {
+            try testing.expectEqual(scripted.analog.microvolts(0, 0, ps), loaded.analog.microvolts(0, 0, ps));
+            const expected = emu.analog.trend(scripted.analog.entries[0].source, ps);
+            const actual = emu.analog.trend(loaded.analog.entries[0].source, ps);
+            try testing.expectEqual(expected.slope, actual.slope);
+            try testing.expectEqual(expected.until_ps, actual.until_ps);
+        }
+    }
+}
+
+test "analog plugins: constant, step invalidating its slope, no slope, noise on top" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models = try registry(arena);
+
+    for (analog_models) |model| {
+        const text = try std.fmt.allocPrint(arena,
+            \\preset = "LAUNCHXL-F28P65X"
+            \\[analog]
+            \\A0 = {{ source = "plugin", model = "{0s}", params = {{ from_uv = 1500000 }} }}
+            \\A1 = {{ source = "plugin", model = "{0s}", params = {{ shape = "step", from_uv = 1000000, to_uv = 2000000, step_at_us = 50 }} }}
+            \\A2 = {{ source = "plugin", model = "{0s}", params = {{ shape = "noslope", to_uv = 3300000, period_us = 1000 }} }}
+            \\A3 = {{ source = "plugin", model = "{0s}", noise_mv = 4, params = {{ from_uv = 1000000 }} }}
+        , .{model});
+        const loaded = try loadAnalog(testing.allocator, models, text);
+        defer loaded.destroy();
+        const inputs = loaded.analog;
+        const us: u64 = 1_000_000;
+
+        try testing.expectEqual(1_500_000, inputs.microvolts(0, 0, 123 * us));
+        const constant = emu.analog.trend(inputs.entries[0].source, 5 * us);
+        try testing.expectEqual(0.0, constant.slope);
+        try testing.expectEqual(null, constant.until_ps);
+
+        try testing.expectEqual(1_000_000, inputs.microvolts(0, 1, 49 * us));
+        try testing.expectEqual(2_000_000, inputs.microvolts(0, 1, 50 * us));
+        const before = emu.analog.trend(inputs.entries[1].source, 10 * us);
+        try testing.expectEqual(0.0, before.slope);
+        try testing.expectEqual(50 * us, before.until_ps.?);
+        try testing.expectEqual(null, emu.analog.trend(inputs.entries[1].source, 60 * us).until_ps);
+
+        const blind = emu.analog.trend(inputs.entries[2].source, 10 * us);
+        try testing.expectEqual(0.0, blind.slope);
+        try testing.expectEqual(10 * us + 1, blind.until_ps.?);
+        try testing.expectEqual(1_650_000, inputs.microvolts(0, 2, 500 * us));
+
+        var distinct = false;
+        for (0..50) |i| {
+            const uv = inputs.microvolts(0, 3, i * us);
+            try testing.expect(uv >= 996_000 and uv <= 1_004_000);
+            if (uv != 1_000_000) distinct = true;
+        }
+        try testing.expect(distinct);
+    }
+}
+
+test "analog plugin entries reject bad parameters and models that cannot drive a pin" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const models = try registry(arena);
+
+    const cases = [_]struct { entry: []const u8, line: u32, message: []const u8 }{
+        .{ .entry = "{ source = \"plugin\", model = \"test_analog_c\", params = { shape = \"saw\" } }", .line = 3, .message = "unknown shape" },
+        .{ .entry = "{ source = \"plugin\", model = \"test_button_c\" }", .line = 3, .message = "model 'test_button_c' cannot drive an analog pin" },
+        .{ .entry = "{ source = \"plugin\", model = \"nope\" }", .line = 3, .message = "unknown model 'nope'" },
+        .{ .entry = "{ source = \"plugin\" }", .line = 3, .message = "analog.A0: missing 'model'" },
+        .{ .entry = "{ source = \"script\", model = \"test_analog_c\" }", .line = 3, .message = "analog.A0.source: unknown source 'script' (plugin)" },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(arena, "preset = \"LAUNCHXL-F28P65X\"\n[analog]\nA0 = {s}\n", .{case.entry});
+        var diag: board.Diagnostic = .{};
+        try testing.expectError(error.InvalidInput, board.Board.load(testing.allocator, text, models, &diag));
+        try testing.expectEqual(case.line, diag.line);
+        try testing.expect(std.mem.startsWith(u8, diag.message, case.message) or std.mem.indexOf(u8, diag.message, case.message) != null);
+    }
+}

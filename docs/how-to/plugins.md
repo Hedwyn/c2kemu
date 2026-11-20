@@ -5,7 +5,8 @@ port expanders) differs on every board. A plugin is a model of such a part,
 written by you in Zig, C or C++, compiled into the emulator and placed on a
 bus by the [board file](board-file.md).
 
-A plugin can take two roles on an I2C bus:
+A plugin can take two roles on an I2C bus, and can also drive a GPIO pin or
+an analog pin:
 
 * **target**: answers at an address, like a real part;
 * **tap**: observes every transaction on the bus, without taking part
@@ -252,6 +253,45 @@ including in a pin read through `GPxDAT`. Constant levels and square waves do
 not need a plugin: see `[gpio]` in the [board file](board-file.md#drive-gpio-inputs).
 A pin takes one source; the plugin's level applies while the firmware does
 not drive the pin as an output. See `plugins/test/button.c`.
+
+## Drive an analog pin
+
+An analog input plugin gives the voltage an analog pin carries over emulated
+time, where a scripted `[analog]` source (constant, ramp, table) is not enough,
+e.g. a thermistor, a sensor depending on the run. It implements `microvolts`,
+the voltage at a given time, and `slope`, the slope at that time and until
+when it holds:
+
+```c
+typedef struct { int64_t from_uv, to_uv; uint64_t period_ps; } ramp;
+
+static int64_t microvolts(void *instance, uint64_t now_ps, const char *pin) {
+    const ramp *r = instance;
+    return r->from_uv + (int64_t)(((__int128)(r->to_uv - r->from_uv) * (now_ps % r->period_ps)) / r->period_ps);
+}
+
+static void slope(void *instance, uint64_t now_ps, const char *pin, double *uv_per_ps, uint64_t *valid_until_ps) {
+    const ramp *r = instance;
+    *uv_per_ps = (double)(r->to_uv - r->from_uv) / (double)r->period_ps;
+    *valid_until_ps = now_ps - now_ps % r->period_ps + r->period_ps;   // until the wrap
+}
+
+static const c2k_analog_input_ops analog_input_ops = { .microvolts = microvolts, .slope = slope };
+```
+
+Set `.analog_input = &analog_input_ops` in the descriptor and put the plugin on
+an analog pin in the board file:
+
+```toml
+[analog]
+A0 = { source = "plugin", model = "ramp", params = { period_us = 1000 }, noise_mv = 2 }
+```
+
+The comparators use the slope to compute when their input crosses the
+threshold instead of polling. A plugin that cannot predict reports slope 0
+valid until `now_ps + 1`: the comparator then polls every cycle, which is
+correct but slower. The ADC reads the voltage at the end of the sample window of
+the SOC. See `plugins/test/analog.c`.
 
 ## Rules
 

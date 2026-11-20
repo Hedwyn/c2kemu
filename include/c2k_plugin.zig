@@ -8,7 +8,7 @@
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: MIT
 
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 
 pub const Time = extern struct {
     /// CPU cycle count.
@@ -24,6 +24,7 @@ pub const Role = enum(c_int) {
     can_node = 2,
     can_tap = 3,
     gpio_input = 4,
+    analog_input = 5,
 };
 
 pub const ResetKind = enum(c_int) { power_on = 0, warm = 1 };
@@ -103,6 +104,23 @@ pub const GpioInputOps = extern struct {
     next_edge_ps: *const fn (instance: *anyopaque, now: Time) callconv(.c) u64,
 };
 
+/// Analog input callbacks: the plugin drives the voltage of an analog pin the
+/// device reads (ADC, comparators). The emulator calls both, plugins never
+/// call it back. Times are emulated picoseconds and queries are not made in
+/// increasing time order.
+pub const AnalogInputOps = extern struct {
+    /// Voltage of `pin` at `now_ps`, in microvolts. `pin` is the pin or pin
+    /// group of the board file entry (`A0`, `A2/B6`). The ADC asks for the
+    /// voltage at the end of the sample window of the SOC, not at its trigger.
+    microvolts: *const fn (instance: *anyopaque, now_ps: u64, pin: [*:0]const u8) callconv(.c) i64,
+    /// Slope of the voltage at `now_ps`, in microvolts per picosecond, and the
+    /// time up to which it holds (`maxInt(u64)` for ever). The comparators
+    /// predict their crossings from it; a plugin that cannot predict reports a
+    /// slope of 0 valid until `now_ps + 1`, which the emulator polls every
+    /// cycle. Null does the same.
+    slope: ?*const fn (instance: *anyopaque, now_ps: u64, pin: [*:0]const u8, uv_per_ps: *f64, valid_until_ps: *u64) callconv(.c) void = null,
+};
+
 pub const Plugin = extern struct {
     abi_version: u32,
     /// Model name in board files, unique among compiled-in plugins.
@@ -117,4 +135,5 @@ pub const Plugin = extern struct {
     can_node: ?*const anyopaque = null,
     can_tap: ?*const anyopaque = null,
     gpio_input: ?*const GpioInputOps = null,
+    analog_input: ?*const AnalogInputOps = null,
 };

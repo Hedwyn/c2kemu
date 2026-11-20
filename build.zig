@@ -291,6 +291,9 @@ pub fn build(b: *std.Build) void {
         b.path("plugins/test/registers.c"),
         b.path("plugins/test/registers.cpp"),
         b.path("plugins/test/button.c"),
+        b.path("plugins/test/analog.zig"),
+        b.path("plugins/test/analog.c"),
+        b.path("plugins/test/analog.cpp"),
     }, target, optimize);
     const plugin_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("plugins/test/plugins_test.zig"),

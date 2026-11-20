@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins of every language share one C ABI, version 2:
+Plugins of every language share one C ABI, version 3:
 
 * C and C++: `include/c2k_plugin.h`
 * Zig: module `c2k_plugin` (`include/c2k_plugin.zig`), same types in Zig
@@ -23,6 +23,7 @@ One per plugin, defined with `C2K_PLUGIN_DESCRIPTOR` in C/C++, or as
 | `i2c_tap` | I2C tap callbacks, `NULL` when the role is not supported |
 | `can_node`, `can_tap` | reserved, must be `NULL` |
 | `gpio_input` | GPIO input callbacks, `NULL` when the role is not supported |
+| `analog_input` | analog input callbacks, `NULL` when the role is not supported |
 
 One instance is created per participant of the board file naming the plugin.
 
@@ -112,6 +113,30 @@ time. The emulator calls both functions; they must not call back into it.
 
 The emulator stops at each edge time, then calls `level` and `next_edge_ps`
 again. A pin the firmware drives as an output shows its own output instead.
+
+## Analog input
+
+`c2k_analog_input_ops`: the plugin gives the voltage of one analog pin over
+emulated time, for the ADC and the comparators (CMPSS). The emulator calls both
+functions; they must not call back into it. Times are emulated picoseconds, and
+queries do not come in increasing time order.
+
+| Callback | Returns |
+|---|---|
+| `microvolts(instance, now_ps, pin)` | voltage of the pin at `now_ps`, in microvolts |
+| `slope(instance, now_ps, pin, &uv_per_ps, &valid_until_ps)` | slope at `now_ps` in microvolts per picosecond, and the time up to which it holds (`UINT64_MAX` for ever). May be `NULL` |
+
+`pin` is the pin or pin group of the board file entry (`A0`, `A2/B6`).
+The comparators predict when their inputs cross from the slope, and
+re-evaluate when it stops holding, so a plugin must report the end of every
+segment (a step, a corner) in `valid_until_ps`. A plugin that cannot predict
+reports a slope of 0 valid until `now_ps + 1` (or leaves `slope` `NULL`): the
+comparator then polls every cycle, which is always correct and costs events.
+The noise of the board entry is added to the plugin voltage, and is not part of
+the slope.
+
+The ADC asks for the voltage at the end of the sample window of the SOC, that
+is trigger arbitration plus `ACQPS + 1` cycles, not at the trigger time.
 
 ## Constraints
 

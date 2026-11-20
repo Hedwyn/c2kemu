@@ -771,6 +771,23 @@ test "forced SOC: result after S+H and conversion, flag at the end" {
     try testing.expectEqual(never, f.adc.cyclesUntilChange());
 }
 
+test "plugin input is queried at the end of the sample window, not at the trigger" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    var driver: analog.RampDriver = .{ .to_uv = 3_300_000, .period_ps = 1_000_000_000, .with_slope = false };
+    f.inputs = .{ .entries = &.{.{ .pin = "A3", .source = .{ .plugin = .{ .driver = .of(analog.RampDriver, &driver), .pin = "A3" } } }} };
+    f.setUp();
+    f.setSoc(0, 3, 14, 0);
+    f.poke("SOCFRC1", 1);
+    f.adc.tick(1000);
+    // Sample window ends trigger_latency + 15 cycles after the start, 10 ns each.
+    const sample_ps: u64 = (trigger_latency + 15) * 10_000;
+    try testing.expectEqual(sample_ps, driver.last_query_ps);
+    const expected_uv: i128 = analog.evaluate(.{ .ramp = .{ .from_uv = 0, .to_uv = 3_300_000, .period_ps = 1_000_000_000 } }, sample_ps);
+    const code = @divFloor(expected_uv * 4095 * 2 + analog.full_scale_uv, 2 * analog.full_scale_uv);
+    try testing.expectEqual(code, f.adc.results[0]);
+}
+
 test "unconnected input converts to mid-scale" {
     var f: Fixture = undefined;
     f.init(.f28004x);

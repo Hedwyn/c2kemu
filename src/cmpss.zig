@@ -969,6 +969,56 @@ test "a ramping input trips at the crossing time" {
     try testing.expectEqual(1, f.peek(0, "COMPSTS") & 1);
 }
 
+/// First cycle (up to `limit`) at which the high comparator reads tripped.
+fn firstTripCycle(f: *Fixture, limit: u64) ?u64 {
+    for (1..limit + 1) |cycle| {
+        f.run(0, 1);
+        if (f.peek(0, "COMPSTS") & 1 != 0) return cycle;
+    }
+    return null;
+}
+
+test "a plugin ramp trips at the cycle of the scripted ramp, with or without slope" {
+    const period_ps: u64 = 1_000_000_000;
+    var scripted: Fixture = undefined;
+    scripted.setUp();
+    const entries = [_]analog.Entry{.{ .pin = "A2/B6", .source = .{ .ramp = .{ .from_uv = 0, .to_uv = 3_300_000, .period_ps = period_ps } } }};
+    scripted.stimuli.entries = &entries;
+    scripted.poke(0, "DACHVALS", 2048);
+    scripted.poke(0, "COMPCTL", com_dace | (2 << 2));
+    const expected = firstTripCycle(&scripted, 60_000).?;
+
+    for ([_]bool{ true, false }) |with_slope| {
+        var driver: analog.RampDriver = .{ .to_uv = 3_300_000, .period_ps = period_ps, .with_slope = with_slope };
+        var f: Fixture = undefined;
+        f.setUp();
+        const plugin_entries = [_]analog.Entry{.{ .pin = "A2/B6", .source = .{ .plugin = .{ .driver = .of(analog.RampDriver, &driver), .pin = "A2/B6" } } }};
+        f.stimuli.entries = &plugin_entries;
+        f.poke(0, "DACHVALS", 2048);
+        f.poke(0, "COMPCTL", com_dace | (2 << 2));
+        try testing.expectEqual(expected, firstTripCycle(&f, 60_000).?);
+    }
+}
+
+test "a plugin slope lets the comparator skip ahead, no slope forces cycle polling" {
+    var f: Fixture = undefined;
+    f.setUp();
+    var predicted: analog.RampDriver = .{ .to_uv = 3_300_000, .period_ps = 1_000_000_000, .with_slope = true };
+    const entries = [_]analog.Entry{.{ .pin = "A2/B6", .source = .{ .plugin = .{ .driver = .of(analog.RampDriver, &predicted), .pin = "A2/B6" } } }};
+    f.stimuli.entries = &entries;
+    f.poke(0, "DACHVALS", 2048);
+    f.poke(0, "COMPCTL", com_dace | (2 << 2));
+    f.run(0, 100);
+    try testing.expect(f.module(0).cyclesUntilChange() > 1000);
+
+    var blind: analog.RampDriver = .{ .to_uv = 3_300_000, .period_ps = 1_000_000_000, .with_slope = false };
+    const blind_entries = [_]analog.Entry{.{ .pin = "A2/B6", .source = .{ .plugin = .{ .driver = .of(analog.RampDriver, &blind), .pin = "A2/B6" } } }};
+    f.stimuli.entries = &blind_entries;
+    f.poke(0, "DACHVALS", 2049);
+    f.run(0, 100);
+    try testing.expectEqual(1, f.module(0).cyclesUntilChange());
+}
+
 test "digital filter needs the threshold of samples" {
     var f: Fixture = undefined;
     f.setUp();

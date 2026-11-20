@@ -57,13 +57,17 @@ seed = 1                                              # noise generator seed
 A0 = 1650                                             # constant
 A1 = { from_mv = 0, to_mv = 3300, period = "10ms" }   # repeating ramp
 B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
+B4 = { source = "plugin", model = "thermistor", params = { beta = 3950 } }   # plugin
 ```
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `seed` | integer | `0` | seed of the noise; a run is repeatable for a given seed |
 | `<pin>` | integer or inline table | | an integer is a constant, in mV. A table holds one of `mv` (constant), `from_mv` + `to_mv` + `period` (sawtooth, `period` a duration string), or `table` (list of `["time", mV]` pairs by increasing time, linear in between, first and last values held) |
-| `noise_mv` | integer | `0` | in a table: peak of the uniform noise added to every sample |
+| `noise_mv` | integer | `0` | in a table: peak of the uniform noise added to every sample, whatever the source |
+| `source` | string | | in a table: `"plugin"` takes the voltage from a compiled-in [plugin](../how-to/plugins.md#drive-an-analog-pin) with the analog input role |
+| `model` | string | required with `source` | plugin name |
+| `params` | inline table | `{}` | parameters of the plugin, as for a [participant](#participant) |
 
 ## `[gpio]`
 

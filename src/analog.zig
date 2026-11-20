@@ -3,8 +3,8 @@
 //!
 //! Firmware reads sensors through the ADC; without a model of the circuit
 //! around the device, the board file says what each analog pin carries over
-//! emulated time: a constant, a repeating ramp or a table of points, with
-//! optional noise. A pin nobody describes sits at mid-scale.
+//! emulated time: a constant, a repeating ramp, a table of points or a plugin,
+//! with optional noise. A pin nobody describes sits at mid-scale.
 //!
 //! Pins are named after the ADC channels they feed (`A0`, `B15`). Several
 //! channels can share one pin (`A2/B6` on F28004x): the device lists these
@@ -25,6 +25,45 @@ pub const idle_uv: i64 = full_scale_uv / 2;
 
 pub const Point = struct { time_ps: u64, uv: i64 };
 
+/// How the noise-free voltage of a stimulus evolves from a time on.
+pub const Trend = struct {
+    /// Microvolts per picosecond.
+    slope: f64,
+    /// Time up to which the slope holds, null when it holds for ever.
+    until_ps: ?u64,
+};
+
+/// Plugin giving the voltage of one pin. Queries come from the ADC at the end
+/// of the sample window and from the comparators, in no guaranteed time order.
+pub const Driver = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Voltage of `pin` at `now_ps`, in microvolts.
+        microvolts: *const fn (ptr: *anyopaque, now_ps: u64, pin: [*:0]const u8) i64,
+        /// Slope of the voltage at `now_ps` and how long it holds.
+        trend: *const fn (ptr: *anyopaque, now_ps: u64, pin: [*:0]const u8) Trend,
+    };
+
+    /// Driver of `ptr`, whose type has `microvolts(now_ps, pin)` and
+    /// `trend(now_ps, pin)`.
+    pub fn of(comptime T: type, ptr: *T) Driver {
+        const adapter = struct {
+            fn microvolts(p: *anyopaque, now_ps: u64, pin: [*:0]const u8) i64 {
+                const self: *T = @ptrCast(@alignCast(p));
+                return self.microvolts(now_ps, pin);
+            }
+            fn trendOf(p: *anyopaque, now_ps: u64, pin: [*:0]const u8) Trend {
+                const self: *T = @ptrCast(@alignCast(p));
+                return self.trend(now_ps, pin);
+            }
+            const table: VTable = .{ .microvolts = microvolts, .trend = trendOf };
+        };
+        return .{ .ptr = ptr, .vtable = &adapter.table };
+    }
+};
+
 pub const Source = union(enum) {
     constant: i64,
     /// Sawtooth from `from_uv` to `to_uv` every `period_ps`.
@@ -32,6 +71,8 @@ pub const Source = union(enum) {
     /// Linear interpolation between points sorted by time; the first and last
     /// values hold outside the table.
     table: []const Point,
+    /// Voltage given by a plugin, which is told the pin it serves.
+    plugin: struct { driver: Driver, pin: [:0]const u8 },
 };
 
 pub const Entry = struct {
@@ -91,8 +132,9 @@ pub fn memberOf(group: []const u8, name: []const u8) bool {
     return false;
 }
 
-fn evaluate(source: Source, time_ps: u64) i64 {
+pub fn evaluate(source: Source, time_ps: u64) i64 {
     switch (source) {
+        .plugin => |plugin| return plugin.driver.vtable.microvolts(plugin.driver.ptr, time_ps, plugin.pin.ptr),
         .constant => |uv| return uv,
         .ramp => |ramp| {
             if (ramp.period_ps == 0) return ramp.from_uv;
@@ -116,18 +158,17 @@ fn evaluate(source: Source, time_ps: u64) i64 {
     }
 }
 
-/// How the noise-free voltage of a stimulus evolves from a time on.
-pub const Trend = struct {
-    /// Microvolts per picosecond.
-    slope: f64,
-    /// Time up to which the slope holds, null when it holds for ever.
-    until_ps: ?u64,
-};
-
 /// Slope of `source` at `time_ps` and how long it lasts: a ramp holds its
-/// slope until it wraps, a table until the end of its segment.
+/// slope until it wraps, a table until the end of its segment, a plugin as it
+/// declares (a slope that does not hold past `time_ps` is polled every cycle).
 pub fn trend(source: Source, time_ps: u64) Trend {
     switch (source) {
+        .plugin => |plugin| {
+            const declared = plugin.driver.vtable.trend(plugin.driver.ptr, time_ps, plugin.pin.ptr);
+            if (!std.math.isFinite(declared.slope)) return .{ .slope = 0, .until_ps = time_ps +| 1 };
+            const until = declared.until_ps orelse return declared;
+            return .{ .slope = declared.slope, .until_ps = @max(until, time_ps +| 1) };
+        },
         .constant => return .{ .slope = 0, .until_ps = null },
         .ramp => |ramp| {
             if (ramp.period_ps == 0) return .{ .slope = 0, .until_ps = null };
@@ -148,6 +189,27 @@ pub fn trend(source: Source, time_ps: u64) Trend {
         },
     }
 }
+
+/// Plugin stand-in for tests: a ramp of `to_uv` over `period_ps` that records
+/// the last time it was asked for a voltage, with or without a slope to offer.
+pub const RampDriver = struct {
+    to_uv: i64,
+    period_ps: u64,
+    with_slope: bool,
+    last_query_ps: u64 = 0,
+
+    pub fn microvolts(self: *RampDriver, now_ps: u64, _: [*:0]const u8) i64 {
+        self.last_query_ps = now_ps;
+        return evaluate(.{ .ramp = .{ .from_uv = 0, .to_uv = self.to_uv, .period_ps = self.period_ps } }, now_ps);
+    }
+
+    pub fn trend(self: *RampDriver, now_ps: u64, _: [*:0]const u8) Trend {
+        if (!self.with_slope) return .{ .slope = 0, .until_ps = now_ps + 1 };
+        return analog_trend(.{ .ramp = .{ .from_uv = 0, .to_uv = self.to_uv, .period_ps = self.period_ps } }, now_ps);
+    }
+};
+
+const analog_trend = trend;
 
 const testing = std.testing;
 
@@ -196,4 +258,32 @@ test "trend gives the slope and its validity" {
     try testing.expectEqual(10.0, trend(table, 150).slope);
     try testing.expectEqual(200, trend(table, 150).until_ps.?);
     try testing.expectEqual(0.0, trend(table, 300).slope);
+}
+
+const TestSteps = struct {
+    calls: u32 = 0,
+
+    fn microvolts(self: *TestSteps, now_ps: u64, pin: [*:0]const u8) i64 {
+        self.calls += 1;
+        return if (std.mem.eql(u8, std.mem.span(pin), "A0")) @intCast(now_ps) else -1;
+    }
+
+    fn trend(_: *TestSteps, now_ps: u64, _: [*:0]const u8) Trend {
+        return .{ .slope = 1, .until_ps = now_ps };
+    }
+};
+
+test "plugin source: voltage with noise on top, trend validity clamped past now" {
+    var steps: TestSteps = .{};
+    const analog: Analog = .{ .seed = 3, .entries = &.{
+        .{ .pin = "A0", .source = .{ .plugin = .{ .driver = .of(TestSteps, &steps), .pin = "A0" } } },
+        .{ .pin = "A1", .source = .{ .plugin = .{ .driver = .of(TestSteps, &steps), .pin = "A1" } }, .noise_uv = 5 },
+    } };
+    try testing.expectEqual(1234, analog.microvolts(0, 0, 1234));
+    try testing.expectEqual(1, steps.calls);
+    const noisy = analog.microvolts(0, 1, 0);
+    try testing.expect(noisy >= -6 and noisy <= 4);
+    const t = trend(analog.entries[0].source, 500);
+    try testing.expectEqual(1.0, t.slope);
+    try testing.expectEqual(501, t.until_ps.?);
 }

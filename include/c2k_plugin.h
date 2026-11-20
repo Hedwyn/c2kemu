@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define C2K_PLUGIN_ABI_VERSION 2u
+#define C2K_PLUGIN_ABI_VERSION 3u
 
 /* Emulated time of a call. */
 typedef struct c2k_time {
@@ -60,6 +60,7 @@ typedef enum c2k_role {
     C2K_ROLE_CAN_NODE = 2,
     C2K_ROLE_CAN_TAP = 3,
     C2K_ROLE_GPIO_INPUT = 4,
+    C2K_ROLE_ANALOG_INPUT = 5,
 } c2k_role;
 
 typedef enum c2k_reset_kind {
@@ -150,6 +151,23 @@ typedef struct c2k_gpio_input_ops {
     uint64_t (*next_edge_ps)(void *instance, c2k_time now);
 } c2k_gpio_input_ops;
 
+/* Analog input callbacks: the plugin drives the voltage of an analog pin the
+ * device reads (ADC, comparators). Both are called by the emulator, never from
+ * within a plugin call. Times are emulated picoseconds; queries are not made
+ * in increasing time order. */
+typedef struct c2k_analog_input_ops {
+    /* Voltage of `pin` at `now_ps`, in microvolts. `pin` is the pin or pin
+     * group of the board file entry ("A0", "A2/B6"). The ADC asks for the
+     * voltage at the end of the sample window of the SOC, not at its trigger. */
+    int64_t (*microvolts)(void *instance, uint64_t now_ps, const char *pin);
+    /* Slope of the voltage at `now_ps`, in microvolts per picosecond, and the
+     * time up to which it holds (UINT64_MAX for ever). The comparators predict
+     * their crossings from it; a plugin that cannot predict reports a slope of
+     * 0 valid until now_ps + 1, which the emulator polls every cycle. May be
+     * NULL, with the same effect. */
+    void (*slope)(void *instance, uint64_t now_ps, const char *pin, double *uv_per_ps, uint64_t *valid_until_ps);
+} c2k_analog_input_ops;
+
 typedef struct c2k_plugin {
     uint32_t abi_version;
     /* Model name in board files, unique among compiled-in plugins. */
@@ -165,6 +183,7 @@ typedef struct c2k_plugin {
     const void *can_node;
     const void *can_tap;
     const c2k_gpio_input_ops *gpio_input;
+    const c2k_analog_input_ops *analog_input;
 } c2k_plugin;
 
 #ifdef __cplusplus

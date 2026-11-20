@@ -130,7 +130,7 @@ cycle       182709 0.010298120000 s: i2c.I2CA: S 0x50 W A 0x00 A 0x00 A 0xde A 0
 The first read returns `0xff` bytes: the part is blank, so the firmware keeps
 its defaults and writes them. The magic `0xC0DE`, kp `0x00C8` (200), ki `5`,
 setpoint `0x0050` (8.0 A), boot count `1` and a checksum follow. After the
-write cycle, the pins show the PWM starting at about 20.4 ms, once the
+write cycle, the pins show the PWM starting at about 20.5 ms, once the
 calibration and the self-test have passed.
 
 Run the same command again, without the `rm`: the read now returns the
@@ -146,11 +146,13 @@ zig-out/bin/c2kemu examples/control_loop/f28004x/control_loop.out \
     --board examples/control_loop/board.toml --max_time 120ms \
     --vcd control_loop.vcd --vcd_mark controlIsr \
     --vcd_signals 'gpio.GPIO0,gpio.GPIO1,gpio.GPIO2,gpio.GPIO4,epwm1.SOCA,cmpss1.CTRIPH,cpu.int_depth,marker.controlIsr'
-gtkwave control_loop.vcd
+gtkwave control_loop.vcd examples/control_loop/startup.gtkw
 ```
 
-Add the signals to the wave pane, then zoom in on the first millisecond after
-the PWM starts, at about 20.4 ms:
+`startup.gtkw` is a GTKWave save file that lists the signals and zooms on the
+first periods after the PWM starts, at about 20.5 ms:
+
+![GTKWave showing the ISR marker, SOCA and the PWM outputs of the three phases](../images/control-loop-startup.png)
 
 * `marker.controlIsr` pulses once per period, every 20 us. The ISR period is
   the PWM period: it is the ADC conversion, triggered by `epwm1.SOCA`, that
@@ -163,7 +165,11 @@ the PWM starts, at about 20.4 ms:
   and the phase shifts are for. `GPIO1` is the complement of `GPIO0`: the gap
   between the fall of one and the rise of the other is the 100 ns dead band.
 
-Then go to 90.75 ms: `cmpss1.CTRIPH` rises, and every PWM output falls within
+Then open `examples/control_loop/trip.gtkw`, which shows 90.75 ms:
+
+![GTKWave showing CTRIPH rising and the PWM outputs falling](../images/control-loop-trip.png)
+
+`cmpss1.CTRIPH` rises, and every PWM output falls within
 a few cycles of it. The trip does not depend on the ISR: the comparator, the
 X-BAR and the ePWM digital compare act alone, and the outputs stay low.
 `--log_pins` prints the same moment, as the last line before the end of the
