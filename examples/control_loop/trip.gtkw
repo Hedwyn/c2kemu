@@ -1,0 +1,13 @@
+[*] control_loop: overcurrent trip at about 90.75 ms
+[size] 1700 560
+[sst_width] 1
+[signals_width] 170
+[timestart] 90725000000
+*-23.400000 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+@28
+cmpss1.CTRIPH
+marker.controlIsr
+gpio.GPIO4
+gpio.GPIO2
+gpio.GPIO0
+gpio.GPIO1
