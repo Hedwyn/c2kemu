@@ -51,6 +51,8 @@ Default selection: `gpio.*,marker.*`.
 | 4 | emulation error |
 | 5 | `--max_time` |
 | 6 | Ctrl-C |
+| 7 | the lockstep master left (closed the connection or sent `bye`) |
+| 8 | lockstep grant timeout (`--lockstep_timeout`) |
 
 ## Selection patterns
 

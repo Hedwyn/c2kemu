@@ -64,6 +64,7 @@ pub const affinity = @import("affinity.zig");
 pub const pacing = @import("pacing.zig");
 pub const wallclock = @import("wallclock.zig");
 pub const vbus = @import("vbus/root.zig");
+pub const lockstep = @import("lockstep/root.zig");
 pub const board = @import("board/root.zig");
 
 test {

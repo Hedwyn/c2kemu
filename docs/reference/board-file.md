@@ -93,6 +93,26 @@ A pin the firmware drives as an output shows its own output, and a pin muxed
 to a peripheral output shows that output; the level applies again when the pin
 is released.
 
+## `[lockstep]`
+
+What a [lockstep](lockstep.md) master drives and watches. Used with
+`--lockstep` only; without it, the inputs sit at their idle level (a pin low,
+an analog pin at mid-scale).
+
+```toml
+[lockstep]
+inputs = ["analog.A2", "gpio.GPIO8"]
+outputs = ["gpio.GPIO0", "epwm1.A", "dac.DACA"]
+```
+
+| Key | Type | Description |
+|---|---|---|
+| `inputs` | array of strings | pins the master stimulates: `analog.<pin>` (ADC channel name, as in `[analog]`) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]` or `[gpio]`, nor a participant |
+| `outputs` | array of strings | traced signals the master receives, named as in [Traced signals](signals.md) (`gpio.GPIO12`, `epwm1.A`, `dac.DACA`). A name that is not a signal of the device stops the run at startup |
+
+The master addresses inputs and outputs by their index in these lists (the
+`bindings` frame carries the names).
+
 ## `[identity]`
 
 Device identification registers firmware reads (`SysCtl_getDeviceParametric()`,

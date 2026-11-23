@@ -331,7 +331,40 @@ pub fn build(b: *std.Build) void {
     run_eeprom_tests.setCwd(b.path("."));
     run_eeprom_tests.has_side_effects = true;
 
+    // Lockstep run mode, against the emulator executable with the test plant
+    // plugin compiled in (optimized: the tests run `control_loop` for ms of
+    // emulated time, with a round trip per grant).
+    const plant_registry = pluginRegistry(b, plugin_api, &.{b.path("plugins/test/plant.zig")}, target, .ReleaseFast);
+    const plant_exe = b.addExecutable(.{
+        .name = "c2kemu_plant",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "c2kemu", .module = mod },
+                .{ .name = "parser", .module = easycli },
+                .{ .name = "plugin_registry", .module = plant_registry },
+            },
+        }),
+    });
+    const lockstep_options = b.addOptions();
+    lockstep_options.addOptionPath("emulator", plant_exe.getEmittedBin());
+    const lockstep_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("plugins/test/lockstep_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c2kemu", .module = mod }},
+    }) });
+    lockstep_tests.root_module.addOptions("build_options", lockstep_options);
+    const run_lockstep_tests = b.addRunArtifact(lockstep_tests);
+    run_lockstep_tests.setCwd(b.path("."));
+    run_lockstep_tests.has_side_effects = true;
+    const lockstep_step = b.step("test-lockstep", "Run the lockstep tests against the emulator executable");
+    lockstep_step.dependOn(&run_lockstep_tests.step);
+
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_lockstep_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);

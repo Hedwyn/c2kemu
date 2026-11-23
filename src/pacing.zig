@@ -66,6 +66,16 @@ pub const Mode = enum {
     /// Emulated time kept within one slice of the wall clock map. The default
     /// with a host interface.
     accurate,
+    /// No wall clock at all: an external master grants emulated time
+    /// (`lockstep.zig`), which only passes when it says so. Nothing that
+    /// depends on host time (host CAN interfaces) is allowed.
+    lockstep,
+
+    /// Whether the run is related to the wall clock: pacing, host polls,
+    /// background output.
+    pub fn followsWallClock(self: Mode) bool {
+        return self == .lazy or self == .accurate;
+    }
 };
 
 /// Host frame handled after its due time.

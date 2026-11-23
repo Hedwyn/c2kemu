@@ -100,6 +100,9 @@ pub const Input = struct {
     driver: Driver,
     /// Time of the next change, null once the driver has none.
     next_ps: ?u64 = null,
+    /// The driver can get changes at any time (a lockstep master's input):
+    /// `Inputs.refreshLive` asks it for its next edge again.
+    live: bool = false,
 };
 
 /// Drivers of the pins of a board, applied to the GPIO block as time passes.
@@ -123,6 +126,14 @@ pub const Inputs = struct {
             if (earliest == null or at < earliest.?) earliest = at;
         }
         return earliest;
+    }
+
+    /// Asks the drivers that can get changes at any time (`Input.live`) for
+    /// their next edge again.
+    pub fn refreshLive(self: *Inputs, now: Time) void {
+        for (self.entries) |*entry| {
+            if (entry.live) entry.next_ps = entry.driver.vtable.next_edge_ps(entry.driver.ptr, now);
+        }
     }
 
     /// Applies the edges due at `now`.

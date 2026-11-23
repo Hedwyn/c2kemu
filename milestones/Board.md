@@ -92,7 +92,6 @@ kanban-plugin: board
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
 - [ ] [[M14.5 Plant plugin example and tutorial]] #M14
 - [ ] [[M14.4 FMI co-simulation adapter]] #M14
-- [ ] [[M14.3 Lockstep run mode]] #M14
 - [ ] [[M14 Co-simulation]] #M14
 - [ ] Pacing wake-up jitter: waits of `accurate` pacing end up to ~1.3 ms late at any load (0.3 % load image too), so paced `control_loop` sends 1-7 of 497 CAN frames late by up to 1.7 ms over 5 s; look at timer slack, a busy-wait tail before the deadline, scheduling class #M8
 - [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
@@ -126,6 +125,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M14.3 Lockstep run mode]] #M14
 - [x] [[M14.2 Output tap roles]] #M14
 - [x] [[M14.1 Analog input plugin role]] #M14
 - [x] [[M11.17 Observable-only device events]] #M11

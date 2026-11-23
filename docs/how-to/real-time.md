@@ -13,9 +13,11 @@ measures timeouts and periods on wall-clock time.
 | `fast` | as fast as the host allows, unrelated to the wall clock | runs without host interface: tests, CI, waveform captures |
 | `lazy` | free-running, held back only when a frame is sent to the host | firmware mostly sending (heartbeats, periodic status) |
 | `accurate` | within one slice of the wall clock, all the time | request / response protocols with timeouts (flashing tools, diagnostics) |
+| `lockstep` | no wall clock: an external master grants emulated time | co-simulation with a circuit simulator or a test bench (see [Lockstep session](../reference/lockstep.md)) |
 
 The default is `accurate` when a host interface is attached (`--can`), `fast`
-otherwise.
+otherwise. `--lockstep` selects `lockstep`; it excludes `--can`, which runs on
+the wall clock.
 
 ```mermaid
 flowchart TD
@@ -65,6 +67,24 @@ replies. It needs one core and leaves the host mostly idle.
 ```
 zig-out/bin/c2kemu fw.out --can MCANA:vcan0 --real_time_mode lazy
 ```
+
+## `lockstep`
+
+Emulated time only passes when an external master grants it: the master says
+"run until `t`", gives the inputs the device sees (pin levels, voltages) and
+receives the outputs. Nothing depends on the wall clock, so the run is
+repeatable whatever the load of the host, and the emulator waits as long as the
+master needs (`--lockstep_timeout`). The price is a round trip per grant: use
+the largest step the plant model allows.
+
+```
+zig-out/bin/c2kemu fw.out --board board.toml --lockstep 5555
+```
+
+The signals the master drives and watches are set in the board file
+([`[lockstep]`](../reference/board-file.md#lockstep)); the protocol and its
+caveats (one step of latency, time quantised to SYSCLK cycles) are in
+[Lockstep session](../reference/lockstep.md).
 
 ## Figures
 

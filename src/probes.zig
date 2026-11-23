@@ -19,7 +19,7 @@ const Cpu = cpu_mod.Cpu;
 const Address = @import("memory.zig").Address;
 
 /// Values of `cpu.stop_reason`.
-pub const StopReason = enum(u3) {
+pub const StopReason = enum(u4) {
     running = 0,
     /// ESTOP0 / ESTOP1 software breakpoint.
     software_breakpoint = 1,
@@ -32,6 +32,10 @@ pub const StopReason = enum(u3) {
     time_limit = 5,
     /// Stopped by the user (Ctrl-C).
     interrupted = 6,
+    /// Lockstep: the master closed the connection or ended the run.
+    master_disconnect = 7,
+    /// Lockstep: no grant from the master within the timeout.
+    grant_timeout = 8,
 };
 
 pub const RunState = struct {

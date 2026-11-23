@@ -47,6 +47,9 @@ const slice_cycles: u64 = 1_000_000;
 /// SYSCLK goes from 10 MHz out of reset to 200 MHz.
 const default_paced_slice_ps: u64 = 100_000_000;
 
+/// Longest wait for a lockstep grant without `--lockstep_timeout`.
+const default_lockstep_timeout_ns: u64 = 10_000_000_000;
+
 /// Signals exported to VCD without `--vcd_signals`: pins, and markers, which
 /// only exist when requested.
 const default_vcd_signals = [_][]const u8{ "gpio.*", "marker.*" };
@@ -77,6 +80,8 @@ const Options = struct {
     real_time_mode: ?emu.pacing.Mode = null,
     real_time_resolution: ?[]const u8 = null,
     real_time_cpu: ?[]const u8 = null,
+    lockstep: ?[]const u8 = null,
+    lockstep_timeout: ?[]const u8 = null,
     dap: ?[]const u8 = null,
 };
 
@@ -103,9 +108,11 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
     .{ .name = "can", .help = "Bridges CAN modules (MCAN, DCAN) to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0, CANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "can_bit_rate", .help = "Windows (PCAN): bit rate of the host CAN channels opened by --can, in bit/s (default: 500000); ignored on Linux, where the interface sets it" },
-    .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock) (default: accurate with --can, fast otherwise)" },
+    .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock), lockstep (an external master grants emulated time, set by --lockstep) (default: accurate with --can, lockstep with --lockstep, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
+    .{ .name = "lockstep", .help = "Lockstep run mode: waits for a master that owns emulated time on a TCP port of the loopback interface (e.g. 5555, 0 for a free port) or a Unix socket (unix:<path>); the master grants \"run until t\", supplies pin levels and voltages and receives what the device drives (board file [lockstep] section). No wall clock: not combined with --can" },
+    .{ .name = "lockstep_timeout", .help = "Lockstep mode: longest wait for the next grant before the run stops, e.g. 10s, 0s for none (default: 10s, none with --dap)" },
     .{ .name = "dap", .help = "Serves a debugger (Debug Adapter Protocol) on stdio or on a local TCP port (e.g. 4711); the run waits at its entry point until the debugger is configured. Without a program, the debugger launches one (launch request, options under their command-line names); with a program, it attaches to it. Not combined with --stop_at nor --vcd_mark" },
 };
 
@@ -281,6 +288,40 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         periph.setIdentity(b.identity);
         for (periph.i2cs(), b.i2c_buses) |*controller, *bus| controller.bus = bus;
     }
+    // Lockstep: no wall clock, so nothing that runs on it.
+    const lockstep_spec: ?emu.lockstep.transport.Endpoint = if (options.lockstep) |text| emu.lockstep.transport.Endpoint.parse(text) orelse
+        return failure.fail("invalid --lockstep {s}: expected a TCP port (e.g. 5555, 0 for a free one) or unix:<path>", .{text}) else null;
+    if (options.real_time_mode == .lockstep and options.lockstep == null) {
+        return failure.fail("--real_time_mode lockstep needs --lockstep <port | unix:path>", .{});
+    }
+    if (options.lockstep != null) {
+        if (options.real_time_mode) |mode| if (mode != .lockstep) {
+            return failure.fail("--lockstep runs in the lockstep real-time mode, not {t}", .{mode});
+        };
+        if (options.can != null) return failure.fail("--can is not available with --lockstep: host CAN interfaces run on the wall clock", .{});
+        if (options.real_time_resolution != null or options.real_time_cpu != null) {
+            return failure.fail("--real_time_resolution and --real_time_cpu do not apply to --lockstep (no wall clock)", .{});
+        }
+    }
+    const lockstep_timeout_ns: ?u64 = if (options.lockstep_timeout) |text| blk: {
+        if (options.lockstep == null) return failure.fail("--lockstep_timeout needs --lockstep", .{});
+        const ps = emu.timebase.parseDuration(text) catch
+            return failure.fail("invalid --lockstep_timeout {s}: expected a number with a unit, s, ms, us or ns (e.g. 10s, 0s for none)", .{text});
+        break :blk if (ps == 0) null else ps / 1000;
+    } else if (session.dap != null) null else default_lockstep_timeout_ns;
+    // Waiting for the master is the last step of the setup; the port is known
+    // (and connections queue) from now on.
+    var lockstep_listener: ?emu.lockstep.transport.Listener = null;
+    defer if (lockstep_listener) |*listener| listener.close(io);
+    if (lockstep_spec) |endpoint| {
+        lockstep_listener = emu.lockstep.transport.Listener.open(io, endpoint) catch |err|
+            return failure.fail("--lockstep {s}: {t}", .{ options.lockstep.?, err });
+        switch (endpoint) {
+            .tcp => try out.print("lockstep: waiting for the master on 127.0.0.1:{d}\n", .{lockstep_listener.?.port()}),
+            .unix => |path| try out.print("lockstep: waiting for the master on {s}\n", .{path}),
+        }
+        try out.flush();
+    }
     var bridges: std.ArrayList(*CanBridge) = .empty;
     defer for (bridges.items) |bridge| bridge.host.close();
     if (options.can) |text| {
@@ -299,16 +340,16 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             try bridges.append(arena, bridge);
         }
     }
-    const real_time_mode: emu.pacing.Mode = options.real_time_mode orelse
+    const real_time_mode: emu.pacing.Mode = if (lockstep_spec != null) .lockstep else options.real_time_mode orelse
         if (bridges.items.len != 0) .accurate else .fast;
     switch (real_time_mode) {
         .fast => if (bridges.items.len != 0) try out.print("warning: real-time mode fast with --can: the emulator and the host run on unrelated clocks\n", .{}),
-        .lazy => {},
+        .lazy, .lockstep => {},
         .accurate => if (options.real_time_mode == null) try out.print("real-time mode: accurate (host CAN interface attached)\n", .{}),
     }
     // Paced runs: the emulation thread stays on one core (see `affinity.zig`).
     var placement: ?emu.affinity.Placement = null;
-    if (real_time_mode != .fast) {
+    if (real_time_mode.followsWallClock()) {
         const text = options.real_time_cpu;
         const pinned = text == null or !std.mem.eql(u8, text.?, "none");
         const cpu = if (text) |t| std.fmt.parseInt(usize, t, 10) catch null else emu.affinity.currentCpu();
@@ -400,7 +441,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     // Paced runs: the run's text output and exports are written by a background
     // thread, so that the emulation thread never blocks on them. The thread owns
     // `out` while it runs: during the run, text goes to `run_out`.
-    const paced = real_time_mode != .fast;
+    const paced = real_time_mode.followsWallClock();
     var spool_thread: emu.util.SpoolThread = try .init();
     defer spool_thread.deinit(arena);
     var run_out_buffer: [4096]u8 = undefined;
@@ -470,6 +511,19 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         try b.attachI2cTap(i2c_bus.name, .of(SignalTap, signals));
     };
     if (board) |b| try b.taps.connect(arena, &bus);
+    var lockstep_session: emu.lockstep.Session = undefined;
+    var lockstep_active = false;
+    defer if (lockstep_active) lockstep_session.deinit();
+    if (lockstep_spec != null) {
+        const wiring: emu.lockstep.Wiring = if (board) |b| b.lockstep else .{};
+        // The link comes with the master, once the setup is known to hold.
+        lockstep_session = try .init(std.heap.smp_allocator, undefined, wiring, lockstep_timeout_ns);
+        lockstep_active = true;
+        lockstep_session.connect(&bus) catch |err| switch (err) {
+            error.UnknownSignal => return failure.fail("board file [lockstep].outputs: unknown signal '{s}' (traced signals are listed in docs/reference/signals.md)", .{lockstep_session.unknown_output}),
+            else => return err,
+        };
+    }
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(run_out, bus.signals.items, &log_buffer);
     const log_pins = options.log_pins;
@@ -529,13 +583,14 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .reset_controller = &periph.reset_controller,
         .mem = &mem,
         .can_bridges = bridges.items,
-        .pacer = if (real_time_mode != .fast) &pacer else null,
+        .pacer = if (paced) &pacer else null,
         .real_time_mode = real_time_mode,
         .paced_slice_ps = paced_slice_ps,
         .control = if (session.dap != null) &control else null,
+        .lockstep = if (lockstep_active) &lockstep_session else null,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
-    if (real_time_mode != .fast) for (bridges.items) |bridge| {
+    if (paced) for (bridges.items) |bridge| {
         bridge.node.timing = .{
             .pacer = &pacer,
             .mode = real_time_mode,
@@ -543,6 +598,23 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             .on_lag = bridge.lag_log.handler(),
         };
     };
+    var lockstep_stream: emu.lockstep.transport.StreamLink = undefined;
+    var lockstep_connected = false;
+    defer if (lockstep_connected) lockstep_stream.close();
+    if (lockstep_listener) |*listener| {
+        const stream = listener.accept(io) catch |err| return failure.fail("lockstep: accepting the master: {t}", .{err});
+        lockstep_stream.init(io, stream);
+        lockstep_connected = true;
+        lockstep_session.link = lockstep_stream.link();
+        lockstep_session.handshake() catch |err| switch (err) {
+            error.Protocol => return failure.fail("lockstep: {s}", .{lockstep_session.failure.?.text()}),
+            error.Disconnected => return failure.fail("lockstep: the master left during the handshake", .{}),
+            error.GrantTimeout => return failure.fail("lockstep: no hello from the master within the timeout", .{}),
+            else => return err,
+        };
+        try out.print("lockstep: master connected\n", .{});
+        try out.flush();
+    }
     catchInterrupt();
     const wall_start = Io.Clock.awake.now(io);
     pacer = .start(io, time.nowPs());
@@ -578,13 +650,18 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         run_out.flush() catch {};
         spool_thread.stop();
         run_state.stop(.fault);
+        if (lockstep_active and err != error.LockstepProtocol) lockstep_session.finish(@intFromEnum(emu.probes.StopReason.fault), time.nowPs());
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, options.flash_image);
-        if (hook_table.failure) |hook_failure| try out.print("hook {s} failed: {t}\n", .{ hook_failure.hook, hook_failure.err });
-        if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
-        if (mem.fetch(cpu.pc)) |words| {
-            try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
-        } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });
+        if (err == error.LockstepProtocol) {
+            try out.print("lockstep: {s}\n", .{lockstep_session.failure.?.text()});
+        } else {
+            if (hook_table.failure) |hook_failure| try out.print("hook {s} failed: {t}\n", .{ hook_failure.hook, hook_failure.err });
+            if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
+            if (mem.fetch(cpu.pc)) |words| {
+                try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
+            } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });
+        }
         for (bus_logs.items) |log| log.finish() catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         try out.flush();
@@ -595,6 +672,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     try run_out.flush();
     spool_thread.stop();
     run_state.stop(reason);
+    if (lockstep_active) lockstep_session.finish(@intFromEnum(reason), time.nowPs());
     for (bus_logs.items) |log| try log.finish();
     for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
@@ -615,6 +693,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         if (bridge.lag_log.err) |err| return err;
         try bridge.writeReport(out);
     }
+    if (lockstep_active) try out.print("lockstep: {d} grants\n", .{lockstep_session.grants});
     if (run.pacer) |p| {
         try out.print("real time ({t}, slices of ", .{real_time_mode});
         try emu.timebase.formatSeconds(run.paced_slice_ps, out);
@@ -793,6 +872,8 @@ const Run = struct {
     /// Set when a debugger is attached: the CPU stops and resumes at its
     /// request. Not combined with markers or a stop address.
     control: ?*emu.debug_control.Control = null,
+    /// Set in lockstep mode: the master grants the time the CPU runs.
+    lockstep: ?*emu.lockstep.Session = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -810,13 +891,26 @@ const Run = struct {
         var fd_warned = false;
         // A debugger first sets its breakpoints.
         if (self.control) |control| if (!try self.debugStop(control, .entry)) return .interrupted;
-        const reason: emu.probes.StopReason = while (true) {
+        const reason: emu.probes.StopReason = run: while (true) {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
             if (interrupt_requested.load(.monotonic)) break .interrupted;
             if (self.control) |control| if (control.betweenSlices()) |stop| {
                 if (!try self.debugStop(control, stop)) break .interrupted;
             };
+            if (self.lockstep) |session| {
+                // The grant is used up: report to the master, get the next one.
+                while (self.time.nowPs() >= session.grant_end_ps) {
+                    session.exchange(self.time.nowPs()) catch |err| switch (err) {
+                        error.Disconnected => break :run .master_disconnect,
+                        error.GrantTimeout => break :run .grant_timeout,
+                        error.Protocol => return error.LockstepProtocol,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
+                    if (interrupt_requested.load(.monotonic)) break :run .interrupted;
+                }
+            }
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
             self.gpio_inputs.apply(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }, self.gpio);
@@ -828,6 +922,8 @@ const Run = struct {
             if (limits.time_ps) |max| slice_end = @min(slice_end, self.time.cycleAt(max));
             if (self.resets.nextPs()) |reset_ps| slice_end = @min(slice_end, self.time.cycleAt(reset_ps));
             if (self.gpio_inputs.nextPs()) |edge_ps| slice_end = @min(slice_end, self.time.cycleAt(edge_ps));
+            // Time only passes up to the grant (first cycle boundary at or after it).
+            if (self.lockstep) |session| slice_end = @min(slice_end, self.time.cycleAt(session.grant_end_ps));
             // Host frames due within the slice have arrived once the wall
             // clock reaches its end: they are read before it runs.
             if (self.pacer) |pacer| switch (self.real_time_mode) {

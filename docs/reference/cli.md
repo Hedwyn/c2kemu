@@ -42,9 +42,11 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 
 | Option | Value | Default | Description |
 |---|---|---|---|
-| `--real_time_mode` | `fast`, `lazy`, `accurate` | `accurate` with `--can`, `fast` otherwise | how emulated time follows the wall clock |
+| `--real_time_mode` | `fast`, `lazy`, `accurate`, `lockstep` | `accurate` with `--can`, `lockstep` with `--lockstep`, `fast` otherwise | how emulated time follows the wall clock |
 | `--real_time_resolution` | duration | `100us` | `lazy`, `accurate`: emulated time between host interface polls (and pacing points in `accurate`) |
 | `--real_time_cpu` | CPU number, `none` | CPU the emulator starts on | `lazy`, `accurate`: CPU the emulation thread is pinned to |
+| `--lockstep` | TCP port, `unix:<path>` | none | `lockstep` mode: waits for a master that owns emulated time, on `127.0.0.1:<port>` (`0`: a free port, printed at startup) or on a Unix socket. See [Lockstep session](lockstep.md). Not combined with `--can`, `--real_time_resolution`, `--real_time_cpu` |
+| `--lockstep_timeout` | duration | `10s`, none with `--dap` | `lockstep` mode: longest wait for the next grant before the run stops (`grant_timeout`); `0s` for none |
 
 ## Debugger
 

@@ -47,6 +47,10 @@
 //! A1 = { from_mv = 0, to_mv = 3300, period = "10ms" }   # repeating ramp
 //! B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
 //! B4 = { source = "plugin", model = "thermistor", params = { beta = 3950 } }
+//!
+//! [lockstep]                       # what a lockstep master drives and watches
+//! inputs = ["analog.A2", "gpio.GPIO8"]   # pins it stimulates (one source per pin)
+//! outputs = ["epwm1.A", "gpio.GPIO12"]   # traced signals it receives
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -71,6 +75,7 @@ const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
 const pin_tap = @import("../pin_tap.zig");
 const devid = @import("../devid.zig");
+const lockstep = @import("../lockstep/root.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
@@ -126,6 +131,8 @@ pub const Board = struct {
     gpio_inputs: std.ArrayList(gpio_input.Input) = .empty,
     /// Taps on pins and analog outputs; the run connects it to the trace bus.
     taps: pin_tap.Dispatcher = .{},
+    /// What a lockstep master drives and watches (`[lockstep]`).
+    lockstep: lockstep.Wiring = .{},
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -248,6 +255,7 @@ pub const Board = struct {
         if (try root.subTable("identity")) |table| try self.addIdentity(table, diag);
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
+        if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
@@ -308,6 +316,85 @@ pub const Board = struct {
             };
             try self.attachGpioInput(pin, driver, "gpio", entry.line, diag);
         }
+    }
+
+    /// Reads the `[lockstep]` section: the inputs become stimuli of their pins
+    /// (fed by the master), the outputs are names of traced signals, checked
+    /// when the run connects them to the trace bus.
+    fn addLockstep(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "lockstep" };
+        var slots: std.ArrayList(lockstep.session.InputSlot) = .empty;
+        var added: std.ArrayList(analog_mod.Entry) = .empty;
+        if (table.get("inputs")) |entry| {
+            for (try self.nameList(entry, "lockstep.inputs", diag)) |name| {
+                for (slots.items) |other| {
+                    if (std.mem.eql(u8, other.name, name)) return diag.fail(entry.line, "lockstep.inputs: '{s}' listed twice", .{name});
+                }
+                const dot = std.mem.indexOfScalar(u8, name, '.') orelse
+                    return diag.fail(entry.line, "lockstep.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
+                const kind = name[0..dot];
+                const pin_name = name[dot + 1 ..];
+                if (std.mem.eql(u8, kind, "gpio")) {
+                    const pin = try self.gpioPin(pin_name, "lockstep.inputs", entry.line, diag);
+                    const input = try arena.create(lockstep.session.GpioInput);
+                    input.* = .{ .gpa = arena };
+                    try self.attachGpioInput(pin, input.driver(), "lockstep.inputs", entry.line, diag);
+                    self.gpio_inputs.items[self.gpio_inputs.items.len - 1].live = true;
+                    try slots.append(arena, .{ .name = name, .driver = .{ .gpio = input } });
+                } else if (std.mem.eql(u8, kind, "analog")) {
+                    const pin = try self.analogPin(arena, pin_name, entry.line, diag);
+                    for (self.analog.entries) |other| {
+                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "lockstep.inputs: pin {s} already has a stimulus in [analog]", .{pin});
+                    }
+                    for (added.items) |other| {
+                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "lockstep.inputs: pin {s} listed twice", .{pin});
+                    }
+                    const input = try arena.create(lockstep.session.AnalogInput);
+                    input.* = .{ .gpa = arena };
+                    const pin_z = try arena.allocSentinel(u8, pin.len, 0);
+                    @memcpy(pin_z, pin);
+                    try added.append(arena, .{ .pin = pin, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
+                    try slots.append(arena, .{ .name = name, .driver = .{ .analog = input } });
+                } else {
+                    return diag.fail(entry.line, "lockstep.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
+                }
+            }
+        }
+        var outputs: []const []const u8 = &.{};
+        if (table.get("outputs")) |entry| {
+            outputs = try self.nameList(entry, "lockstep.outputs", diag);
+            for (outputs, 0..) |name, index| {
+                if (std.mem.indexOfScalar(u8, name, '.') == null) {
+                    return diag.fail(entry.line, "lockstep.outputs: '{s}' is not a traced signal (<scope>.<name>, e.g. epwm1.A)", .{name});
+                }
+                for (outputs[0..index]) |other| {
+                    if (std.mem.eql(u8, other, name)) return diag.fail(entry.line, "lockstep.outputs: '{s}' listed twice", .{name});
+                }
+            }
+        }
+        try fields.finish();
+        if (added.items.len != 0) {
+            const merged = try arena.alloc(analog_mod.Entry, self.analog.entries.len + added.items.len);
+            @memcpy(merged[0..self.analog.entries.len], self.analog.entries);
+            @memcpy(merged[self.analog.entries.len..], added.items);
+            self.analog.entries = merged;
+        }
+        self.lockstep = .{ .inputs = slots.items, .outputs = outputs };
+    }
+
+    /// The strings of the array `entry`.
+    fn nameList(self: *Board, entry: *toml.Entry, context: []const u8, diag: *Diagnostic) ![]const []const u8 {
+        const list = switch (entry.value) {
+            .array => |array| array.items.items,
+            else => return diag.fail(entry.line, "{s}: expected an array of names", .{context}),
+        };
+        const result = try self.arena.allocator().alloc([]const u8, list.len);
+        for (list, result) |item, *name| switch (item) {
+            .string => |text| name.* = text,
+            else => return diag.fail(entry.line, "{s}: expected names (\"analog.A2\")", .{context}),
+        };
+        return result;
     }
 
     fn constantDriver(self: *Board, level: bool) !gpio_input.Driver {
@@ -1057,6 +1144,42 @@ test "rejected gpio inputs" {
     try expectRejected(head ++ "GPIO7 = 1\n[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\n", 5, "participant: GPIO7 already has a source");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\naddress = 0x50\n", 6, "participant.address: GPIO pins have no address");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\nrole = 'node'\n", 6, "participant.role: unknown role 'node' for a GPIO pin (input, tap)");
+}
+
+test "lockstep section: inputs become stimuli of their pins, outputs are names" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog]
+        \\A3 = 1000
+        \\[lockstep]
+        \\inputs = ["analog.A2", "gpio.GPIO8"]
+        \\outputs = ["epwm1.A", "gpio.GPIO0"]
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(@as(usize, 2), board.lockstep.inputs.len);
+    try testing.expectEqualStrings("gpio.GPIO8", board.lockstep.inputs[1].name);
+    try testing.expectEqual(@as(usize, 1), board.gpio_inputs.items.len);
+    try testing.expectEqual(@as(u8, 8), board.gpio_inputs.items[0].pin);
+    // The scripted pin stays, the master's pin joins it.
+    try testing.expectEqual(@as(usize, 2), board.analog.entries.len);
+    try testing.expectEqual(analog_mod.idle_uv, board.analog.pinMicrovolts("A2", 0));
+    const input = board.lockstep.inputs[0].driver.analog;
+    try input.push(10, 1_234_000, 0, 100);
+    try testing.expectEqual(@as(i64, 1_234_000), board.analog.pinMicrovolts("A2", 50));
+    try testing.expectEqualStrings("gpio.GPIO0", board.lockstep.outputs[1]);
+}
+
+test "lockstep section: rejected entries" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n";
+    try expectRejected(head ++ "[gpio]\nGPIO8 = 1\n[lockstep]\ninputs = ['gpio.GPIO8']\n", 5, "lockstep.inputs: GPIO8 already has a source");
+    try expectRejected(head ++ "[analog]\nA2 = 1000\n[lockstep]\ninputs = ['analog.A2']\n", 5, "lockstep.inputs: pin A2/B6 already has a stimulus in [analog]");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['gpio.GPIO8', 'gpio.GPIO8']\n", 3, "lockstep.inputs: 'gpio.GPIO8' listed twice");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['dac.DACA']\n", 3, "lockstep.inputs: 'dac.DACA' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['analog.Q9']\n", 3, "analog.Q9: not an analog pin (ADC channel names such as A0 to A15, ADCs: ADCA, ADCB, ADCC)");
+    try expectRejected(head ++ "[lockstep]\noutputs = ['epwm1']\n", 3, "lockstep.outputs: 'epwm1' is not a traced signal (<scope>.<name>, e.g. epwm1.A)");
+    try expectRejected(head ++ "[lockstep]\noutputs = 3\n", 3, "lockstep.outputs: expected an array of names");
+    try expectRejected(head ++ "[lockstep]\noutput = []\n", 3, "lockstep: unknown key 'output'");
 }
 
 test "pin taps" {
