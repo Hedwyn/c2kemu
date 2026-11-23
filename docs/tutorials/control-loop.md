@@ -60,6 +60,8 @@ the plant is not modelled. The current sense is a scripted voltage, so it does
 not react to the duty the ISR computes, and the PI controller runs with an
 error it cannot reduce. The firmware does not care, and the timing and
 protection paths are exercised all the same.
+[Close the loop with a plant model](closed-loop-plant.md) replaces the script
+with a model of the power stage.
 
 ## 2. Build it
 
@@ -236,6 +238,8 @@ second line is after the trip: 15.99 A, duty 0, state 3.
 
 * Debug the ISR, set a breakpoint on `controlIsr` and look at `duty` and
   `current_a`: [Debug firmware](../how-to/debug.md).
+* Run the same firmware against a model of the power stage, with a load step
+  and a short circuit: [Close the loop with a plant model](closed-loop-plant.md).
 * Write your own interlock or sensor model:
   [Model a peripheral with a plugin](../how-to/plugins.md).
 * The other parts used here have their own small examples: `epwm_soc`,

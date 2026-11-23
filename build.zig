@@ -348,6 +348,50 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // `control_loop` closed around the buck plant plugins (Zig and C), plus the EEPROM
+    // it stores its settings in; optimized for the same reason.
+    const buck_registry = pluginRegistry(b, plugin_api, &.{
+        b.path("plugins/eeprom_24xx/eeprom_24xx.zig"),
+        b.path("plugins/examples/buck_plant.zig"),
+        b.path("plugins/examples/buck_plant.c"),
+    }, target, .ReleaseFast);
+    const buck_exe = b.addExecutable(.{
+        .name = "c2kemu_buck",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "c2kemu", .module = mod },
+                .{ .name = "parser", .module = easycli },
+                .{ .name = "plugin_registry", .module = buck_registry },
+            },
+        }),
+    });
+    const buck_options = b.addOptions();
+    buck_options.addOptionPath("emulator", buck_exe.getEmittedBin());
+    const buck_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("plugins/examples/buck_plant_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    buck_tests.root_module.addOptions("build_options", buck_options);
+    const run_buck_tests = b.addRunArtifact(buck_tests);
+    run_buck_tests.setCwd(b.path("."));
+    run_buck_tests.has_side_effects = true;
+
+    // The model alone, without the emulator.
+    const buck_model_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("plugins/examples/buck_plant.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{plugin_api_import},
+    }) });
+    const run_buck_model_tests = b.addRunArtifact(buck_model_tests);
+    const buck_step = b.step("test-buck", "Run the buck plant example against control_loop");
+    buck_step.dependOn(&run_buck_model_tests.step);
+    buck_step.dependOn(&run_buck_tests.step);
+
     const lockstep_options = b.addOptions();
     lockstep_options.addOptionPath("emulator", plant_exe.getEmittedBin());
     const lockstep_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -422,6 +466,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_sweep_tests.step);
     test_step.dependOn(&run_semantic_tests.step);
     test_step.dependOn(&run_plugin_tests.step);
+    test_step.dependOn(&run_buck_model_tests.step);
+    test_step.dependOn(&run_buck_tests.step);
     test_step.dependOn(&run_eeprom_tests.step);
 }
 
@@ -491,7 +537,7 @@ fn pluginRegistry(
         .c, .cpp => {
             registry.addCSourceFile(.{
                 .file = source,
-                .flags = &.{ b.fmt("-DC2K_PLUGIN_ID={d}", .{id}), if (kind == .cpp) "-std=c++20" else "-std=c11" },
+                .flags = &.{ b.fmt("-DC2K_PLUGIN_ID={d}", .{id}), if (kind == .cpp) "-std=c++20" else "-std=c11", "-ffp-contract=off" },
             });
             registry.link_libc = true;
             if (kind == .cpp) registry.link_libcpp = true;

@@ -1,0 +1,16 @@
+[*] control_loop: waveforms of the buck plant (buck_plant.vcd)
+[size] 1700 700
+[sst_width] 1
+[signals_width] 200
+[timestart] 20000000000
+*-23.400000 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+@28
+buck.gate1
+buck.gate2
+buck.gate3
+buck.il1_mA
+buck.il2_mA
+buck.il3_mA
+buck.il_total_mA
+buck.vout_mV
+buck.duty1_permille

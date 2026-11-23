@@ -70,6 +70,11 @@ Expected:
 * `cmpss1.CTRIPH` rises at 90.749 ms and all six outputs are low within a few
   cycles; they stay low.
 
+`board_plant.toml` replaces the scripted sense with a model of the power stage
+(`plugins/examples/buck_plant.zig`), so that the current is regulated for real;
+`run_plant.sh` runs it and `plant.gtkw` shows the plant waveforms
+(see the closed-loop tutorial, `docs/tutorials/closed-loop-plant.md`).
+
 A button on GPIO8 replaces the constant interlock level (see the tutorial for
 the board file): the outputs of the three phases stop within two periods of
 the press.

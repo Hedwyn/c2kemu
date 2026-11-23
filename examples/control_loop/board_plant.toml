@@ -1,0 +1,27 @@
+# LaunchPad with a modelled plant: the buck_plant plugin sees the three
+# high-side gates (GPIO0, GPIO2, GPIO4) and drives the current sense (A2), for a
+# 1.2 ohm load fed from 24 V. The output voltage (A3, divided by 10) and the
+# current of phase 1 (A4) are on spare pins. The interlock is released (active
+# low, pulled up). The EEPROM on I2CA has no backing file: the settings are the
+# defaults at every run.
+preset = "LAUNCHXL-F280049C"
+
+[analog]
+A2 = { source = "plugin", model = "buck_plant", params = { quantity = "sense", r_mohm = 1200, trace = "buck_plant.vcd" } }
+A3 = { source = "plugin", model = "buck_plant", params = { quantity = "vout" } }
+A4 = { source = "plugin", model = "buck_plant", params = { quantity = "il1" } }
+
+[gpio]
+GPIO8 = 1
+
+[[participant]]
+bus = "gpio"
+role = "tap"
+pins = ["GPIO0", "GPIO2", "GPIO4"]
+model = "buck_plant"
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256" }

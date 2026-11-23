@@ -193,5 +193,8 @@ modelled, and the DAC output does not reach the ADC channel sharing its pin.
 
 * Callbacks run synchronously inside the emulation and must not block.
 * C++: C++20, exceptions must not escape callbacks.
+* C and C++ plugins are compiled with `-ffp-contract=off`: a plugin that must
+  give the same bits as another implementation of its model (the buck plant
+  in Zig and C) is not changed by fused multiply-adds.
 * One source file per C/C++ plugin; Zig plugins may import files relative to
   their root file. No extra link libraries.

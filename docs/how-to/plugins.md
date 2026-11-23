@@ -43,6 +43,14 @@ params = { part = "24AA256UID", file = "eeprom.bin", serial = 0x1234 }
 | `write_protect` | WP pin tied high: writes are acknowledged but ignored | false |
 | `eui48`, `eui64`, `serial` | factory values of the 24AA256UID read-only area | |
 
+### `buck_plant`: three-phase buck stage
+
+A model of a power stage for closed-loop runs: it taps the gate pins and drives
+the current sense and the output voltage on analog pins, exactly integrated
+between edges. Zig (`buck_plant`) and C (`buck_plant_c`) versions give the same
+waveforms. Its parameters are described in `plugins/examples/buck_plant.zig` and
+used in the [closed-loop tutorial](../tutorials/closed-loop-plant.md).
+
 ## Write a plugin
 
 A plugin is one source file defining a *descriptor*: its name, how to create
@@ -290,7 +298,10 @@ A0 = { source = "plugin", model = "ramp", params = { period_us = 1000 }, noise_m
 The comparators use the slope to compute when their input crosses the
 threshold instead of polling. A plugin that cannot predict reports slope 0
 valid until `now_ps + 1`: the comparator then polls every cycle, which is
-correct but slower. The ADC reads the voltage at the end of the sample window of
+correct but slower. A model driven by the device (a plant) cannot know when its
+inputs change the slope: it announces the current slope for a short horizon, and
+the comparator looks again after it (`buck_plant`: 1 us, the resolution of the
+trip time). The ADC reads the voltage at the end of the sample window of
 the SOC. See `plugins/test/analog.c`.
 
 ## Observe pins and analog outputs
@@ -333,7 +344,9 @@ edge before the time it is asked about. It must not call back into the emulator.
 Each participant gets its own instance, whatever the roles the plugin supports:
 a model that drives an analog pin from the PWM edges is two participants (an
 analog input in `[analog]`, a pin tap) which share their state through a
-variable of the plugin's source file. See `plugins/test/taps.c`.
+variable of the plugin's source file. See `plugins/test/taps.c`, and
+`plugins/examples/buck_plant.zig` for a complete model closing the loop around
+`control_loop` ([tutorial](../tutorials/closed-loop-plant.md)).
 
 ## Rules
 

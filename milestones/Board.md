@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] control_loop: when the duty crosses 1/3 the falling compare match of ePWM3 coincides with the sync pulse from ePWM1 and is skipped (one 46.6 us pulse at 24.19 ms with `board_plant.toml`, phase currents unbalanced afterwards); check on hardware or against the TRM that a sync reload skips a match at the same instant, and whether the firmware phase setup should avoid it #M11
 - [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
 - [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, contention between an external level and a driven pin (pad level on hardware) #later
 - [ ] Output taps: delivery lag (taps get their edges when the run loop flushes after a slice, up to 1,000,000 cycles; only analog input plugins force a flush), a GPIO input driven from tap edges (closed loop through a pin) sees the lag; bound the slice or flush at the next tapped edge for such boards; one instance with several roles (a participant listing roles) instead of state shared through the plugin's globals #later
@@ -89,10 +90,9 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
-- [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`, regulated output within the step latency) #M14
+- [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
-- [ ] [[M14.5 Plant plugin example and tutorial]] #M14
 - [ ] [[M14 Co-simulation]] #M14
 - [ ] Pacing wake-up jitter: waits of `accurate` pacing end up to ~1.3 ms late at any load (0.3 % load image too), so paced `control_loop` sends 1-7 of 497 CAN frames late by up to 1.7 ms over 5 s; look at timer slack, a busy-wait tail before the deadline, scheduling class #M8
 - [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
@@ -111,6 +111,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M14.5 Plant plugin example and tutorial]] #M14
 - [ ] [[M14.4 FMI co-simulation adapter]] #M14
 - [ ] [[M11.13 Selective device sync]] #M11
 - [ ] [[M12.3 Pacing, clocks and affinity on Windows]] #M12
