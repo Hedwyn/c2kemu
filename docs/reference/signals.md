@@ -20,6 +20,7 @@ Times are emulated time in picoseconds.
 | `epwm1.INT`, `epwm1.SOCA`, `epwm1.SOCB` .. `epwm3.*` | 1 | ETFLG.INT interrupt request; start-of-conversion pulses (toggling at each pulse) |
 | `adca.INT1` .. `adca.INT4`, `adcb.*`, `adcc.*` | 1 | ADCINTFLG bits of each ADC |
 | `cmpss1.CTRIPH`, `cmpss1.CTRIPL` .. `cmpss7.*` | 1 | CTRIPH and CTRIPL of each comparator module (F28004x), as selected by `CTRIPHSEL`/`CTRIPLSEL` |
+| `dac.DACA`, `dac.DACB` (`DACC` on the F28P65x) | real | voltage driven by each buffered DAC, in microvolts (0 while `DACOUTEN` is 0) |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |

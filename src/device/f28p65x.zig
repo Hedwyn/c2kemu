@@ -68,6 +68,13 @@ pub const device: Device = .{
             // Pins shared between channels, from the CMPSS input signal tables.
             .pin_groups = &.{ "A14/B14/C14", "A15/B15/C15" },
         },
+        .dac = .{
+            .base = 0x005C00,
+            // DACA at 0x5C00, DACC at 0x5C20.
+            .modules = &.{ .{ .name = "DACA", .index = 0 }, .{ .name = "DACC", .index = 2 } },
+            // VDAC shares the pin of ADCINB0.
+            .variant = .{ .syncsel_mask = 0x1F0, .vdac_pin = "B0" },
+        },
         .gpio = .{ .base = 0x007C00, .ports = 0xFF },
         .flash_ctrl = 0x05F800,
         .flash_ecc = 0x05FB00,

@@ -2,7 +2,8 @@
  * c2kemu plugin API.
  *
  * A plugin is user code acting as a participant on the emulator's virtual
- * buses: an I2C target answering transactions, or a tap observing them.
+ * buses and pins: an I2C target answering transactions, a tap observing a
+ * bus or the outputs of the device, a source driving a pin.
  * Plugins are compiled into the emulator (`zig build -Dplugin=<file>`, one
  * source file per C/C++ plugin) and instantiated by name from a board file
  * (`model = "<name>"`), any number of times.
@@ -42,7 +43,7 @@
 extern "C" {
 #endif
 
-#define C2K_PLUGIN_ABI_VERSION 3u
+#define C2K_PLUGIN_ABI_VERSION 4u
 
 /* Emulated time of a call. */
 typedef struct c2k_time {
@@ -61,6 +62,8 @@ typedef enum c2k_role {
     C2K_ROLE_CAN_TAP = 3,
     C2K_ROLE_GPIO_INPUT = 4,
     C2K_ROLE_ANALOG_INPUT = 5,
+    C2K_ROLE_PIN_TAP = 6,
+    C2K_ROLE_ANALOG_OUTPUT_TAP = 7,
 } c2k_role;
 
 typedef enum c2k_reset_kind {
@@ -168,6 +171,27 @@ typedef struct c2k_analog_input_ops {
     void (*slope)(void *instance, uint64_t now_ps, const char *pin, double *uv_per_ps, uint64_t *valid_until_ps);
 } c2k_analog_input_ops;
 
+/* Pin tap callbacks: the plugin observes the level the board sees on GPIO
+ * pins, after the pin mux (a GPIO output, an ePWM output with its dead band and
+ * routing, a level applied by a gpio_input plugin). Pins start low: a pin high
+ * from the start reports an edge at time 0. Edges are
+ * delivered in order, a little after they happen, with their exact time in
+ * `now`: `now.ps` may fall inside a CPU slice and is the time of the VCD export
+ * of the same run. The callback may not call back into the emulator. */
+typedef struct c2k_pin_tap_ops {
+    /* `pin` is the pin name of the board file ("GPIO12"). */
+    void (*on_edge)(void *instance, c2k_time now, const char *pin, bool level);
+} c2k_pin_tap_ops;
+
+/* Analog output tap callbacks: the plugin observes the voltage the device
+ * drives on an analog output pin (buffered DAC). Delivered as
+ * the pin taps are. */
+typedef struct c2k_analog_output_tap_ops {
+    /* New voltage of `pin` ("DACA", "DACB") in microvolts. Called for each
+     * change; an output that is not enabled is 0. */
+    void (*on_value)(void *instance, c2k_time now, const char *pin, int64_t microvolts);
+} c2k_analog_output_tap_ops;
+
 typedef struct c2k_plugin {
     uint32_t abi_version;
     /* Model name in board files, unique among compiled-in plugins. */
@@ -184,6 +208,8 @@ typedef struct c2k_plugin {
     const void *can_tap;
     const c2k_gpio_input_ops *gpio_input;
     const c2k_analog_input_ops *analog_input;
+    const c2k_pin_tap_ops *pin_tap;
+    const c2k_analog_output_tap_ops *analog_output_tap;
 } c2k_plugin;
 
 #ifdef __cplusplus

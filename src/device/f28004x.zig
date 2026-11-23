@@ -85,6 +85,12 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
                 .mux = 0x05D780,
                 .xbar = 0x007A00,
             },
+            .dac = .{
+                .base = 0x005C00,
+                .modules = &.{ .{ .name = "DACA", .index = 0 }, .{ .name = "DACB", .index = 1 } },
+                // VDAC shares the pin of ADCINB3.
+                .variant = .{ .syncsel_mask = 0xF0, .vdac_pin = "B3" },
+            },
             .gpio = .{ .base = 0x007C00, .ports = 0x83, .extra_gpio_mux = &.{.{ .pin = 23, .position = 4 }} },
             .flash_ctrl = 0x05F800,
             .flash_ecc = 0x05FB00,

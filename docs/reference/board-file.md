@@ -130,11 +130,17 @@ One part on a virtual bus. Repeatable.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`), or `"gpio.GPIO<n>"`, a pin driven by a plugin |
+| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`), `"gpio.GPIO<n>"`, a pin driven by a plugin or tapped, `"gpio"` (taps, with `pins`), `"analog.<output>"` (`DACA`, `DACB` on the F28004x; `DACA`, `DACC` on the F28P65x) or `"analog"` (taps, with `pins`) |
 | `model` | string | required | name of a plugin compiled into the emulator (`--list_plugins`) |
-| `role` | string | `"target"` (`"input"` on a GPIO pin) | `"target"`: answers at `address`. `"tap"`: observes the bus. `"input"`: drives the pin, the only role of a GPIO pin |
+| `role` | string | `"target"` (`"input"` on a GPIO pin) | `"target"`: answers at `address`. `"tap"`: observes the bus, the GPIO pins or the analog outputs. `"input"`: drives the pin |
+| `pins` | array of strings | | taps on `"gpio"` (`["GPIO0", "GPIO1"]`) or `"analog"` (`["DACA"]`): the pins one instance observes |
 | `address` | integer | | targets only: 7-bit I2C address |
 | `fault` | string | `"none"` | targets only: `"none"`, `"absent"`, `"nack"`, `"stuck_busy"` |
 | `params` | inline table | `{}` | parameters of the model |
 
-`address` and `fault` are refused for taps and for GPIO pins.
+`address` and `fault` are refused for taps and for GPIO pins and analog
+outputs. `pins` is only for taps on `gpio` and `analog`, and `bus` then names
+no pin (a tap on `"gpio.GPIO0"` has none either). An analog output takes taps
+only. Pin taps receive the level the board sees on each pin, after the pin mux;
+analog output taps receive the voltage of a buffered DAC. See
+[plugins](../how-to/plugins.md#observe-pins-and-analog-outputs).

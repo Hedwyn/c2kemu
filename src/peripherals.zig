@@ -18,6 +18,7 @@ const pie = @import("pie.zig");
 const epwm = @import("epwm.zig");
 const adc = @import("adc.zig");
 const cmpss = @import("cmpss.zig");
+const dac = @import("dac.zig");
 const analog = @import("analog.zig");
 const nmi = @import("nmi.zig");
 const gpio = @import("gpio.zig");
@@ -72,6 +73,9 @@ pub const Peripherals = struct {
     /// Comparator subsystem, input mux and ePWM X-BAR.
     cmpss_bank: cmpss.Bank = undefined,
     cmpss_router: cmpss.Router = undefined,
+    /// Buffered DACs, attached as one device.
+    dac_bank: dac.Bank = undefined,
+    dac_router: dac.Bank.Router = undefined,
     /// Analog input stimuli (board file `[analog]`); mid-scale when empty.
     analog_inputs: analog.Analog = .{},
     dcc_instances: [PeripheralSet.max_dccs]dcc.Dcc = undefined,
@@ -137,6 +141,10 @@ pub const Peripherals = struct {
         self.cmpss_bank.epwm = &self.epwm_bank;
         self.cmpss_router = .{ .bank = &self.cmpss_bank };
         if (set.cmpss.modules.len != 0) self.epwm_bank.cmpss_router = &self.cmpss_router;
+        self.dac_bank.init(&self.clocks, set.dac.variant, set.dac.modules);
+        self.dac_bank.analog = &self.analog_inputs;
+        self.dac_router = .{ .bank = &self.dac_bank };
+        if (set.dac.modules.len != 0) self.epwm_bank.dac_router = &self.dac_router;
         for (&self.cpu_timers, 0..) |*timer, i| {
             timer.index = @intCast(i);
             timer.adc_router = &self.adc_router;
@@ -195,6 +203,9 @@ pub const Peripherals = struct {
             try mem.attach(gpa, set.cmpss.mux, cmpss.Mux.frame_words, mmio.Device.of(cmpss.Mux, &self.cmpss_bank.mux));
             try mem.attach(gpa, set.cmpss.xbar, cmpss.Xbar.frame_words, mmio.Device.of(cmpss.Xbar, &self.cmpss_bank.xbar));
         }
+        if (set.dac.modules.len != 0) {
+            try mem.attach(gpa, set.dac.base, self.dac_bank.frameWords(), mmio.Device.of(dac.Bank, &self.dac_bank));
+        }
         try mem.attach(gpa, set.epwm.pclkcr0, 2, mmio.Device.of(epwm.ClockGate, &self.epwm_gate));
         try mem.attach(gpa, set.gpio.base, gpio.frame_words, mmio.Device.of(gpio.Gpio, &self.gpio));
         self.identity_registers = .init(set.identity, .{});
@@ -226,6 +237,7 @@ pub const Peripherals = struct {
         declareLinks(mem, set);
         for (self.adcs(), set.adc.modules) |*module, entry| module.sink = mem.sink(entry.base);
         if (set.cmpss.modules.len != 0) self.cmpss_bank.sink = mem.sink(set.cmpss.modules[0].base);
+        if (set.dac.modules.len != 0) self.dac_bank.sink = mem.sink(set.dac.base);
     }
 
     /// Tells `mem` which devices exchange state with others while they run,
@@ -244,11 +256,16 @@ pub const Peripherals = struct {
 
         // ePWM modules advance together, through the frame of the first one
         // (`epwm.Port.tick`), and pulse the ADCs and comparators.
-        var epwm_links: [adc.max_instances + cmpss.max_instances]memory.Address = undefined;
+        var epwm_links: [adc.max_instances + cmpss.max_instances + 1]memory.Address = undefined;
         @memcpy(epwm_links[0..adcs_.len], adcs_);
         @memcpy(epwm_links[adcs_.len..][0..comparators.len], comparators);
+        var epwm_link_count = adcs_.len + comparators.len;
+        if (set.dac.modules.len != 0) {
+            epwm_links[epwm_link_count] = set.dac.base;
+            epwm_link_count += 1;
+        }
         if (epwm_list.len != 0) {
-            mem.setLinks(epwm_list[0], epwm_links[0 .. adcs_.len + comparators.len]);
+            mem.setLinks(epwm_list[0], epwm_links[0..epwm_link_count]);
             for (epwm_list[1..]) |base| mem.setOwner(base, epwm_list[0]);
         }
         mem.setLinks(set.epwm.pclkcr0, epwm_list);
@@ -263,6 +280,15 @@ pub const Peripherals = struct {
             for (comparators[1..]) |base| mem.setOwner(base, comparators[0]);
             mem.setLinks(set.cmpss.mux, cmpss_links[0 .. comparators.len + epwm_list.len]);
             mem.setLinks(set.cmpss.xbar, cmpss_links[0 .. comparators.len + epwm_list.len]);
+        }
+
+        // The DACs take the period pulses of the ePWM modules: a write can
+        // change which pulses reach outside, a read needs them delivered.
+        if (set.dac.modules.len != 0 and epwm_list.len != 0) {
+            var frame: mmio.Offset = 0;
+            for (set.dac.modules) |module| frame = @max(frame, (@as(mmio.Offset, module.index) + 1) * dac.module_words);
+            mem.setLinks(set.dac.base, epwm_list);
+            mem.setSources(set.dac.base, epwm_list[0..1], .{ .read_from = 0, .write_below = frame });
         }
 
         // ADC pulses only reach the PIE, which has no time-dependent state.
@@ -299,6 +325,7 @@ pub const Peripherals = struct {
         try self.epwm_bank.connect(gpa, bus, scopes[0..self.set.epwm.modules.len]);
         for (self.adcs(), self.set.adc.modules) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.cmpss_bank.active(), self.set.cmpss.modules) |*module, entry| try module.connect(gpa, bus, entry.scope);
+        try self.dac_bank.connect(gpa, bus);
         for (self.mcans(), self.set.mcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
         for (self.dcans(), self.set.dcan) |*module, entry| try module.connect(gpa, bus, entry.scope);
     }

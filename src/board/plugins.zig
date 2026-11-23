@@ -22,6 +22,7 @@ const i2c = @import("../vbus/i2c/bus.zig");
 const mmio = @import("../mmio.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
+const pin_tap = @import("../pin_tap.zig");
 
 /// Board models of the plugin `descriptors`, after the startup checks: ABI
 /// version, names unique among plugins and `native` models.
@@ -54,6 +55,8 @@ pub fn toModels(
             .i2c_tap = if (descriptor.i2c_tap != null) buildTap else null,
             .gpio_input = if (descriptor.gpio_input != null) buildGpioInput else null,
             .analog_input = if (descriptor.analog_input != null) buildAnalogInput else null,
+            .pin_tap = if (descriptor.pin_tap != null) buildPinTap else null,
+            .analog_output_tap = if (descriptor.analog_output_tap != null) buildAnalogOutputTap else null,
         };
     }
     return result;
@@ -70,6 +73,8 @@ pub const RoleList = struct {
             .{ .present = self.descriptor.i2c_tap != null, .name = "i2c tap" },
             .{ .present = self.descriptor.gpio_input != null, .name = "gpio input" },
             .{ .present = self.descriptor.analog_input != null, .name = "analog input" },
+            .{ .present = self.descriptor.pin_tap != null, .name = "pin tap" },
+            .{ .present = self.descriptor.analog_output_tap != null, .name = "analog output tap" },
         };
         for (roles) |role| {
             if (!role.present) continue;
@@ -85,6 +90,8 @@ pub const RoleList = struct {
 const Instance = struct {
     descriptor: *const c2k.Plugin,
     handle: *anyopaque,
+    /// Taps to bring up to date before answering analog queries.
+    taps: *pin_tap.Dispatcher,
 
     fn release(ctx: *anyopaque) void {
         const self: *Instance = @ptrCast(@alignCast(ctx));
@@ -165,15 +172,31 @@ const Instance = struct {
     }
 
     pub fn microvolts(self: *Instance, now_ps: u64, pin: [*:0]const u8) i64 {
+        self.taps.flush();
         return self.analogInputOps().microvolts(self.handle, now_ps, pin);
     }
 
     pub fn trend(self: *Instance, now_ps: u64, pin: [*:0]const u8) analog.Trend {
+        self.taps.flush();
         const slope_fn = self.analogInputOps().slope orelse return .{ .slope = 0, .until_ps = now_ps +| 1 };
         var slope: f64 = 0;
         var until: u64 = std.math.maxInt(u64);
         slope_fn(self.handle, now_ps, pin, &slope, &until);
         return .{ .slope = slope, .until_ps = if (until == std.math.maxInt(u64)) null else until };
+    }
+
+    fn pinTapOps(self: *const Instance) *const c2k.PinTapOps {
+        return self.descriptor.pin_tap.?;
+    }
+
+    fn onChange(ptr: *anyopaque, now: pin_tap.Time, name: [:0]const u8, value: u64) void {
+        const self: *Instance = @ptrCast(@alignCast(ptr));
+        self.pinTapOps().on_edge(self.handle, .{ .cycle = now.cycle, .ps = now.ps }, name.ptr, value != 0);
+    }
+
+    fn onValue(ptr: *anyopaque, now: pin_tap.Time, name: [:0]const u8, value: u64) void {
+        const self: *Instance = @ptrCast(@alignCast(ptr));
+        self.descriptor.analog_output_tap.?.on_value(self.handle, .{ .cycle = now.cycle, .ps = now.ps }, name.ptr, @bitCast(value));
     }
 
     fn time(now: i2c.Time) c2k.Time {
@@ -204,6 +227,16 @@ fn buildAnalogInput(build: models.Build) models.BuildError!analog.Driver {
     return .of(Instance, try create(build, .analog_input));
 }
 
+fn buildPinTap(build: models.Build) models.BuildError!pin_tap.Tap {
+    const instance = try create(build, .pin_tap);
+    return .{ .ptr = instance, .vtable = &.{ .on_change = Instance.onChange } };
+}
+
+fn buildAnalogOutputTap(build: models.Build) models.BuildError!pin_tap.Tap {
+    const instance = try create(build, .analog_output_tap);
+    return .{ .ptr = instance, .vtable = &.{ .on_change = Instance.onValue } };
+}
+
 /// Creates a plugin instance, released with the board.
 fn create(build: models.Build, role: c2k.Role) !*Instance {
     const descriptor: *const c2k.Plugin = @ptrCast(@alignCast(build.model.context.?));
@@ -220,7 +253,7 @@ fn create(build: models.Build, role: c2k.Role) !*Instance {
         if (host_context.failed) return error.InvalidInput;
         return build.params.diag.fail(build.params.table.line, "{s}: instance creation failed", .{build.model.name});
     };
-    instance.* = .{ .descriptor = descriptor, .handle = handle };
+    instance.* = .{ .descriptor = descriptor, .handle = handle, .taps = build.taps };
     build.onDestroy(instance, Instance.release) catch |err| {
         Instance.release(instance);
         return err;
@@ -298,7 +331,7 @@ test "startup checks" {
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
     const can: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "can", .create = noCreate, .can_node = &tap_ops };
-    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 3");
+    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 4");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
     try expectRejected(&.{&can}, "plugin 'can': CAN roles are not supported yet");

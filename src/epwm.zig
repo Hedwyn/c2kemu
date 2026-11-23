@@ -34,7 +34,8 @@
 //! and `Bank.setTripIn` (TRIPIN1 to TRIPIN15, the digital compare inputs). The
 //! SOCA and SOCB pulses go to the ADCs (`Bank.adc_router`), stamped with the
 //! time of the event. The period or zero pulse (HRPCTL.PWMSYNCSEL) goes to the
-//! comparators as EPWMSYNCPER (`Bank.cmpss_router`).
+//! comparators as EPWMSYNCPER (`Bank.cmpss_router`), and to the buffered
+//! DACs (`Bank.dac_router`).
 //!
 //! Output levels go through the action qualifier, the continuous software
 //! forcing, the dead band, then the trip zone actions. A delayed edge is
@@ -58,6 +59,8 @@ const pie = @import("pie.zig");
 const trace = @import("trace.zig");
 const adc = @import("adc.zig");
 const cmpss = @import("cmpss.zig");
+const dac = @import("dac.zig");
+const pin_tap = @import("pin_tap.zig");
 
 /// Instance capacity of a `Bank`.
 pub const max_instances = 18;
@@ -497,6 +500,10 @@ pub const Pwm = struct {
             const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
             if ((if (at_zero) ev.zero else ev.period) and router.wantsSyncPeriod(self.index)) return true;
         }
+        if (bank.dac_router) |router| if (router.active()) {
+            const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
+            if ((if (at_zero) ev.zero else ev.period) and router.wantsSyncPeriod(self.index)) return true;
+        };
         return false;
     }
 
@@ -1076,6 +1083,10 @@ pub const Pwm = struct {
             const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
             if (if (at_zero) ev.zero else ev.period) router.syncPeriod(self.index, t);
         }
+        if (bank.dac_router) |router| if (router.active()) {
+            const at_zero = self.regs.get("HRPCTL") & hrpctl_pwmsyncsel != 0;
+            if (if (at_zero) ev.zero else ev.period) router.syncPeriod(self.index, t);
+        };
     }
 
     // CPU writes.
@@ -1213,6 +1224,7 @@ pub const Bank = struct {
     adc_router: ?*const adc.Router = null,
     /// Comparator modules the period or zero pulse (EPWMSYNCPER) goes to.
     cmpss_router: ?*const cmpss.Router = null,
+    dac_router: ?*const dac.Bank.Router = null,
     /// Bus cycle count at `anchor_now`: events of earlier times are stamped
     /// relative to it.
     anchor_cycle: u64 = 0,
@@ -1333,7 +1345,8 @@ pub const Bank = struct {
     /// beyond the bank (`Pwm.reachesOutside`), `maxInt(u64)` when none does.
     fn cyclesToObservable(self: *Bank) u64 {
         if (self.outputsTraced()) return self.cyclesToEvent();
-        const wants: u32 = if (self.cmpss_router) |router| router.wantedModules() else 0;
+        const wants: u32 = (if (self.cmpss_router) |router| router.wantedModules() else 0) |
+            (if (self.dac_router) |router| router.wantedModules() else 0);
         if (wants != self.cmpss_wants) {
             self.cmpss_wants = wants;
             for (self.pwms[0..self.count]) |*pwm| pwm.obs_cache = null;
@@ -1585,11 +1598,22 @@ const Fixture = struct {
     buffer: [64]trace.Event = undefined,
     scopes: [3][]const u8,
     pins: gpio.Gpio = .{},
+    taps: pin_tap.Dispatcher = .{},
+    /// Buffered DACs taking the period pulses of the modules (DACA only).
+    dacs: dac.Bank = undefined,
+    dac_router: dac.Bank.Router = undefined,
 
     /// Module 1 output A is muxed to GPIO0 at position 1.
     const routes = [_]PinRoute{.{ .pin = 0, .position = 1, .module = 0, .channel = 0 }};
 
     fn setUp(self: *Fixture, count: u8, sync_model: SyncModel) !void {
+        try self.setUpWith(count, sync_model, true, null);
+    }
+
+    /// `setUp` with the recording ring subscribed or not, and `tap` listening
+    /// to GPIO0.
+    fn setUpWith(self: *Fixture, count: u8, sync_model: SyncModel, record: bool, tap: ?pin_tap.Tap) !void {
+        self.taps = .{};
         self.clocks = .init(.f28004x);
         self.scopes = .{ "epwm1", "epwm2", "epwm3" };
         self.cycles = 0;
@@ -1600,15 +1624,25 @@ const Fixture = struct {
         self.bus = .init(&self.time);
         self.ring = .init(&self.buffer);
         try self.bank.connect(testing.allocator, &self.bus, self.scopes[0..count]);
+        self.dacs.init(&self.clocks, .{ .syncsel_mask = 0xF0, .vdac_pin = null }, &.{.{ .name = "DACA", .index = 0 }});
+        try self.dacs.connect(testing.allocator, &self.bus);
+        self.dac_router = .{ .bank = &self.dacs };
+        self.bank.dac_router = &self.dac_router;
         self.pins = .{};
         try self.pins.connect(testing.allocator, &self.bus);
         self.bank.routeOutputs(&self.pins, &routes);
-        try self.bus.subscribe(testing.allocator, .{ .ring = &self.ring });
+        if (record) try self.bus.subscribe(testing.allocator, .{ .ring = &self.ring });
+        if (tap) |listener| {
+            try self.taps.add(testing.allocator, "gpio", "GPIO0", listener);
+            try self.taps.connect(testing.allocator, &self.bus);
+        }
         try self.bus.begin(testing.allocator);
         self.bank.setTbclkEnabled(true);
     }
 
     fn tearDown(self: *Fixture) void {
+        self.taps.deinit(testing.allocator);
+        self.taps.entries.deinit(testing.allocator);
         self.bus.deinit(testing.allocator);
     }
 
@@ -1624,6 +1658,7 @@ const Fixture = struct {
     fn run(self: *Fixture, cycles: u64) void {
         self.cycles += cycles;
         for (self.bank.ports[0..self.bank.count]) |*module| module.tick(cycles);
+        self.dacs.tick(cycles);
     }
 
     fn signal(self: *Fixture, index: usize, offset: usize) trace.SignalId {
@@ -2053,4 +2088,122 @@ test "observable events: edges and dead band delays stay inside, interrupts and 
     f.bank.trace = &f.bus;
     f.poke(0, "ETSEL", 0);
     try testing.expectEqual(f.port(0).cyclesUntilChange(), f.port(0).cyclesUntilObservable());
+}
+
+/// Pin tap recording the changes it receives.
+const EdgeRecorder = struct {
+    count: usize = 0,
+    cycles: [16]u64 = undefined,
+    times_ps: [16]u64 = undefined,
+    levels: [16]bool = undefined,
+
+    fn tap(self: *EdgeRecorder) pin_tap.Tap {
+        return .{ .ptr = self, .vtable = &.{ .on_change = onChange } };
+    }
+
+    fn onChange(ptr: *anyopaque, now: pin_tap.Time, _: [:0]const u8, value: u64) void {
+        const self: *EdgeRecorder = @ptrCast(@alignCast(ptr));
+        self.cycles[self.count] = now.cycle;
+        self.times_ps[self.count] = now.ps;
+        self.levels[self.count] = value != 0;
+        self.count += 1;
+    }
+};
+
+test "pin tap: routed, dead-banded edges arrive with the time stamps of the trace" {
+    var recorder: EdgeRecorder = .{};
+    var f: Fixture = undefined;
+    try f.setUpWith(1, .chain, true, recorder.tap());
+    defer f.tearDown();
+    pulseSetUp(&f);
+    f.poke(0, "DBCTL", dbctl_out_mode | 0x8);
+    f.poke(0, "DBRED", 2);
+    f.poke(0, "DBFED", 3);
+    f.pins.write(gpio.ctrl_offset + gpio.ctrl_mux1, 1, .w32);
+    f.poke(0, "TBCTL", 0);
+    f.run(25);
+    f.taps.flush();
+    // What a VCD export of the pin receives.
+    var expected: usize = 0;
+    for (f.ring.readable()) |event| {
+        if (event.signal != f.pins.pinSignal(0).?) continue;
+        try testing.expectEqual(event.cycle, recorder.cycles[expected]);
+        try testing.expectEqual(event.time_ps, recorder.times_ps[expected]);
+        try testing.expectEqual(event.value != 0, recorder.levels[expected]);
+        expected += 1;
+    }
+    // The dead band delays the rising edge by 2 cycles and the falling one
+    // by 3, on top of the compare events at cycles 10 and 13 of each period.
+    try testing.expectEqual(4, expected);
+    try testing.expectEqual(4, recorder.count);
+    try testing.expectEqualSlices(u64, &.{ 12, 13, 22, 23 }, recorder.cycles[0..4]);
+    try testing.expectEqualSlices(bool, &.{ true, false, true, false }, recorder.levels[0..4]);
+    // 10 ns per cycle, in picoseconds.
+    try testing.expectEqual(120_000, recorder.times_ps[0]);
+}
+
+test "pin tap: a tapped pin makes the module events observable, an untapped one does not" {
+    var recorder: EdgeRecorder = .{};
+    var tapped: Fixture = undefined;
+    try tapped.setUpWith(1, .chain, false, recorder.tap());
+    defer tapped.tearDown();
+    var free: Fixture = undefined;
+    try free.setUpWith(1, .chain, false, null);
+    defer free.tearDown();
+    for ([_]*Fixture{ &tapped, &free }) |f| {
+        f.poke(0, "TBPRD", 1000);
+        f.poke(0, "CMPCTL", cmpctl_shdwamode | cmpctl_shdwbmode);
+        f.poke(0, "CMPA", 500);
+        f.poke(0, "AQCTLA", 0x2 | 0x1 << 4 | 0x2 << 2);
+        f.poke(0, "TBCTL", 0);
+    }
+    try testing.expectEqual(500, tapped.port(0).cyclesUntilObservable());
+    try testing.expectEqual(std.math.maxInt(u64), free.port(0).cyclesUntilObservable());
+}
+
+test "buffered DAC: DACVALA loads at the period event of the selected module, as the pin edge does" {
+    var f: Fixture = undefined;
+    try f.setUp(1, .chain);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 9);
+    f.poke(0, "CMPCTL", cmpctl_shdwamode | cmpctl_shdwbmode);
+    f.poke(0, "CMPA", 3);
+    // Set at the period, clear at the compare match.
+    f.poke(0, "AQCTLA", 0x2 << 2 | 0x1 << 4);
+    f.poke(0, "TBCTL", 0);
+    // Output enabled, reference VREFHI, loaded on EPWM1SYNCPER.
+    f.dacs.write(1, 1 | 4, .w16);
+    f.dacs.write(4, 1, .w16);
+    f.dacs.write(3, 2048, .w16);
+    f.run(5);
+    try testing.expectEqual(0, f.dacs.read(2, .w16));
+    f.run(20);
+    try testing.expectEqual(2048, f.dacs.read(2, .w16));
+    var out: [16][2]u64 = undefined;
+    var n: usize = 0;
+    for (f.ring.readable()) |event| {
+        if (event.signal != f.dacs.modules[0].signal) continue;
+        out[n] = .{ event.cycle, event.value };
+        n += 1;
+    }
+    try testing.expectEqual(1, n);
+    var edges: [16][2]u64 = undefined;
+    const edge_count = edgesOf(&f, f.signal(0, a_signal), &edges);
+    try testing.expect(edge_count >= 1);
+    // The first period event is the first rising edge of A.
+    try testing.expectEqual(edges[0][0], out[0][0]);
+    try testing.expectEqual(1_650_000, out[0][1]);
+}
+
+test "buffered DAC: a waited-for period pulse stays inside the bank when nothing records the output" {
+    var f: Fixture = undefined;
+    try f.setUpWith(1, .chain, false, null);
+    defer f.tearDown();
+    f.poke(0, "TBPRD", 1000);
+    f.poke(0, "AQCTLA", 0x2 << 2);
+    f.poke(0, "TBCTL", 0);
+    try testing.expectEqual(std.math.maxInt(u64), f.port(0).cyclesUntilObservable());
+    f.dacs.write(1, 4, .w16);
+    f.dacs.write(4, 1, .w16);
+    try testing.expectEqual(std.math.maxInt(u64), f.port(0).cyclesUntilObservable());
 }

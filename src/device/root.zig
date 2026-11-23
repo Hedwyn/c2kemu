@@ -23,6 +23,7 @@ const pie = @import("../pie.zig");
 const epwm = @import("../epwm.zig");
 const adc = @import("../adc.zig");
 const cmpss = @import("../cmpss.zig");
+const dac = @import("../dac.zig");
 const decode = @import("../decode.zig");
 const devid = @import("../devid.zig");
 
@@ -119,6 +120,8 @@ pub const PeripheralSet = struct {
     adc: Adc,
     /// Comparator subsystem; empty where not modelled.
     cmpss: Cmpss = .{},
+    /// Buffered DACs; empty where not modelled.
+    dac: Dac = .{},
     /// SPI modules (controller mode), in module order (SPIA first).
     spi: []const Instance = &.{},
     /// FSI transmitters and receivers. Receiver n is in loopback with
@@ -189,6 +192,14 @@ pub const PeripheralSet = struct {
         xbar: Address = 0,
     };
 
+    pub const Dac = struct {
+        /// Register frame of the module at position 0 (DACA); the others
+        /// follow `dac.module_words` apart.
+        base: Address = 0,
+        modules: []const dac.Module = &.{},
+        variant: dac.Variant = .{ .syncsel_mask = 0, .vdac_pin = null },
+    };
+
     pub const Gpio = struct {
         /// Control frame (GPIOCTRL); the data frames follow at fixed offsets.
         base: Address,
@@ -212,6 +223,7 @@ pub const PeripheralSet = struct {
         std.debug.assert(self.adc.modules.len == self.adc.result_bases.len);
         std.debug.assert(self.cmpss.modules.len <= cmpss.max_instances);
         std.debug.assert(self.cmpss.modules.len == self.cmpss.inputs.len);
+        std.debug.assert(self.dac.modules.len <= dac.max_instances);
         pie.assertValidRoutes(self.pie_routes);
         for (self.pie_routes) |route| switch (route.source) {
             .timer0, .wake => {},

@@ -469,6 +469,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         signals.* = try .connect(arena, &bus, i2c_bus.name);
         try b.attachI2cTap(i2c_bus.name, .of(SignalTap, signals));
     };
+    if (board) |b| try b.taps.connect(arena, &bus);
     var log_buffer: [256]emu.trace.Event = undefined;
     var pin_log: emu.trace.LogSubscriber = .init(run_out, bus.signals.items, &log_buffer);
     const log_pins = options.log_pins;
@@ -523,6 +524,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .export_specs = export_specs,
         .resets = &resets,
         .gpio_inputs = &gpio_inputs,
+        .taps = if (board) |b| &b.taps else null,
         .gpio = &periph.gpio,
         .reset_controller = &periph.reset_controller,
         .mem = &mem,
@@ -776,6 +778,8 @@ const Run = struct {
     resets: *emu.board.ResetSchedule,
     /// Levels applied to GPIO pins by the board file and its plugins.
     gpio_inputs: *emu.gpio_input.Inputs,
+    /// Plugin taps on pins and analog outputs, told of the changes of a slice.
+    taps: ?*emu.pin_tap.Dispatcher,
     gpio: *emu.gpio.Gpio,
     reset_controller: *emu.reset.Controller,
     /// Told when host CAN frames are queued between slices.
@@ -851,6 +855,7 @@ const Run = struct {
                 try cpu.run(slice_end);
             if (self.pin_log) |log| try log.flush();
             for (self.bus_logs) |log| try log.flush();
+            if (self.taps) |taps| taps.flush();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
             if (limits.stop_at) |target| if (cpu.pc == target) break .stop_address;
@@ -865,6 +870,7 @@ const Run = struct {
         // Trace output up to the stop is visible while stopped.
         if (self.pin_log) |log| try log.flush();
         for (self.bus_logs) |log| try log.flush();
+        if (self.taps) |taps| taps.flush();
         try self.flushBackends();
         if (!try control.waitResume(stop)) return false;
         // The wall time spent stopped is not caught up.

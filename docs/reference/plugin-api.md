@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins of every language share one C ABI, version 3:
+Plugins of every language share one C ABI, version 4:
 
 * C and C++: `include/c2k_plugin.h`
 * Zig: module `c2k_plugin` (`include/c2k_plugin.zig`), same types in Zig
@@ -24,6 +24,8 @@ One per plugin, defined with `C2K_PLUGIN_DESCRIPTOR` in C/C++, or as
 | `can_node`, `can_tap` | reserved, must be `NULL` |
 | `gpio_input` | GPIO input callbacks, `NULL` when the role is not supported |
 | `analog_input` | analog input callbacks, `NULL` when the role is not supported |
+| `pin_tap` | pin tap callbacks, `NULL` when the role is not supported |
+| `analog_output_tap` | analog output tap callbacks, `NULL` when the role is not supported |
 
 One instance is created per participant of the board file naming the plugin.
 
@@ -36,6 +38,9 @@ One instance is created per participant of the board file naming the plugin.
 | `C2K_ROLE_I2C_TARGET` | I2C target |
 | `C2K_ROLE_I2C_TAP` | I2C tap |
 | `C2K_ROLE_GPIO_INPUT` | source of the level of a GPIO pin |
+| `C2K_ROLE_ANALOG_INPUT` | source of the voltage of an analog pin |
+| `C2K_ROLE_PIN_TAP` | observer of GPIO pin levels |
+| `C2K_ROLE_ANALOG_OUTPUT_TAP` | observer of analog output voltages |
 | `C2K_ROLE_CAN_NODE`, `C2K_ROLE_CAN_TAP` | reserved |
 
 ## Host services
@@ -137,6 +142,52 @@ the slope.
 
 The ADC asks for the voltage at the end of the sample window of the SOC, that
 is trigger arbitration plus `ACQPS + 1` cycles, not at the trigger time.
+
+## Pin tap
+
+`c2k_pin_tap_ops` has one callback, `on_edge(instance, now, pin, level)`,
+called for every level change of the pins the board file lists for the
+instance. `pin` is the pin name (`"GPIO12"`).
+
+The level is the one the board sees: the output of a pin muxed to GPIO, the
+output of an ePWM module after its action qualifier, dead band and trip zone
+actions, routed to the pin muxed to it (not the `epwmN.A` signal before the
+pin mux), or a level applied by a GPIO input source on a pin the firmware does
+not drive. Pins start low; a pin that is high from time 0 reports an edge at 0.
+
+`now` is the exact time of the edge, the same as the time stamp of the VCD
+export of the run, to the picosecond; it may fall inside a CPU slice. Edges are
+delivered in order, but a little after they happen: when the emulator has run
+its current slice (up to 1,000,000 cycles, 5 ms at 200 MHz; shorter when the
+run is paced to real time), and before it asks any analog input plugin for a voltage or a slope, so that a
+model feeding an analog pin from PWM edges has seen every edge the emulator
+produced before the time of the query. The model must evaluate its answer at
+the `now_ps` of the query, not at its latest edge: a tap may already hold an
+edge slightly after that time. Delivery cannot change what the device does: a
+tap observes only.
+
+A pin without a tap costs nothing. A tap on a pin routed from an ePWM module
+makes every output event of the module a stop of the run loop (the same as a
+VCD export of that pin).
+
+## Analog output tap
+
+`c2k_analog_output_tap_ops` has one callback,
+`on_value(instance, now, pin, microvolts)`, called for each change of the
+voltage the device drives on an analog output pin (`"DACA"`, `"DACB"` on the
+F28004x, `"DACA"`, `"DACC"` on the F28P65x), delivered as for the pin taps. An
+output that is not enabled (`DACOUTEN`) is 0 V.
+
+The buffered DAC drives the voltage `DACVALA * DACREF / 4096` (3.3 V at most).
+`DACVALA` follows `DACVALS` at once, or on the period event of the ePWM module
+chosen by `DACCTL.SYNCSEL` when `DACCTL.LOADMODE` is 1, and the tap sees the
+change at that event. `DACREF` is the ADC reference, 3.3 V, with
+`DACCTL.DACREFSEL` = 1, and the voltage of the VDAC pin (ADCINB3 on the
+F28004x, ADCINB0 on the F28P65x) with `DACREFSEL` = 0, taken from the board
+file `[analog]` section at the time the output is recomputed (mid-scale when the
+pin is not described). The comparator DACs of the CMPSS modules are not
+analog outputs. The gain mode, offset trim, power-up and settling times are not
+modelled, and the DAC output does not reach the ADC channel sharing its pin.
 
 ## Constraints
 

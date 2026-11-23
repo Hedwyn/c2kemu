@@ -1,7 +1,7 @@
 //! Models of off-chip parts that a board file can place on the virtual buses.
 //!
 //! A board file names a model per participant; the model builds an instance for
-//! the participant's role (I2C target, I2C tap, GPIO input) from the participant's
+//! the participant's role (I2C target, I2C tap, GPIO input, analog input, pin tap, analog output tap) from the participant's
 //! parameters. Models are either native (part of the emulator) or plugins
 //! compiled into it (`plugins.zig`); both are looked up by name in a
 //! `Registry`.
@@ -16,6 +16,7 @@ const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
+const pin_tap = @import("../pin_tap.zig");
 
 /// Parameters of a participant (`params` table of the board file). Every
 /// parameter must be read by the model: the others are reported as unknown.
@@ -38,6 +39,9 @@ pub const Build = struct {
     arena: Allocator,
     params: Params,
     cleanups: *std.ArrayList(Cleanup),
+    /// Delivers the changes taps have not seen yet; a model whose answers
+    /// depend on what taps observed flushes it before answering.
+    taps: *pin_tap.Dispatcher,
 
     /// Runs `func(ctx)` when the board is destroyed, in reverse order of
     /// registration.
@@ -61,6 +65,12 @@ pub const Model = struct {
     /// Builds a source of the voltage of an analog pin. Null when the model
     /// cannot drive a pin.
     analog_input: ?*const fn (build: Build) BuildError!analog.Driver = null,
+    /// Builds an observer of the levels of GPIO pins (changes are `0` or `1`).
+    /// Null when the model cannot tap pins.
+    pin_tap: ?*const fn (build: Build) BuildError!pin_tap.Tap = null,
+    /// Builds an observer of analog outputs (changes are signed microvolts).
+    /// Null when the model cannot tap analog outputs.
+    analog_output_tap: ?*const fn (build: Build) BuildError!pin_tap.Tap = null,
 };
 
 pub const Registry = struct {

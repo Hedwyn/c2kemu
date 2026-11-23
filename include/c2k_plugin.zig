@@ -8,7 +8,7 @@
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: MIT
 
-pub const abi_version: u32 = 3;
+pub const abi_version: u32 = 4;
 
 pub const Time = extern struct {
     /// CPU cycle count.
@@ -25,6 +25,8 @@ pub const Role = enum(c_int) {
     can_tap = 3,
     gpio_input = 4,
     analog_input = 5,
+    pin_tap = 6,
+    analog_output_tap = 7,
 };
 
 pub const ResetKind = enum(c_int) { power_on = 0, warm = 1 };
@@ -121,6 +123,28 @@ pub const AnalogInputOps = extern struct {
     slope: ?*const fn (instance: *anyopaque, now_ps: u64, pin: [*:0]const u8, uv_per_ps: *f64, valid_until_ps: *u64) callconv(.c) void = null,
 };
 
+/// Pin tap callbacks: the plugin observes the level the board sees on GPIO
+/// pins, after the pin mux (a GPIO output, an ePWM output with its dead band
+/// and routing, a level applied by a `gpio_input` plugin). Pins start low: a
+/// pin high from the start reports an edge at time 0.
+/// Edges are delivered in order, a little after they happen, with their exact
+/// time in `now`: `now.ps` may fall inside a CPU slice and is the time of the
+/// VCD export of the same run. The callback may not call back into the
+/// emulator.
+pub const PinTapOps = extern struct {
+    /// `pin` is the pin name of the board file (`GPIO12`).
+    on_edge: *const fn (instance: *anyopaque, now: Time, pin: [*:0]const u8, level: bool) callconv(.c) void,
+};
+
+/// Analog output tap callbacks: the plugin observes the voltage the device
+/// drives on an analog output pin (buffered DAC). Delivered as
+/// the pin taps are.
+pub const AnalogOutputTapOps = extern struct {
+    /// New voltage of `pin` (`DACA`, `DACB`) in microvolts. Called for each
+    /// change; an output that is not enabled is 0.
+    on_value: *const fn (instance: *anyopaque, now: Time, pin: [*:0]const u8, microvolts: i64) callconv(.c) void,
+};
+
 pub const Plugin = extern struct {
     abi_version: u32,
     /// Model name in board files, unique among compiled-in plugins.
@@ -136,4 +160,6 @@ pub const Plugin = extern struct {
     can_tap: ?*const anyopaque = null,
     gpio_input: ?*const GpioInputOps = null,
     analog_input: ?*const AnalogInputOps = null,
+    pin_tap: ?*const PinTapOps = null,
+    analog_output_tap: ?*const AnalogOutputTapOps = null,
 };

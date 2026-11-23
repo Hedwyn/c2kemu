@@ -404,7 +404,7 @@ directory. All languages share one C ABI: `include/c2k_plugin.h` for C/C++
 (define the descriptor with `C2K_PLUGIN_DESCRIPTOR`), the `c2k_plugin` module
 for Zig (declare `pub const descriptor: c2k_plugin.Plugin`). A descriptor gives
 the plugin name, ABI version, `create(host, role)` / `destroy` and the callbacks
-of each supported role (I2C target, I2C tap). `create` reads the participant's
+of each supported role (I2C target, I2C tap, GPIO input, analog input, pin tap, analog output tap). `create` reads the participant's
 `params` through the host; unread parameters are rejected as unknown.
 `plugins/test/registers.zig` (with C and C++ versions) is a reference.
 

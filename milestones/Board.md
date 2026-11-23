@@ -7,7 +7,9 @@ kanban-plugin: board
 ## Backlog
 
 - [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
-- [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, plugin callback telling a GPIO input plugin the level the device drives on its pin (`on_pin`), contention between an external level and a driven pin (pad level on hardware) #later
+- [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, contention between an external level and a driven pin (pad level on hardware) #later
+- [ ] Output taps: delivery lag (taps get their edges when the run loop flushes after a slice, up to 1,000,000 cycles; only analog input plugins force a flush), a GPIO input driven from tap edges (closed loop through a pin) sees the lag; bound the slice or flush at the next tapped edge for such boards; one instance with several roles (a participant listing roles) instead of state shared through the plugin's globals #later
+- [ ] Buffered DAC follow-ups: output reaching the ADC channel on its pin (DACOUTA/ADCINA0), gain mode with the internal ADC reference (`ANAREFxSEL`, `ANAREFx2P5`, `DACCTL.MODE`), VDAC followed while the output holds (sampled at each recompute now), level-triggered load when TBCTR and TBPRD are 0, one-cycle latency of the immediate load, offset trim (`DACTRIM`), power-up and settling time, check against the LaunchPad; analog output tap on the CMPSS DAC (internal, no pin) if a use shows up #later
 - [ ] FSI and SPI follow-ups: PIE interrupts (SPI `SPIINT`, FIFO levels; FSI TX/RX INT1/INT2), board-file wiring of SPI peers and FSI nodes (`Spi.peer`, `Tx.sink`, `Rx.receive` have no board-side user yet), F28P65x build of `fsi_spi_loopback`, SPI peripheral mode, FSI CRC/ping watchdog/external trigger/TDM, check on hardware the FSI TX buffer pointer after a frame (modelled: advances by the frame length), core reset values and TXCLK frame durations #later
 - [ ] [[M11.5.3 ePWM remaining features]] #M11 #later
 
@@ -91,7 +93,6 @@ kanban-plugin: board
 - [ ] [[M14.5 Plant plugin example and tutorial]] #M14
 - [ ] [[M14.4 FMI co-simulation adapter]] #M14
 - [ ] [[M14.3 Lockstep run mode]] #M14
-- [ ] [[M14.2 Output tap roles]] #M14
 - [ ] [[M14 Co-simulation]] #M14
 - [ ] Pacing wake-up jitter: waits of `accurate` pacing end up to ~1.3 ms late at any load (0.3 % load image too), so paced `control_loop` sends 1-7 of 497 CAN frames late by up to 1.7 ms over 5 s; look at timer slack, a busy-wait tail before the deadline, scheduling class #M8
 - [ ] DAP scripted-client tests: `reuse_address` listen fails under wine (AFD ioctl unsupported, `error.Unexpected`); run on native Windows, skip by `builtin.os.tag` only if it fails there too #M12
@@ -125,6 +126,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M14.2 Output tap roles]] #M14
 - [x] [[M14.1 Analog input plugin role]] #M14
 - [x] [[M11.17 Observable-only device events]] #M11
 

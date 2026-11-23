@@ -69,6 +69,7 @@ const timebase = @import("../timebase.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
+const pin_tap = @import("../pin_tap.zig");
 const devid = @import("../devid.zig");
 
 pub const toml = @import("toml.zig");
@@ -123,6 +124,8 @@ pub const Board = struct {
     analog: analog_mod.Analog = .{},
     /// Sources of the levels of GPIO pins, with their next edges.
     gpio_inputs: std.ArrayList(gpio_input.Input) = .empty,
+    /// Taps on pins and analog outputs; the run connects it to the trace bus.
+    taps: pin_tap.Dispatcher = .{},
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -471,14 +474,29 @@ pub const Board = struct {
             empty.* = .{ .line = table.line, .origin = .inline_table };
             break :empty empty;
         };
+        const pins_entry = table.get("pins");
         try fields.finish();
 
         const bus_line = table.find("bus").?.line;
-        if (std.mem.startsWith(u8, bus_name, "gpio.")) {
+        if (std.mem.eql(u8, bus_name, "analog") or std.mem.startsWith(u8, bus_name, "analog.")) {
+            if (address != null) return diag.fail(table.find("address").?.line, "participant.address: analog outputs have no address", .{});
+            if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: analog outputs have no fault", .{});
+            if (!std.mem.eql(u8, role_name, "tap"))
+                return diag.fail(table.find("role").?.line, "participant.role: an analog output takes taps only (role = \"tap\")", .{});
+            try self.addPinTap(.analog, table, bus_name, pins_entry, model_name, params_table, registry, diag);
+            return;
+        }
+        if (std.mem.eql(u8, bus_name, "gpio") or std.mem.startsWith(u8, bus_name, "gpio.")) {
             if (address != null) return diag.fail(table.find("address").?.line, "participant.address: GPIO pins have no address", .{});
             if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: GPIO pins have no fault", .{});
+            if (std.mem.eql(u8, role_name, "tap")) {
+                try self.addPinTap(.gpio, table, bus_name, pins_entry, model_name, params_table, registry, diag);
+                return;
+            }
+            if (pins_entry) |entry| return diag.fail(entry.line, "participant.pins: only for taps", .{});
+            if (std.mem.eql(u8, bus_name, "gpio")) return diag.fail(bus_line, "participant.bus: 'gpio' needs role 'tap'; an input is on one pin (gpio.GPIO<n>)", .{});
             if (table.find("role")) |role_entry| if (!std.mem.eql(u8, role_name, "input"))
-                return diag.fail(role_entry.line, "participant.role: unknown role '{s}' for a GPIO pin (input)", .{role_name});
+                return diag.fail(role_entry.line, "participant.role: unknown role '{s}' for a GPIO pin (input, tap)", .{role_name});
             const pin = try self.gpioPin(bus_name["gpio.".len..], "participant.bus", bus_line, diag);
             const model = registry.find(model_name) orelse return diag.fail(
                 table.find("model").?.line,
@@ -492,6 +510,7 @@ pub const Board = struct {
             self.participant_count += 1;
             return;
         }
+        if (pins_entry) |entry| return diag.fail(entry.line, "participant.pins: only for taps on pins and analog outputs", .{});
         const bus = if (std.mem.startsWith(u8, bus_name, "i2c.")) self.i2cBus(bus_name["i2c.".len..]) else null;
         const i2c_bus = bus orelse {
             if (self.isCanBus(bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
@@ -529,6 +548,74 @@ pub const Board = struct {
         self.participant_count += 1;
     }
 
+    const TapKind = enum { gpio, analog };
+
+    /// Taps of the pins listed by `pins_entry` (`bus = "gpio"` or
+    /// `"analog"`), or of the pin of `bus_name` (`gpio.GPIO<n>`,
+    /// `analog.DACA`): one instance observing all of them.
+    fn addPinTap(
+        self: *Board,
+        kind: TapKind,
+        table: *toml.Table,
+        bus_name: []const u8,
+        pins_entry: ?*toml.Entry,
+        model_name: []const u8,
+        params_table: *toml.Table,
+        registry: models.Registry,
+        diag: *Diagnostic,
+    ) !void {
+        const arena = self.arena.allocator();
+        const bus_line = table.find("bus").?.line;
+        const prefix = @tagName(kind);
+        var names: std.ArrayList([]const u8) = .empty;
+        if (std.mem.eql(u8, bus_name, prefix)) {
+            const entry = pins_entry orelse return diag.fail(table.line, "participant: missing 'pins' for a tap on '{s}'", .{prefix});
+            const list = switch (entry.value) {
+                .array => |array| array.items.items,
+                else => return diag.fail(entry.line, "participant.pins: expected an array of pin names", .{}),
+            };
+            if (list.len == 0) return diag.fail(entry.line, "participant.pins: no pin", .{});
+            for (list) |item| switch (item) {
+                .string => |name| try names.append(arena, name),
+                else => return diag.fail(entry.line, "participant.pins: expected pin names (\"{s}\")", .{if (kind == .gpio) "GPIO12" else "DACA"}),
+            };
+        } else {
+            if (pins_entry) |entry| return diag.fail(entry.line, "participant.pins: not with a pin in 'bus' (use bus = \"{s}\")", .{prefix});
+            try names.append(arena, bus_name[prefix.len + 1 ..]);
+        }
+        const model = registry.find(model_name) orelse return diag.fail(
+            table.find("model").?.line,
+            "unknown model '{s}' (native models: {f}; compiled-in plugins: {f})",
+            .{ model_name, models.NameList{ .models = registry.native }, models.NameList{ .models = registry.plugins } },
+        );
+        const build_fn = switch (kind) {
+            .gpio => model.pin_tap orelse return diag.fail(table.line, "model '{s}' cannot tap GPIO pins", .{model_name}),
+            .analog => model.analog_output_tap orelse return diag.fail(table.line, "model '{s}' cannot tap analog outputs", .{model_name}),
+        };
+        const pins_line = if (pins_entry) |entry| entry.line else bus_line;
+        for (names.items, 0..) |name, i| {
+            switch (kind) {
+                .gpio => _ = try self.gpioPin(name, "participant.pins", pins_line, diag),
+                .analog => {
+                    const found = for (self.device.peripherals.dac.modules) |module| {
+                        if (std.mem.eql(u8, module.name, name)) break true;
+                    } else false;
+                    if (!found) return diag.fail(pins_line, "participant.pins.{s}: not an analog output of the device (outputs: {f})", .{ name, DacList{ .device = self.device } });
+                },
+            }
+            for (names.items[0..i]) |other| {
+                if (std.mem.eql(u8, other, name)) return diag.fail(bus_line, "participant.pins: {s} listed twice", .{name});
+            }
+        }
+        const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
+        const tap = try self.instantiate(pin_tap.Tap, build_fn, model, params, table.line);
+        for (names.items) |name| {
+            const name_z = try arena.dupeSentinel(u8, name, 0);
+            try self.taps.add(arena, if (kind == .gpio) "gpio" else "dac", name_z, tap);
+        }
+        self.participant_count += 1;
+    }
+
     /// Whether `bus_name` is `can.<name>` of a CAN module of the device.
     fn isCanBus(self: *const Board, bus_name: []const u8) bool {
         if (!std.mem.startsWith(u8, bus_name, "can.")) return false;
@@ -553,6 +640,7 @@ pub const Board = struct {
             .arena = self.arena.allocator(),
             .params = params,
             .cleanups = &self.cleanups,
+            .taps = &self.taps,
         }) catch |err| switch (err) {
             error.InvalidInput, error.OutOfMemory => |e| return e,
             else => return params.diag.fail(line, "{s}: {t}", .{ params.context, err }),
@@ -585,6 +673,20 @@ pub const ResetSchedule = struct {
 fn earlier(_: void, a: ResetStimulus, b: ResetStimulus) bool {
     return a.at_ps < b.at_ps;
 }
+
+/// Analog output names of a device, comma-separated, for diagnostics.
+const DacList = struct {
+    device: *const device_mod.Device,
+
+    pub fn format(self: DacList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const modules = self.device.peripherals.dac.modules;
+        if (modules.len == 0) return writer.writeAll("none");
+        for (modules, 0..) |module, i| {
+            if (i != 0) try writer.writeAll(", ");
+            try writer.writeAll(module.name);
+        }
+    }
+};
 
 const PresetList = struct {
     pub fn format(_: PresetList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -690,12 +792,41 @@ const TestHigh = struct {
     }
 };
 
+/// Pin tap counting changes.
+const TestEdges = struct {
+    changes: u32 = 0,
+
+    fn create(build: models.Build) models.BuildError!pin_tap.Tap {
+        const self = try build.arena.create(TestEdges);
+        self.* = .{};
+        return .{ .ptr = self, .vtable = &.{ .on_change = onChange } };
+    }
+
+    fn onChange(ptr: *anyopaque, _: pin_tap.Time, _: [:0]const u8, _: u64) void {
+        const self: *TestEdges = @ptrCast(@alignCast(ptr));
+        self.changes += 1;
+    }
+};
+
+/// Analog output tap counting changes.
+const TestVolts = struct {
+    fn create(build: models.Build) models.BuildError!pin_tap.Tap {
+        const self = try build.arena.create(TestEdges);
+        self.* = .{};
+        return .{ .ptr = self, .vtable = &.{ .on_change = TestEdges.onChange } };
+    }
+};
+
 const test_registry: models.Registry = .{
     .native = &.{
         .{ .name = "registers", .i2c_target = TestRegisters.create },
         .{ .name = "high", .gpio_input = TestHigh.create },
     },
-    .plugins = &.{.{ .name = "counter", .i2c_tap = TestCounter.create }},
+    .plugins = &.{
+        .{ .name = "counter", .i2c_tap = TestCounter.create },
+        .{ .name = "edges", .pin_tap = TestEdges.create },
+        .{ .name = "volts", .analog_output_tap = TestVolts.create },
+    },
 };
 
 fn timeAt(ps: u64) i2c.Time {
@@ -814,7 +945,7 @@ test "rejected boards" {
     const head = "preset = 'LAUNCHXL-F28P65X'\n[[participant]]\n";
     try expectRejected(head ++ "bus = 'i2c.I2CC'\nmodel = 'registers'\n", 3, "unknown bus 'i2c.I2CC' (buses: i2c.I2CA, i2c.I2CB)");
     try expectRejected(head ++ "bus = 'can.MCANA'\nmodel = 'registers'\n", 3, "bus 'can.MCANA' is not emulated yet");
-    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers, high; compiled-in plugins: counter)");
+    try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers, high; compiled-in plugins: counter, edges, volts)");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nspeed = 1\n", 6, "participant: unknown key 'speed'");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\n", 2, "participant: missing 'address' for an I2C target");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x80\n", 5, "participant.address: 0x80 is not a 7-bit I2C address");
@@ -925,7 +1056,44 @@ test "rejected gpio inputs" {
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'registers'\n", 3, "model 'registers' cannot drive a GPIO pin");
     try expectRejected(head ++ "GPIO7 = 1\n[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\n", 5, "participant: GPIO7 already has a source");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\naddress = 0x50\n", 6, "participant.address: GPIO pins have no address");
-    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\nrole = 'tap'\n", 6, "participant.role: unknown role 'tap' for a GPIO pin (input)");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'high'\nrole = 'node'\n", 6, "participant.role: unknown role 'node' for a GPIO pin (input, tap)");
+}
+
+test "pin taps" {
+    var diag: Diagnostic = .{};
+    const head = "preset = 'LAUNCHXL-F280049C'\n";
+    const registry: models.Registry = .{ .native = models.native, .plugins = test_registry.plugins };
+    const board = try Board.load(testing.allocator, head ++
+        "[[participant]]\nbus = 'gpio'\npins = ['GPIO1', 'GPIO20']\nmodel = 'edges'\nrole = 'tap'\n" ++
+        "[[participant]]\nbus = 'gpio.GPIO7'\nmodel = 'edges'\nrole = 'tap'\n", registry, &diag);
+    defer board.destroy();
+    const entries = board.taps.entries.items;
+    try testing.expectEqual(3, entries.len);
+    try testing.expectEqualStrings("GPIO1", entries[0].name);
+    try testing.expectEqualStrings("GPIO20", entries[1].name);
+    // One instance for the pins of an entry.
+    try testing.expectEqual(entries[0].tap.ptr, entries[1].tap.ptr);
+    try testing.expect(entries[1].tap.ptr != entries[2].tap.ptr);
+    try testing.expectEqualStrings("gpio", entries[2].scope);
+    try testing.expectEqualStrings("GPIO7", entries[2].name);
+    try testing.expectEqual(2, board.participant_count);
+}
+
+test "rejected pin taps" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n";
+    const tap = "[[participant]]\nmodel = 'edges'\nrole = 'tap'\n";
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio'\nmodel = 'high'\nrole = 'tap'\npins = ['GPIO1']\n", 2, "model 'high' cannot tap GPIO pins");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\n", 2, "participant: missing 'pins' for a tap on 'gpio'");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = 'GPIO1'\n", 6, "participant.pins: expected an array of pin names");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = []\n", 6, "participant.pins: no pin");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = [1]\n", 6, "participant.pins: expected pin names (\"GPIO12\")");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = ['LED']\n", 6, "participant.pins.LED: not a GPIO pin (GPIO<n>, e.g. GPIO12)");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = ['GPIO900']\n", 6, "participant.pins.GPIO900: not a GPIO pin (GPIO<n>, e.g. GPIO12)");
+    try expectRejected(head ++ tap ++ "bus = 'gpio'\npins = ['GPIO1', 'GPIO1']\n", 5, "participant.pins: GPIO1 listed twice");
+    try expectRejected(head ++ tap ++ "bus = 'gpio.GPIO1'\npins = ['GPIO1']\n", 6, "participant.pins: not with a pin in 'bus' (use bus = \"gpio\")");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio'\nmodel = 'high'\n", 3, "participant.bus: 'gpio' needs role 'tap'; an input is on one pin (gpio.GPIO<n>)");
+    try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO1'\nmodel = 'high'\npins = ['GPIO1']\n", 5, "participant.pins: only for taps");
+    try expectRejected(head ++ "[[participant]]\nbus = 'i2c.I2CA'\nmodel = 'counter'\nrole = 'tap'\npins = ['GPIO1']\n", 6, "participant.pins: only for taps on pins and analog outputs");
 }
 
 test "identity overrides" {

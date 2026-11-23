@@ -293,6 +293,48 @@ valid until `now_ps + 1`: the comparator then polls every cycle, which is
 correct but slower. The ADC reads the voltage at the end of the sample window of
 the SOC. See `plugins/test/analog.c`.
 
+## Observe pins and analog outputs
+
+A pin tap receives each level change of GPIO pins as the board sees them, for
+instance the gate signals of a power stage driven by ePWM outputs, after the pin
+mux, the dead band and the trip zone actions. It implements `on_edge`:
+
+```c
+static void on_edge(void *instance, c2k_time now, const char *pin, bool level) {
+    stage *s = instance;
+    s->gate_changed_at_ps = now.ps;   // exact time of the edge
+    s->gate_high = level;
+}
+
+static const c2k_pin_tap_ops pin_tap_ops = { .on_edge = on_edge };
+```
+
+Set `.pin_tap = &pin_tap_ops` in the descriptor and list the pins in the board
+file, one instance for all of them:
+
+```toml
+[[participant]]
+bus = "gpio"
+pins = ["GPIO0", "GPIO1"]
+role = "tap"
+model = "power_stage"
+```
+
+`bus = "gpio.GPIO0"` taps a single pin. An analog output tap has the same shape
+with `on_value(instance, now, pin, microvolts)`, `.analog_output_tap` in the
+descriptor, and `bus = "analog"`, `pins = ["DACA"]` in the board file (the
+buffered DAC outputs of the device).
+
+Edges are delivered with their exact time, after the emulator has run its
+current slice, and always before one of your analog input plugins is asked for a
+voltage: a plant model that reads the gate pins and drives an ADC pin sees every
+edge before the time it is asked about. It must not call back into the emulator.
+
+Each participant gets its own instance, whatever the roles the plugin supports:
+a model that drives an analog pin from the PWM edges is two participants (an
+analog input in `[analog]`, a pin tap) which share their state through a
+variable of the plugin's source file. See `plugins/test/taps.c`.
+
 ## Rules
 
 * Callbacks run inside the emulation and must not block.
