@@ -1,0 +1,19 @@
+# LaunchPad driven by a co-simulation master (FMU or lockstep client): the
+# master supplies the current sense and receives the three high-side PWM
+# outputs. The interlock is released (active low, pulled up). The EEPROM on
+# I2CA has no backing file (a blank part at every start), so that several FMU
+# instances do not share one.
+preset = "LAUNCHXL-F280049C"
+
+[gpio]
+GPIO8 = 1
+
+[lockstep]
+inputs = ["analog.A2"]
+outputs = ["gpio.GPIO0", "gpio.GPIO2", "gpio.GPIO4"]
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256" }

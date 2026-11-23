@@ -42,6 +42,7 @@ nav = [
     { "Board file" = "reference/board-file.md" },
     { "Plugin API" = "reference/plugin-api.md" },
     { "Lockstep session" = "reference/lockstep.md" },
+    { "FMI co-simulation" = "reference/fmi.md" },
     { "Traced signals" = "reference/signals.md" },
     { "Device support" = "reference/device-support.md" },
   ] },

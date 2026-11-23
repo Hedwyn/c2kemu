@@ -13,7 +13,8 @@ zig-out/bin/c2kemu fw.out --board board.toml --lockstep 5555
 ```
 
 See [Command line](cli.md#real-time) for the options and the
-[board file](board-file.md#lockstep) for the signals bound.
+[board file](board-file.md#lockstep) for the signals bound. To run the device
+under an FMI master, see [FMI co-simulation](fmi.md).
 
 ## Session contract
 

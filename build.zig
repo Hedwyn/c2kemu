@@ -363,8 +363,60 @@ pub fn build(b: *std.Build) void {
     const lockstep_step = b.step("test-lockstep", "Run the lockstep tests against the emulator executable");
     lockstep_step.dependOn(&run_lockstep_tests.step);
 
+    // FMI 3 co-simulation FMU (`zig build fmu -Dfmu_firmware=... -Dfmu_board=...`).
+    const fmu_library = b.addLibrary(.{
+        .name = "c2k_fmu",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fmu/fmi3.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "c2kemu", .module = mod }},
+        }),
+    });
+    const run_fmu_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/fmu/fmi3.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c2kemu", .module = mod }},
+    }) }));
+    const fmu_test_step = b.step("test-fmu", "Run the FMU engine tests");
+    fmu_test_step.dependOn(&run_fmu_tests.step);
+    const fmu_firmware = b.option(std.Build.LazyPath, "fmu_firmware", "FMU: firmware image of the device");
+    const fmu_board = b.option(std.Build.LazyPath, "fmu_board", "FMU: board file with the [lockstep] bindings");
+    const fmu_id = b.option([]const u8, "fmu_name", "FMU: model identifier, name of the library in the archive (default c2k_fmu)") orelse "c2k_fmu";
+    const fmu_step = b.step("fmu", "Build the FMI 3 co-simulation FMU for the target (-Dfmu_firmware, -Dfmu_board; the packer runs on the build machine)");
+    if (fmu_firmware != null and fmu_board != null) {
+        const pack = b.addExecutable(.{
+            .name = "fmu_pack",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/fmu_pack.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "c2kemu", .module = mod }},
+            }),
+        });
+        const platform = fmuPlatform(b, target.result);
+        const run_pack = b.addRunArtifact(pack);
+        run_pack.addArg("--output");
+        const fmu_file = run_pack.addOutputFileArg(b.fmt("{s}.fmu", .{fmu_id}));
+        run_pack.addArgs(&.{ "--model-identifier", fmu_id });
+        run_pack.addArg("--library");
+        run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), fmu_library.getEmittedBin());
+        run_pack.addArg("--emulator");
+        run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), exe.getEmittedBin());
+        run_pack.addArg("--firmware");
+        run_pack.addFileArg(fmu_firmware.?);
+        run_pack.addArg("--board");
+        run_pack.addFileArg(fmu_board.?);
+        fmu_step.dependOn(&b.addInstallFile(fmu_file, b.fmt("fmu/{s}.fmu", .{fmu_id})).step);
+    }
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lockstep_tests.step);
+    test_step.dependOn(&run_fmu_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);
@@ -446,4 +498,21 @@ fn pluginRegistry(
         },
     };
     return registry;
+}
+
+/// Directory of `binaries/` an FMI 3 FMU keeps the binary of `target` in.
+fn fmuPlatform(b: *std.Build, target: std.Target) []const u8 {
+    const arch = switch (target.cpu.arch) {
+        .x86_64 => "x86_64",
+        .x86 => "x86",
+        .aarch64 => "aarch64",
+        else => @panic("no FMI 3 platform name for this architecture"),
+    };
+    const os = switch (target.os.tag) {
+        .linux => "linux",
+        .windows => "windows",
+        .macos => "darwin",
+        else => @panic("no FMI 3 platform name for this operating system"),
+    };
+    return b.fmt("{s}-{s}", .{ arch, os });
 }
