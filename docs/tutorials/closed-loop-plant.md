@@ -247,6 +247,5 @@ the example stays checked.
 * Write your own model: [Model a peripheral with a plugin](../how-to/plugins.md)
   has the two roles used here, and the
   [plugin API reference](../reference/plugin-api.md) their contract.
-* The same loop against a model that lives in another program is the subject
-  of the co-simulation documentation: [lockstep](../reference/lockstep.md) and
-  [FMI](../reference/fmi.md).
+* The same loop against a model that lives in another program:
+  [Run the device against a model in another program](co-simulation.md).

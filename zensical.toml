@@ -26,6 +26,7 @@ nav = [
     { "Talk to emulated firmware over CAN" = "tutorials/can-echo.md" },
     { "Run a converter control loop" = "tutorials/control-loop.md" },
     { "Close the loop with a plant model" = "tutorials/closed-loop-plant.md" },
+    { "Run against a model in another program" = "tutorials/co-simulation.md" },
   ] },
   { "How-to guides" = [
     { "Control a run" = "how-to/run-control.md" },
@@ -34,6 +35,7 @@ nav = [
     { "Model a peripheral with a plugin" = "how-to/plugins.md" },
     { "Choose a real-time profile" = "how-to/real-time.md" },
     { "Connect to a host CAN interface" = "how-to/host-can.md" },
+    { "Connect another simulator" = "how-to/co-simulation.md" },
     { "Export and view waveforms" = "how-to/waveforms.md" },
     { "Boot from flash and program it" = "how-to/flash.md" },
     { "Compile flags" = "how-to/compile-flags.md" },

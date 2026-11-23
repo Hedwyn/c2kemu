@@ -74,6 +74,8 @@ Expected:
 (`plugins/examples/buck_plant.zig`), so that the current is regulated for real;
 `run_plant.sh` runs it and `plant.gtkw` shows the plant waveforms
 (see the closed-loop tutorial, `docs/tutorials/closed-loop-plant.md`).
+`examples/lockstep/` runs the same loop against a plant in a Python master
+over a socket (`docs/tutorials/co-simulation.md`).
 
 A button on GPIO8 replaces the constant interlock level (see the tutorial for
 the board file): the outputs of the three phases stop within two periods of
