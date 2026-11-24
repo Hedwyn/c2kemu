@@ -53,7 +53,6 @@
 
 const std = @import("std");
 const mmio = @import("../../mmio.zig");
-const memory = @import("../../memory.zig");
 const clk = @import("../../clocks.zig");
 const i2c = @import("bus.zig");
 const pie = @import("../../pie.zig");
@@ -1085,35 +1084,22 @@ const TestEeprom = struct {
     }
 };
 
-const test_device = &@import("../../device/root.zig").f28p65x;
-
 test "i2c_eeprom: driverlib page write, ack polling and read-back against a test EEPROM" {
-    const elf_mod = @import("../../elf.zig");
-    const loader = @import("../../loader.zig");
-    const peripherals = @import("../../peripherals.zig");
-    const Cpu = @import("../../cpu.zig").Cpu;
-    const TimeBase = @import("../../timebase.zig").TimeBase;
-
-    var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("i2c_eeprom_elf"));
-    defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
-    defer mem.deinit(testing.allocator);
-    var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
+    var rig: @import("../../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("i2c_eeprom_elf"), .{});
+    defer rig.deinit();
+    const cpu = &rig.cpu;
+    const mem = &rig.mem;
     var bus: i2c.Bus = .init("I2CA");
     defer bus.deinit(testing.allocator);
     var eeprom: TestEeprom = .{};
     try bus.attach(0x50, .of(TestEeprom, &eeprom));
-    periph.i2cByName("I2CA").?.bus = &bus;
+    rig.periph.i2cByName("I2CA").?.bus = &bus;
+    cpu.reset_controller = &rig.periph.reset_controller;
+    rig.startTime();
 
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
-    _ = try loader.load(&mem, &elf);
-    cpu.reset_controller = &periph.reset_controller;
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-
-    const status_addr: memory.Address = @intCast(elf.findSymbol("eeprom_status").?.value);
-    const polls_addr: memory.Address = @intCast(elf.findSymbol("eeprom_ack_polls").?.value);
+    const status_addr = rig.symbol("eeprom_status");
+    const polls_addr = rig.symbol("eeprom_ack_polls");
     // 100 ms of emulated time at most.
     while (try mem.read16(status_addr) == 0 and cpu.cycles < 20_000_000) {
         try testing.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));

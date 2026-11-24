@@ -829,28 +829,18 @@ test "exception: illegal instruction stops in the trap handler, resume returns f
 }
 
 test "exception: NMI stops in its handler, the NMI watchdog reset waits for resume" {
-    const elf_mod = @import("../elf.zig");
-    const loader = @import("../loader.zig");
-    const trace = @import("../trace.zig");
-    const Peripherals = @import("../peripherals.zig").Peripherals;
-    const TimeBase = @import("../timebase.zig").TimeBase;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("nmi_watchdog_elf"));
-    var mem = try memory.Memory.init(arena, test_device.regions);
-    var periph: Peripherals = .{};
-    try periph.attach(&mem, arena, &test_device.peripherals);
-    _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    var rig: @import("../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("nmi_watchdog_elf"), .{ .arena = true });
+    defer rig.deinit();
+    const arena = rig.gpa;
+    const cpu = &rig.cpu;
+    const periph = &rig.periph;
     cpu.reset_controller = &periph.reset_controller;
     cpu.pie = &periph.pie;
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-    var bus: trace.Bus = .init(&time);
-    try periph.connect(arena, &bus);
-    try bus.begin(arena);
-    var control: Control = .init(arena, testing.io, &cpu);
+    rig.startTime();
+    try periph.connect(arena, &rig.bus);
+    try rig.bus.begin(arena);
+    var control: Control = .init(arena, testing.io, cpu);
     try control.attach();
     control.setExceptions(.initMany(&.{ .nmi, .watchdog_reset }));
 

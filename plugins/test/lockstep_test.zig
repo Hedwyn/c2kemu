@@ -391,7 +391,7 @@ const Faults = struct {
         // Keeps the connection open, says nothing; the emulator gives up and
         // tells it why.
         const outcome = try client.outcome();
-        try testing.expectEqual(@as(?u8, @intFromEnum(emu.probes.StopReason.grant_timeout)), outcome.end_reason);
+        try testing.expectEqual(@as(?u8, @backingInt(emu.probes.StopReason.grant_timeout)), outcome.end_reason);
     }
 
     fn stampInPast(client: *lockstep.client.Client) anyerror!void {
@@ -466,5 +466,193 @@ test "lockstep: setup errors stop the emulator before any master is served" {
         const text = try emulator.finish(io);
         defer testing.allocator.free(text);
         try expectText(text, case.text);
+    }
+}
+
+const can_firmware = "examples/dcan_echo/f28004x/dcan_echo.out";
+const can_end_ps: u64 = 16_000_000_000;
+
+// A host controller on CANA: a mode and a setpoint frame at set times, a
+// keep-alive every millisecond. `dcan_echo` accepts frames from about 6.7 ms
+// and answers each frame 0x100..0x1FF with the identifier + 1.
+const can_board =
+    \\preset = "LAUNCHXL-F280049C"
+    \\[[can]]
+    \\bus = "CANA"
+    \\script = ".zig-cache/lockstep-test/can_commands.log"
+    \\[[can]]
+    \\bus = "CANA"
+    \\script = ".zig-cache/lockstep-test/can_keepalive.log"
+    \\offset = "500us"
+    \\repeat = "1ms"
+    \\log = ".zig-cache/lockstep-test/can_rx.log"
+;
+
+const can_commands =
+    \\(0000000000.010000) can0 100#01
+    \\(0000000000.012000) can0 110#00000FA0
+;
+
+const can_keepalive =
+    \\(0000000000.000000) can0 1F0#AA
+;
+
+/// Lines of `text` starting with `(`: the candump lines of `--log_bus`.
+fn candumpLines(text: []const u8) ![]u8 {
+    var lines: std.ArrayList(u8) = .empty;
+    errdefer lines.deinit(testing.allocator);
+    var iterator = std.mem.splitScalar(u8, text, '\n');
+    while (iterator.next()) |line| {
+        if (line.len == 0 or line[0] != '(') continue;
+        try lines.appendSlice(testing.allocator, line);
+        try lines.append(testing.allocator, '\n');
+    }
+    return lines.toOwnedSlice(testing.allocator);
+}
+
+test "lockstep: scripted CAN traffic gives the trace of a plain run" {
+    const io = testing.io;
+    try prepare(io);
+    try write(io, "can_commands.log", can_commands);
+    try write(io, "can_keepalive.log", can_keepalive);
+    try write(io, "can_board.toml", can_board);
+    var board_buffer: [128]u8 = undefined;
+    var plain_vcd: [128]u8 = undefined;
+    var lockstep_vcd: [128]u8 = undefined;
+
+    var plain: Emulator = try .spawn(io, &.{
+        can_firmware,    "--board", path(&board_buffer, "can_board.toml"),
+        "--max_time",    "16ms",    "--log_bus",
+        "can.*",         "--vcd",   path(&plain_vcd, "can_plain.vcd"),
+        "--vcd_signals", "can.*",
+    });
+    const plain_text = try plain.finish(io);
+    defer testing.allocator.free(plain_text);
+    const plain_lines = try candumpLines(plain_text);
+    defer testing.allocator.free(plain_lines);
+
+    // Grants of 70 us and of 1.3 ms (not a divisor of the script times).
+    const steps = [_]u64{ 70_000_000, 1_300_000_000 };
+    var lockstep_lines: [steps.len][]u8 = undefined;
+    for (steps, &lockstep_lines, 0..) |step_ps, *lines_out, index| {
+        var name_buffer: [32]u8 = undefined;
+        var socket_buffer: [128]u8 = undefined;
+        const socket = path(&socket_buffer, try std.fmt.bufPrint(&name_buffer, "can_{d}.sock", .{index}));
+        var spec_buffer: [160]u8 = undefined;
+        const spec = try std.fmt.bufPrint(&spec_buffer, "unix:{s}", .{socket});
+        var vcd_name_buffer: [32]u8 = undefined;
+        const vcd_name = try std.fmt.bufPrint(&vcd_name_buffer, "can_lockstep_{d}.vcd", .{index});
+        var emulator: Emulator = try .spawn(io, &.{
+            can_firmware,    "--board", path(&board_buffer, "can_board.toml"),
+            "--lockstep",    spec,      "--log_bus",
+            "can.*",         "--vcd",   path(&lockstep_vcd, vcd_name),
+            "--vcd_signals", "can.*",
+        });
+        var client = try connect(io, socket);
+        var now_ps: u64 = 0;
+        while (now_ps < can_end_ps) {
+            const outcome = try client.advance(@min(now_ps + step_ps, can_end_ps), &.{});
+            now_ps = outcome.reached_ps;
+        }
+        client.bye();
+        closeLink(&client);
+        const text = try emulator.finish(io);
+        defer testing.allocator.free(text);
+        lines_out.* = try candumpLines(text);
+    }
+    defer for (lockstep_lines) |lines| testing.allocator.free(lines);
+
+    // The commands reach the firmware, which answers; the keep-alive lasts.
+    try expectText(plain_lines, "100#01");
+    try expectText(plain_lines, "101#01");
+    try expectText(plain_lines, "110#00000FA0");
+    try expectText(plain_lines, "111#00000FA0");
+    try expectText(plain_lines, "(0000000000.015610) CANA 1F0#AA");
+    var a: Changes = try .load(io, "can_plain.vcd", can_end_ps);
+    defer a.deinit();
+    try testing.expect(a.lines.items.len > 40);
+    for (lockstep_lines, 0..) |lines, index| {
+        try testing.expectEqualStrings(plain_lines, lines);
+        var name_buffer: [32]u8 = undefined;
+        var b: Changes = try .load(io, try std.fmt.bufPrint(&name_buffer, "can_lockstep_{d}.vcd", .{index}), can_end_ps);
+        defer b.deinit();
+        try a.expectEqual(&b);
+    }
+
+    // The node's own log has what it received.
+    var log_buffer: [128]u8 = undefined;
+    const rx_log = try Io.Dir.cwd().readFileAlloc(io, path(&log_buffer, "can_rx.log"), testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(rx_log);
+    try expectText(rx_log, "101#01");
+}
+
+const can_master_board =
+    \\preset = "LAUNCHXL-F280049C"
+    \\[lockstep]
+    \\can = ["CANA"]
+;
+
+/// Frames the master received on its CAN bus: (end of frame, identifier).
+const CanTrace = struct {
+    frames: std.ArrayList(protocol.CanEvent) = .empty,
+
+    fn deinit(self: *CanTrace) void {
+        self.frames.deinit(testing.allocator);
+    }
+};
+
+/// A master standing for a host controller on CANA: sends a mode frame at
+/// 10 ms and a setpoint frame at 12 ms, in grants of `step_ps`, and records
+/// what comes back (the firmware's answers, the frames ending on the bus).
+fn canMasterRun(io: Io, name: []const u8, step_ps: u64) !CanTrace {
+    var socket_buffer: [128]u8 = undefined;
+    const socket = path(&socket_buffer, name);
+    var spec_buffer: [160]u8 = undefined;
+    const spec = try std.fmt.bufPrint(&spec_buffer, "unix:{s}", .{socket});
+    var board_buffer: [128]u8 = undefined;
+    var emulator: Emulator = try .spawn(io, &.{ can_firmware, "--board", path(&board_buffer, "can_master.toml"), "--lockstep", spec });
+    var client = try connect(io, socket);
+    var trace: CanTrace = .{};
+    errdefer trace.deinit();
+    const bus = try client.canBus("CANA");
+    const commands = [_]protocol.CanEvent{
+        .{ .bus = bus, .ps = 10_000_000_000, .frame = .classic(0x100, false, &.{0x01}) },
+        .{ .bus = bus, .ps = 12_000_000_000, .frame = .classic(0x110, false, &.{ 0x00, 0x00, 0x0F, 0xA0 }) },
+    };
+    var next_command: usize = 0;
+    var now_ps: u64 = 0;
+    while (now_ps < can_end_ps) {
+        const to_ps = @min(now_ps + step_ps, can_end_ps);
+        const first = next_command;
+        while (next_command < commands.len and commands[next_command].ps < to_ps) next_command += 1;
+        const outcome = try client.advanceWithCan(to_ps, &.{}, commands[first..next_command]);
+        try trace.frames.appendSlice(testing.allocator, outcome.can_frames);
+        now_ps = outcome.reached_ps;
+    }
+    client.bye();
+    closeLink(&client);
+    testing.allocator.free(try emulator.finish(io));
+    return trace;
+}
+
+test "lockstep: the master is a node of a CAN bus, whatever its grant size" {
+    const io = testing.io;
+    try prepare(io);
+    try write(io, "can_master.toml", can_master_board);
+
+    var fine = try canMasterRun(io, "can_master_a.sock", 70_000_000);
+    defer fine.deinit();
+    var coarse = try canMasterRun(io, "can_master_b.sock", 1_300_000_000);
+    defer coarse.deinit();
+
+    // The firmware answers the mode and the setpoint (identifier + 1).
+    try testing.expectEqual(2, fine.frames.items.len);
+    try testing.expectEqual(0x101, fine.frames.items[0].frame.id);
+    try testing.expectEqual(0x111, fine.frames.items[1].frame.id);
+    try testing.expect(fine.frames.items[0].ps > 10_000_000_000 and fine.frames.items[0].ps < 10_500_000_000);
+    try testing.expectEqual(coarse.frames.items.len, fine.frames.items.len);
+    for (fine.frames.items, coarse.frames.items) |a, b| {
+        try testing.expectEqual(a.ps, b.ps);
+        try testing.expect(a.frame.eql(&b.frame));
     }
 }

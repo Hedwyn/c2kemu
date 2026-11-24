@@ -105,32 +105,19 @@ pub const Markers = struct {
 
 const testing = std.testing;
 
-const test_device = &@import("device/root.zig").f28p65x;
-
 test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPIO12 edges" {
-    const elf_mod = @import("elf.zig");
-    const loader = @import("loader.zig");
-    const memory = @import("memory.zig");
-    const Peripherals = @import("peripherals.zig").Peripherals;
-    const TimeBase = @import("timebase.zig").TimeBase;
-
-    var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
-    defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
-    defer mem.deinit(testing.allocator);
-    var periph: Peripherals = .{};
-    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
-
-    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-    var bus: trace.Bus = .init(&time);
-    defer bus.deinit(testing.allocator);
-    try periph.connect(testing.allocator, &bus);
-    const run_state: RunState = try .connect(testing.allocator, &bus);
-    const toggle: Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
-    const delay: Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
-    const markers: Markers = try .connect(testing.allocator, &bus, &.{.{ .name = "GPIO_togglePin", .address = toggle }});
+    var rig: @import("test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("led_blink_elf"), .{ .entry = .image });
+    defer rig.deinit();
+    rig.startTime();
+    const cpu = &rig.cpu;
+    const periph = &rig.periph;
+    const bus = &rig.bus;
+    try periph.connect(testing.allocator, bus);
+    const run_state: RunState = try .connect(testing.allocator, bus);
+    const toggle = rig.symbol("GPIO_togglePin");
+    const delay = rig.symbol("SysCtl_delay");
+    const markers: Markers = try .connect(testing.allocator, bus, &.{.{ .name = "GPIO_togglePin", .address = toggle }});
 
     var buffer: [64]trace.Event = undefined;
     var ring: trace.Ring = .init(&buffer);
@@ -139,8 +126,8 @@ test "led_blink: SYSCLK at 200 MHz before the first toggle, markers ahead of GPI
 
     const gpio12 = periph.gpio.pinSignal(12).?;
     for (0..3) |_| {
-        try testing.expectEqual(.none, try markers.run(&cpu, cpu.cycles + 1_000_000, toggle));
-        try testing.expectEqual(.none, try markers.run(&cpu, cpu.cycles + 1_000, delay));
+        try testing.expectEqual(.none, try markers.run(cpu, cpu.cycles + 1_000_000, toggle));
+        try testing.expectEqual(.none, try markers.run(cpu, cpu.cycles + 1_000, delay));
         // Shortens the main loop delay (loop count in ACC) to keep the test fast.
         cpu.acc = 10;
     }

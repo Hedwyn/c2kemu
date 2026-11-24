@@ -24,6 +24,8 @@ Times are emulated time in picoseconds.
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |
+| `can.<module>_busy` | 1 | a frame (or its error frame) on the wire of the CAN bus of a module (`MCANA`, `CANA`; buses in use only: a `[[can]]` entry, a CAN participant, `--can` or a bound [lockstep](lockstep.md#can-buses) bus) |
+| `can.<module>_id` | 29 | identifier of the last frame that won arbitration |
 | `i2c.<bus>_address` | 7 | address of the last start |
 | `i2c.<bus>_byte` | 8 | last byte |
 | `hook.<function>` | | calls of a modelled library function (Flash API) |

@@ -48,13 +48,24 @@
 //! B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
 //! B4 = { source = "plugin", model = "thermistor", params = { beta = 3950 } }
 //!
+//! [[can]]                          # one per scripted node on a CAN bus
+//! bus = "MCANA"                    # CAN module (MCANA, CANA, ...)
+//! bit_rate = 500_000               # bus nominal bit rate (default 500000), same for every node of the bus
+//! script = "traffic.log"           # candump log replayed by the node
+//! timing = "absolute"              # absolute (default: stamps are emulated times) or relative (to the first frame)
+//! offset = "10ms"                  # added to every frame time (default 0s)
+//! interface = "can0"               # replays the lines of this interface only (default: all)
+//! repeat = "100ms"                 # plays the script again every period (keep-alive frames)
+//! log = "rx.log"                   # candump log of the frames the node receives
+//!
 //! [lockstep]                       # what a lockstep master drives and watches
 //! inputs = ["analog.A2", "gpio.GPIO8"]   # pins it stimulates (one source per pin)
 //! outputs = ["epwm1.A", "gpio.GPIO12"]   # traced signals it receives
+//! can = ["MCANA"]                        # CAN buses it sends frames on and receives from
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
-//! `can.<name>` for its CAN modules (not emulated yet as board buses),
+//! `can.<name>` for its CAN modules (scripted nodes with `[[can]]`),
 //! `gpio.GPIO<n>` for the pins an outside source can drive (one source per pin).
 //! Unknown keys, buses, models and model parameters are rejected. The same model
 //! can be instantiated any number of times. The board owns the virtual buses and
@@ -76,6 +87,8 @@ const gpio_input = @import("../gpio_input.zig");
 const pin_tap = @import("../pin_tap.zig");
 const devid = @import("../devid.zig");
 const lockstep = @import("../lockstep/root.zig");
+const can_scripted = @import("../vbus/can/scripted.zig");
+const can_bus = @import("../vbus/can/bus.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
@@ -114,6 +127,27 @@ pub const ResetStimulus = struct {
     cause: reset.Cause,
 };
 
+/// Node on the CAN bus of a module: a scripted node (`[[can]]`) or a plugin
+/// (participant with role `node`).
+pub const CanNode = struct {
+    /// CAN module, which names its bus (`MCANA`).
+    bus: []const u8,
+    node: can_bus.Node,
+    /// The script of a scripted node.
+    scripted: ?*can_scripted.ScriptedNode = null,
+    /// File the received frames of a scripted node are logged to.
+    log_path: ?[]const u8 = null,
+};
+
+/// Observer on the CAN bus of a module (participant with role `tap`).
+pub const CanTap = struct {
+    bus: []const u8,
+    tap: can_bus.Tap,
+};
+
+/// Bit rate of a CAN bus, set by a `[[can]]` entry.
+const CanRate = struct { bus: []const u8, rate: u32 };
+
 pub const Board = struct {
     /// Owns the board, its model instances and its tables.
     arena: std.heap.ArenaAllocator,
@@ -133,6 +167,11 @@ pub const Board = struct {
     taps: pin_tap.Dispatcher = .{},
     /// What a lockstep master drives and watches (`[lockstep]`).
     lockstep: lockstep.Wiring = .{},
+    /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
+    can_nodes: []const CanNode = &.{},
+    can_taps: []const CanTap = &.{},
+    /// Bit rates set by `[[can]]` entries, one per bus.
+    can_rates: []const CanRate = &.{},
     participant_count: usize = 0,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
@@ -259,6 +298,7 @@ pub const Board = struct {
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
+        const can_tables = try root.tables("can");
         try root.finish();
 
         const resets = try arena.alloc(ResetStimulus, reset_tables.len);
@@ -281,6 +321,82 @@ pub const Board = struct {
         self.resets = resets;
 
         for (participant_tables) |value| try self.addParticipant(value.table, registry, diag);
+        try self.addCanNodes(can_tables, registry, diag);
+    }
+
+    /// Reads the `[[can]]` entries.
+    fn addCanNodes(self: *Board, tables: []const toml.Value, registry: models.Registry, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        var nodes: std.ArrayList(CanNode) = .empty;
+        var rates: std.ArrayList(CanRate) = .empty;
+        for (tables) |value| {
+            const table = value.table;
+            const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "can" };
+            const bus_text = try fields.string("bus") orelse return diag.fail(table.line, "can: missing 'bus'", .{});
+            const bus_line = table.find("bus").?.line;
+            const bus_name = if (std.mem.startsWith(u8, bus_text, "can.")) bus_text["can.".len..] else bus_text;
+            const module_name = self.canModuleName(bus_name) orelse
+                return diag.fail(bus_line, "can.bus: unknown CAN module '{s}' (CAN modules: {f})", .{ bus_text, CanModuleList{ .device = self.device } });
+            // The bit rate belongs to the bus: nodes that set it must agree.
+            if (try fields.integer("bit_rate")) |number| {
+                const line = table.find("bit_rate").?.line;
+                const rate = std.math.cast(u32, number) orelse return diag.fail(line, "can.bit_rate: out of range", .{});
+                if (rate == 0) return diag.fail(line, "can.bit_rate: must be positive", .{});
+                for (rates.items) |other| {
+                    if (std.mem.eql(u8, other.bus, module_name) and other.rate != rate)
+                        return diag.fail(line, "can.bit_rate: {d} differs from {d}, set by another node of {s}", .{ rate, other.rate, module_name });
+                }
+                try rates.append(arena, .{ .bus = module_name, .rate = rate });
+            }
+            const script_path = try fields.string("script") orelse return diag.fail(table.line, "can: missing 'script'", .{});
+            var options: can_scripted.ScriptedNode.Options = .{};
+            if (try fields.string("timing")) |name| {
+                options.timing = std.meta.stringToEnum(can_scripted.ScriptedNode.Timing, name) orelse
+                    return diag.fail(table.find("timing").?.line, "can.timing: unknown timing '{s}' (absolute, relative)", .{name});
+            }
+            if (try fields.string("offset")) |text| options.offset_ps = timebase.parseDuration(text) catch
+                return diag.fail(table.find("offset").?.line, "can.offset: invalid duration '{s}' (e.g. 10ms, 250us)", .{text});
+            options.interface = try fields.string("interface");
+            if (try fields.string("repeat")) |text| {
+                options.period_ps = timebase.parseDuration(text) catch
+                    return diag.fail(table.find("repeat").?.line, "can.repeat: invalid duration '{s}' (e.g. 100ms, 250us)", .{text});
+                if (options.period_ps == 0) return diag.fail(table.find("repeat").?.line, "can.repeat: the period must be positive", .{});
+            }
+            const log_path = try fields.string("log");
+            try fields.finish();
+
+            const files = registry.files orelse return diag.fail(table.find("script").?.line, "can.script: files are not available here", .{});
+            const text = files.read(arena, script_path) catch |err|
+                return diag.fail(table.find("script").?.line, "can.script: {s}: {t}", .{ script_path, err });
+            var error_line: usize = 0;
+            const node = try arena.create(can_scripted.ScriptedNode);
+            node.* = can_scripted.ScriptedNode.parse(arena, text, options, &error_line) catch |err| switch (err) {
+                error.PeriodTooShort => return diag.fail(table.find("repeat").?.line, "can.repeat: the period must exceed the time from the first frame of {s} to the last", .{script_path}),
+                error.OutOfMemory => return err,
+                else => return diag.fail(table.find("script").?.line, "can.script: {s}, line {d}: {t}", .{ script_path, error_line, err }),
+            };
+            node.record = false;
+            node.log_interface = module_name;
+            try nodes.append(arena, .{ .bus = module_name, .node = .of(can_scripted.ScriptedNode, node), .scripted = node, .log_path = log_path });
+        }
+        self.can_rates = rates.items;
+        // Plugin nodes, added by the participants, come after.
+        try nodes.appendSlice(arena, self.can_nodes);
+        self.can_nodes = nodes.items;
+    }
+
+    /// Nominal bit rate of the bus of module `name`.
+    pub fn canBitRate(self: *const Board, name: []const u8) u32 {
+        for (self.can_rates) |entry| if (std.mem.eql(u8, entry.bus, name)) return entry.rate;
+        return default_can_bit_rate;
+    }
+
+    /// Name of the CAN module `name` (`MCANA`), ignoring case.
+    fn canModuleName(self: *const Board, name: []const u8) ?[]const u8 {
+        inline for (.{ self.device.peripherals.mcan, self.device.peripherals.dcan }) |list| {
+            for (list) |entry| if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.name;
+        }
+        return null;
     }
 
     /// Reads the `[gpio]` section.
@@ -373,6 +489,20 @@ pub const Board = struct {
                 }
             }
         }
+        var ports: std.ArrayList(*lockstep.CanPort) = .empty;
+        if (table.get("can")) |entry| {
+            for (try self.nameList(entry, "lockstep.can", diag)) |name| {
+                const bus_name = if (std.mem.startsWith(u8, name, "can.")) name["can.".len..] else name;
+                const module_name = self.canModuleName(bus_name) orelse
+                    return diag.fail(entry.line, "lockstep.can: unknown CAN module '{s}' (CAN modules: {f})", .{ name, CanModuleList{ .device = self.device } });
+                for (ports.items) |other| {
+                    if (std.mem.eql(u8, other.name, module_name)) return diag.fail(entry.line, "lockstep.can: '{s}' listed twice", .{name});
+                }
+                const port = try arena.create(lockstep.CanPort);
+                port.* = .{ .gpa = arena, .name = module_name };
+                try ports.append(arena, port);
+            }
+        }
         try fields.finish();
         if (added.items.len != 0) {
             const merged = try arena.alloc(analog_mod.Entry, self.analog.entries.len + added.items.len);
@@ -380,7 +510,7 @@ pub const Board = struct {
             @memcpy(merged[self.analog.entries.len..], added.items);
             self.analog.entries = merged;
         }
-        self.lockstep = .{ .inputs = slots.items, .outputs = outputs };
+        self.lockstep = .{ .inputs = slots.items, .outputs = outputs, .can = ports.items };
     }
 
     /// The strings of the array `entry`.
@@ -600,7 +730,10 @@ pub const Board = struct {
         if (pins_entry) |entry| return diag.fail(entry.line, "participant.pins: only for taps on pins and analog outputs", .{});
         const bus = if (std.mem.startsWith(u8, bus_name, "i2c.")) self.i2cBus(bus_name["i2c.".len..]) else null;
         const i2c_bus = bus orelse {
-            if (self.isCanBus(bus_name)) return diag.fail(bus_line, "bus '{s}' is not emulated yet", .{bus_name});
+            if (self.isCanBus(bus_name)) {
+                try self.addCanParticipant(table, bus_name, role_name, address, fault_name, model_name, params_table, registry, diag);
+                return;
+            }
             return diag.fail(bus_line, "unknown bus '{s}' (buses: {f})", .{ bus_name, BusList{ .device = self.device } });
         };
 
@@ -704,6 +837,50 @@ pub const Board = struct {
     }
 
     /// Whether `bus_name` is `can.<name>` of a CAN module of the device.
+    /// Participant on a CAN bus: a node (default) or a tap, built by a plugin.
+    fn addCanParticipant(
+        self: *Board,
+        table: *toml.Table,
+        bus_name: []const u8,
+        role_name: []const u8,
+        address: ?i64,
+        fault_name: ?[]const u8,
+        model_name: []const u8,
+        params_table: *toml.Table,
+        registry: models.Registry,
+        diag: *Diagnostic,
+    ) !void {
+        const arena = self.arena.allocator();
+        if (address != null) return diag.fail(table.find("address").?.line, "participant.address: CAN nodes have no address", .{});
+        if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: not available for CAN nodes", .{});
+        const module_name = self.canModuleName(bus_name["can.".len..]).?;
+        const role = if (table.find("role") == null) "node" else role_name;
+        const model = registry.find(model_name) orelse return diag.fail(
+            table.find("model").?.line,
+            "unknown model '{s}' (native models: {f}; compiled-in plugins: {f})",
+            .{ model_name, models.NameList{ .models = registry.native }, models.NameList{ .models = registry.plugins } },
+        );
+        const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
+        if (std.mem.eql(u8, role, "node")) {
+            const build_fn = model.can_node orelse return diag.fail(table.line, "model '{s}' cannot be a CAN node", .{model_name});
+            const node = try self.instantiate(can_bus.Node, build_fn, model, params, table.line);
+            const nodes = try arena.alloc(CanNode, self.can_nodes.len + 1);
+            @memcpy(nodes[0..self.can_nodes.len], self.can_nodes);
+            nodes[self.can_nodes.len] = .{ .bus = module_name, .node = node };
+            self.can_nodes = nodes;
+        } else if (std.mem.eql(u8, role, "tap")) {
+            const build_fn = model.can_tap orelse return diag.fail(table.line, "model '{s}' cannot be a CAN tap", .{model_name});
+            const tap = try self.instantiate(can_bus.Tap, build_fn, model, params, table.line);
+            const taps = try arena.alloc(CanTap, self.can_taps.len + 1);
+            @memcpy(taps[0..self.can_taps.len], self.can_taps);
+            taps[self.can_taps.len] = .{ .bus = module_name, .tap = tap };
+            self.can_taps = taps;
+        } else {
+            return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for a CAN bus (node, tap)", .{role_name});
+        }
+        self.participant_count += 1;
+    }
+
     fn isCanBus(self: *const Board, bus_name: []const u8) bool {
         if (!std.mem.startsWith(u8, bus_name, "can.")) return false;
         const name = bus_name["can.".len..];
@@ -802,6 +979,29 @@ pub const BusList = struct {
 
     pub fn format(self: BusList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{f}", .{device_mod.InstanceList{ .instances = self.device.peripherals.i2c, .prefix = "i2c." }});
+        const peripherals = self.device.peripherals;
+        for ([_][]const device_mod.Instance{ peripherals.mcan, peripherals.dcan }) |list| {
+            if (list.len != 0) try writer.print(", {f}", .{device_mod.InstanceList{ .instances = list, .prefix = "can." }});
+        }
+    }
+};
+
+/// Bit rate of a CAN bus no node of the board file sets.
+pub const default_can_bit_rate: u32 = 500_000;
+
+/// CAN module names (`MCANA, MCANB`).
+const CanModuleList = struct {
+    device: *const device_mod.Device,
+
+    pub fn format(self: CanModuleList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const peripherals = self.device.peripherals;
+        var first = true;
+        for ([_][]const device_mod.Instance{ peripherals.mcan, peripherals.dcan }) |list| {
+            if (list.len == 0) continue;
+            if (!first) try writer.writeAll(", ");
+            first = false;
+            try writer.print("{f}", .{device_mod.InstanceList{ .instances = list }});
+        }
     }
 };
 
@@ -904,7 +1104,20 @@ const TestVolts = struct {
     }
 };
 
+/// Script files of the tests: `keep.log` (a frame at 1 ms and one at 2 ms),
+/// `bad.log` (an invalid line 2).
+const TestScripts = struct {
+    var marker: u8 = 0;
+
+    fn read(_: *anyopaque, _: Allocator, path: []const u8) anyerror![]const u8 {
+        if (std.mem.eql(u8, path, "keep.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#02\n";
+        if (std.mem.eql(u8, path, "bad.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#0\n";
+        return error.FileNotFound;
+    }
+};
+
 const test_registry: models.Registry = .{
+    .files = .{ .ctx = &TestScripts.marker, .read_fn = TestScripts.read },
     .native = &.{
         .{ .name = "registers", .i2c_target = TestRegisters.create },
         .{ .name = "high", .gpio_input = TestHigh.create },
@@ -1017,7 +1230,7 @@ test "preset device, overridden by the device key" {
     const custom = try Board.load(testing.allocator, "device = 'F280041'\npreset = 'LAUNCHXL-F280049C'\n", .{ .native = models.native, .plugins = &.{} }, &diag);
     defer custom.destroy();
     try testing.expectEqual(&device_mod.f280041, custom.device);
-    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[[participant]]\nbus = 'i2c.I2CB'\nmodel = 'registers'\naddress = 0x50\n", 3, "unknown bus 'i2c.I2CB' (buses: i2c.I2CA)");
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[[participant]]\nbus = 'i2c.I2CB'\nmodel = 'registers'\naddress = 0x50\n", 3, "unknown bus 'i2c.I2CB' (buses: i2c.I2CA, can.CANA, can.CANB)");
 }
 
 test "rejected boards" {
@@ -1030,8 +1243,8 @@ test "rejected boards" {
     try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[[reset]]\nat = '1s'\nsource = 'nmi'\n", 4, "reset.source: unknown source 'nmi' (xrs, por)");
 
     const head = "preset = 'LAUNCHXL-F28P65X'\n[[participant]]\n";
-    try expectRejected(head ++ "bus = 'i2c.I2CC'\nmodel = 'registers'\n", 3, "unknown bus 'i2c.I2CC' (buses: i2c.I2CA, i2c.I2CB)");
-    try expectRejected(head ++ "bus = 'can.MCANA'\nmodel = 'registers'\n", 3, "bus 'can.MCANA' is not emulated yet");
+    try expectRejected(head ++ "bus = 'i2c.I2CC'\nmodel = 'registers'\n", 3, "unknown bus 'i2c.I2CC' (buses: i2c.I2CA, i2c.I2CB, can.MCANA, can.MCANB, can.CANA)");
+    try expectRejected(head ++ "bus = 'can.MCANA'\nmodel = 'registers'\n", 2, "model 'registers' cannot be a CAN node");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'eeprom'\naddress = 0x50\n", 4, "unknown model 'eeprom' (native models: registers, high; compiled-in plugins: counter, edges, volts)");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\naddress = 0x50\nspeed = 1\n", 6, "participant: unknown key 'speed'");
     try expectRejected(head ++ "bus = 'i2c.I2CA'\nmodel = 'registers'\n", 2, "participant: missing 'address' for an I2C target");
@@ -1229,4 +1442,69 @@ test "identity overrides" {
     try testing.expectEqual(0x1234, board.identity.uid.?);
     try expectRejected("preset = 'LAUNCHXL-F280049C'\n[identity]\npackage = 'DIP8'\n", 3, "identity.package: unknown package 'DIP8' (packages: VQFN56, LQFP64-Q100, LQFP64, LQFP100)");
     try expectRejected("preset = 'LAUNCHXL-F280049C'\n[identity]\nqualification = 'X'\n", 3, "identity.qualification: expected TMX, TMP or TMS, got 'X'");
+}
+
+test "scripted CAN nodes" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[[can]]
+        \\bus = "MCANA"
+        \\script = "keep.log"
+        \\repeat = "10ms"
+        \\offset = "5ms"
+        \\log = "rx.log"
+        \\[[can]]
+        \\bus = "can.MCANA"
+        \\bit_rate = 250_000
+        \\script = "keep.log"
+        \\timing = "relative"
+        \\interface = "can0"
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(2, board.can_nodes.len);
+    try testing.expectEqualStrings("MCANA", board.can_nodes[0].bus);
+    // The rate belongs to the bus, whichever node sets it.
+    try testing.expectEqual(250_000, board.canBitRate("MCANA"));
+    try testing.expectEqual(default_can_bit_rate, board.canBitRate("MCANB"));
+    try testing.expectEqualStrings("rx.log", board.can_nodes[0].log_path.?);
+    try testing.expectEqual(null, board.can_nodes[1].log_path);
+    const first = board.can_nodes[0].scripted.?;
+    try testing.expectEqual(10_000_000_000, first.period_ps);
+    try testing.expectEqual(6_000_000_000, first.nextFramePs());
+    try testing.expectEqual(0, board.can_nodes[1].scripted.?.nextFramePs());
+    try testing.expect(!first.record);
+}
+
+test "scripted CAN nodes: rejected entries" {
+    const head = "preset = 'LAUNCHXL-F28P65X'\n[[can]]\n";
+    try expectRejected(head ++ "script = 'keep.log'\n", 2, "can: missing 'bus'");
+    try expectRejected(head ++ "bus = 'MCANA'\n", 2, "can: missing 'script'");
+    try expectRejected(head ++ "bus = 'MCANZ'\nscript = 'keep.log'\n", 3, "can.bus: unknown CAN module 'MCANZ' (CAN modules: MCANA, MCANB, CANA)");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'nothing.log'\n", 4, "can.script: nothing.log: FileNotFound");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'bad.log'\n", 4, "can.script: bad.log, line 2: InvalidFrame");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'keep.log'\nrepeat = '1ms'\n", 5, "can.repeat: the period must exceed the time from the first frame of keep.log to the last");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'keep.log'\nrepeat = '0s'\n", 5, "can.repeat: the period must be positive");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'keep.log'\ntiming = 'later'\n", 5, "can.timing: unknown timing 'later' (absolute, relative)");
+    try expectRejected(head ++ "bus = 'MCANA'\nscript = 'keep.log'\nbit_rate = 0\n", 5, "can.bit_rate: must be positive");
+    try expectRejected(
+        head ++ "bus = 'MCANA'\nbit_rate = 500_000\nscript = 'keep.log'\n[[can]]\nbus = 'MCANA'\nbit_rate = 250_000\nscript = 'keep.log'\n",
+        8,
+        "can.bit_rate: 250000 differs from 500000, set by another node of MCANA",
+    );
+}
+
+test "lockstep CAN buses" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[lockstep]
+        \\can = ["MCANA", "can.CANA"]
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(2, board.lockstep.can.len);
+    try testing.expectEqualStrings("MCANA", board.lockstep.can[0].name);
+    try testing.expectEqualStrings("CANA", board.lockstep.can[1].name);
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[lockstep]\ncan = ['MCANZ']\n", 3, "lockstep.can: unknown CAN module 'MCANZ' (CAN modules: MCANA, MCANB, CANA)");
+    try expectRejected("preset = 'LAUNCHXL-F28P65X'\n[lockstep]\ncan = ['MCANA', 'can.MCANA']\n", 3, "lockstep.can: 'can.MCANA' listed twice");
 }

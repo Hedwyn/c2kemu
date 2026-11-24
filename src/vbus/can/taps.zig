@@ -60,11 +60,11 @@ pub const SignalTap = struct {
     id: u29 = 0,
 
     /// Registers the signals of bus `bus_name` on `trace_bus`.
-    pub fn connect(gpa: std.mem.Allocator, trace_bus: *trace.Bus, comptime bus_name: []const u8) !SignalTap {
+    pub fn connect(gpa: std.mem.Allocator, trace_bus: *trace.Bus, bus_name: []const u8) !SignalTap {
         return .{
             .trace_bus = trace_bus,
-            .busy_signal = try trace_bus.register(gpa, .{ .scope = "can", .name = bus_name ++ "_busy" }),
-            .id_signal = try trace_bus.register(gpa, .{ .scope = "can", .name = bus_name ++ "_id", .width = 29 }),
+            .busy_signal = try trace_bus.register(gpa, .{ .scope = "can", .name = try std.fmt.allocPrint(gpa, "{s}_busy", .{bus_name}) }),
+            .id_signal = try trace_bus.register(gpa, .{ .scope = "can", .name = try std.fmt.allocPrint(gpa, "{s}_id", .{bus_name}), .width = 29 }),
         };
     }
 
@@ -135,12 +135,15 @@ test "signal tap: busy and identifier" {
     var cycles: u64 = 0;
     var time: timebase.TimeBase = .init(&cycles, 100_000_000);
     var trace_bus: trace.Bus = .init(&time);
-    defer trace_bus.deinit(testing.allocator);
-    var signals: SignalTap = try .connect(testing.allocator, &trace_bus, "MCANA");
+    // Signal names live as long as the trace bus: both use the arena, as in a run.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var signals: SignalTap = try .connect(arena, &trace_bus, "MCANA");
     var buffer: [16]trace.Event = undefined;
     var ring: trace.Ring = .init(&buffer);
-    try trace_bus.subscribe(testing.allocator, .{ .ring = &ring });
-    try trace_bus.begin(testing.allocator);
+    try trace_bus.subscribe(arena, .{ .ring = &ring });
+    try trace_bus.begin(arena);
     try testing.expectEqualStrings("MCANA_id", trace_bus.signals.items[signals.id_signal].name);
 
     var bus: can.Bus = .init("MCANA", .{});

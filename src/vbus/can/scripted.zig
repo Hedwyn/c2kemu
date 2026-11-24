@@ -7,6 +7,11 @@
 //! Unacknowledged frames are sent again, as a CAN controller with automatic
 //! retransmission would.
 //!
+//! A script can repeat with a period (keep-alive frames): cycle n sends every
+//! frame n periods later. A cycle still unfinished when the next one is due
+//! (nobody acknowledges, e.g. firmware not started) is dropped instead of
+//! queueing up, so that the traffic resumes on schedule once someone listens.
+//!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
 
@@ -19,10 +24,23 @@ const taps = @import("taps.zig");
 pub const ScriptedNode = struct {
     gpa: std.mem.Allocator,
     script: []const Step,
-    /// Index of the next frame to send.
+    /// Index of the next frame to send, in the current cycle.
     next_index: usize = 0,
+    /// Repetition period, 0 to play the script once.
+    period_ps: u64 = 0,
+    /// Cycle being played (0 without repetition).
+    cycle: u64 = 0,
+    /// Cycles dropped, or cut short, because the next one was due.
+    dropped_cycles: u64 = 0,
+    /// Keeps the received frames in `received` (for `writeReceived`).
+    record: bool = true,
     received: std.ArrayList(Received) = .empty,
-    /// First allocation error while recording. Nothing is recorded afterwards.
+    /// Where received frames are written as they arrive, as a candump log
+    /// whose interface field is `log_interface`.
+    log: ?*Io.Writer = null,
+    log_interface: []const u8 = "",
+    /// First allocation or write error while recording. Nothing is recorded
+    /// afterwards.
     err: ?anyerror = null,
 
     pub const Step = struct {
@@ -49,6 +67,9 @@ pub const ScriptedNode = struct {
         offset_ps: u64 = 0,
         /// Only replays the lines of this interface; all lines when null.
         interface: ?[]const u8 = null,
+        /// Plays the script again every period (0: once). Must exceed the
+        /// time from the first frame to the last.
+        period_ps: u64 = 0,
     };
 
     /// Parses a candump log. On a parse error, `error_line` holds the 1-based
@@ -75,7 +96,11 @@ pub const ScriptedNode = struct {
             const ps = std.math.cast(u64, record.ps - base + options.offset_ps) orelse return error.TimestampOutOfRange;
             try steps.append(gpa, .{ .ps = ps, .frame = record.frame });
         }
-        return .{ .gpa = gpa, .script = try steps.toOwnedSlice(gpa) };
+        if (options.period_ps != 0 and steps.items.len != 0) {
+            const span_ps = steps.items[steps.items.len - 1].ps - steps.items[0].ps;
+            if (span_ps >= options.period_ps) return error.PeriodTooShort;
+        }
+        return .{ .gpa = gpa, .script = try steps.toOwnedSlice(gpa), .period_ps = options.period_ps };
     }
 
     pub fn deinit(self: *ScriptedNode) void {
@@ -83,32 +108,57 @@ pub const ScriptedNode = struct {
         self.received.deinit(self.gpa);
     }
 
-    /// Every frame of the script sent.
+    /// Every frame of the script sent (never for a repeating script).
     pub fn isDone(self: *const ScriptedNode) bool {
-        return self.next_index == self.script.len;
+        return self.script.len == 0 or (self.period_ps == 0 and self.next_index == self.script.len);
     }
 
     /// Time of the next frame to send, null when done.
     pub fn nextFramePs(self: *const ScriptedNode) ?u64 {
         if (self.isDone()) return null;
-        return self.script[self.next_index].ps;
+        return self.script[self.next_index].ps + self.cycle * self.period_ps;
     }
 
     pub fn nextTx(self: *ScriptedNode) ?can.TxRequest {
-        if (self.isDone()) return null;
-        const step = &self.script[self.next_index];
-        return .{ .frame = &step.frame, .ready_ps = step.ps };
+        const ready_ps = self.nextFramePs() orelse return null;
+        return .{ .frame = &self.script[self.next_index].frame, .ready_ps = ready_ps };
     }
 
-    pub fn onTxDone(self: *ScriptedNode, _: can.Time, _: *const can.Frame, acked: bool) void {
-        if (acked) self.next_index += 1;
+    pub fn onTxDone(self: *ScriptedNode, now: can.Time, _: *const can.Frame, acked: bool) void {
+        if (acked) {
+            self.next_index += 1;
+            if (self.period_ps != 0 and self.next_index == self.script.len) {
+                self.next_index = 0;
+                self.cycle += 1;
+            }
+        } else if (self.period_ps != 0) {
+            // The frame is sent again until acknowledged, unless the next
+            // cycle is due: then the cycle in progress is dropped.
+            const first_ps = self.script[0].ps;
+            const due_cycle = if (now.ps >= first_ps) (now.ps - first_ps) / self.period_ps else 0;
+            if (due_cycle > self.cycle) {
+                self.dropped_cycles += due_cycle - self.cycle;
+                self.cycle = due_cycle;
+                self.next_index = 0;
+            }
+        }
     }
 
     pub fn onRx(self: *ScriptedNode, now: can.Time, frame: *const can.Frame) void {
         if (self.err != null) return;
-        self.received.append(self.gpa, .{ .time = now, .frame = frame.* }) catch |err| {
+        if (self.log) |writer| candump.writeRecord(writer, now.ps, self.log_interface, frame) catch |err| {
+            self.err = err;
+            return;
+        };
+        if (self.record) self.received.append(self.gpa, .{ .time = now, .frame = frame.* }) catch |err| {
             self.err = err;
         };
+    }
+
+    /// Flushes the log; returns the first error met while recording.
+    pub fn flushLog(self: *ScriptedNode) !void {
+        if (self.err) |err| return err;
+        if (self.log) |writer| try writer.flush();
     }
 
     /// Writes the received frames as a candump log.
@@ -213,4 +263,90 @@ test "relative timing, parse errors" {
         \\(0.2) can0 044#2
     , .{}, &error_line));
     try testing.expectEqual(2, error_line);
+}
+
+/// Acknowledges frames from `listen_ps` on, records their end times.
+const LateListener = struct {
+    listen_ps: u64,
+    ends_ps: std.ArrayList(u64) = .empty,
+
+    pub fn nextTx(_: *LateListener) ?can.TxRequest {
+        return null;
+    }
+
+    pub fn onTxDone(_: *LateListener, _: can.Time, _: *const can.Frame, _: bool) void {}
+
+    pub fn onRx(self: *LateListener, now: can.Time, _: *const can.Frame) void {
+        self.ends_ps.append(testing.allocator, now.ps) catch unreachable;
+    }
+
+    pub fn acknowledges(self: *LateListener) bool {
+        // Bus time is not known here: the test moves `listen_ps` to 0 once due.
+        return self.listen_ps == 0;
+    }
+};
+
+test "repeat: keep-alive every period, in order" {
+    var error_line: usize = 0;
+    var node: ScriptedNode = try .parse(testing.allocator,
+        \\(0.000000) can0 100#01
+        \\(0.000200) can0 101#02
+    , .{ .period_ps = 1_000_000_000 }, &error_line);
+    defer node.deinit();
+    var listener: LateListener = .{ .listen_ps = 0 };
+    defer listener.ends_ps.deinit(testing.allocator);
+    var bus: can.Bus = .init("MCANA", .{ .bit_rate = 1_000_000 });
+    defer bus.deinit(testing.allocator);
+    _ = try bus.attach(testing.allocator, .of(ScriptedNode, &node));
+    _ = try bus.attach(testing.allocator, .of(LateListener, &listener));
+    bus.advance(.{ .cycle = 0, .ps = 3_500_000_000 });
+    // Four cycles (0, 1, 2, 3 ms), two frames each.
+    try testing.expectEqual(8, listener.ends_ps.items.len);
+    try testing.expectEqual(0, node.dropped_cycles);
+    try testing.expect(!node.isDone());
+    try testing.expectEqual(4_000_000_000, node.nextFramePs());
+}
+
+test "repeat: unacknowledged cycles are dropped, no burst when the listener comes" {
+    var error_line: usize = 0;
+    var node: ScriptedNode = try .parse(testing.allocator, "(0.000000) can0 100#01\n", .{ .period_ps = 1_000_000_000 }, &error_line);
+    defer node.deinit();
+    var listener: LateListener = .{ .listen_ps = 1 };
+    defer listener.ends_ps.deinit(testing.allocator);
+    var bus: can.Bus = .init("MCANA", .{ .bit_rate = 1_000_000 });
+    defer bus.deinit(testing.allocator);
+    _ = try bus.attach(testing.allocator, .of(ScriptedNode, &node));
+    _ = try bus.attach(testing.allocator, .of(LateListener, &listener));
+    bus.advance(.{ .cycle = 0, .ps = 10_500_000_000 });
+    try testing.expectEqual(0, listener.ends_ps.items.len);
+    try testing.expectEqual(10, node.cycle);
+    try testing.expectEqual(10, node.dropped_cycles);
+    listener.listen_ps = 0;
+    bus.advance(.{ .cycle = 0, .ps = 13_500_000_000 });
+    // The pending frame goes out at once, then one per period.
+    try testing.expectEqual(4, listener.ends_ps.items.len);
+    try testing.expectEqual(14_000_000_000, node.nextFramePs());
+}
+
+test "repeat: period shorter than the script is rejected" {
+    var error_line: usize = 0;
+    try testing.expectError(error.PeriodTooShort, ScriptedNode.parse(testing.allocator,
+        \\(0.000000) can0 100#01
+        \\(0.001000) can0 101#02
+    , .{ .period_ps = 1_000_000_000 }, &error_line));
+}
+
+test "log: received frames are streamed, not kept" {
+    var error_line: usize = 0;
+    var node: ScriptedNode = try .parse(testing.allocator, "", .{}, &error_line);
+    defer node.deinit();
+    var buffer: [128]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buffer);
+    node.log = &writer;
+    node.log_interface = "MCANA";
+    node.record = false;
+    node.onRx(.{ .cycle = 0, .ps = 1_000_000 }, &.classic(0x123, false, &.{0xAB}));
+    try node.flushLog();
+    try testing.expectEqualStrings("(0000000000.000001) MCANA 123#AB\n", writer.buffered());
+    try testing.expectEqual(0, node.received.items.len);
 }

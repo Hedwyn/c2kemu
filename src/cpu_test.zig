@@ -266,21 +266,16 @@ test "rts_math results match the host computations" {
 }
 
 fn expectRtsMathResults(image: []const u8, device: *const @import("device/root.zig").Device) !void {
-    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, image);
-    var mem = try Memory.init(arena, device.regions);
-    var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena, &device.peripherals);
-
-    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var rig: @import("test_rig.zig").Rig = undefined;
+    try rig.init(t.allocator, image, .{ .target = device, .entry = .image, .arena = true });
+    defer rig.deinit();
+    const cpu = &rig.cpu;
+    const mem = &rig.mem;
     // The F28004x build runs from the crystal: X1CNT counts in emulated time.
-    var time: @import("timebase.zig").TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-    periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
+    rig.startTime();
+    rig.periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
     // Results block: value[count] (32-bit), checksum, done (1 once filled).
-    const results: Address = @intCast(elf.findSymbol("rts_results").?.value);
+    const results = rig.symbol("rts_results");
     const count = @intFromEnum(RtsSlot.count);
     const done_addr = results + 2 * (count + 1);
     while (try mem.read32(done_addr) != 1) {

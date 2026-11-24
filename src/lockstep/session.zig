@@ -23,11 +23,13 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const inputs_mod = @import("inputs.zig");
+const can_port = @import("can_port.zig");
 const pin_tap = @import("../pin_tap.zig");
 const trace = @import("../trace.zig");
 
 pub const GpioInput = inputs_mod.GpioInput;
 pub const AnalogInput = inputs_mod.AnalogInput;
+pub const CanPort = can_port.CanPort;
 
 /// Byte stream to the master.
 pub const Link = struct {
@@ -71,9 +73,11 @@ pub const Wiring = struct {
     inputs: []const InputSlot = &.{},
     /// Names of the traced signals watched (`epwm1.A`).
     outputs: []const []const u8 = &.{},
+    /// CAN buses the master exchanges frames on.
+    can: []const *CanPort = &.{},
 
     pub fn isEmpty(self: Wiring) bool {
-        return self.inputs.len == 0 and self.outputs.len == 0;
+        return self.inputs.len == 0 and self.outputs.len == 0 and self.can.len == 0;
     }
 };
 
@@ -128,6 +132,12 @@ pub const Session = struct {
     receive_buffer: std.ArrayList(u8) = .empty,
     changes: std.ArrayList(protocol.InputChange) = .empty,
     events: std.ArrayList(protocol.OutputEvent) = .empty,
+    /// CAN frames of the grant (master's) and of the report (device side).
+    can_in: std.ArrayList(protocol.CanEvent) = .empty,
+    can_out: std.ArrayList(protocol.CanEvent) = .empty,
+    /// Per CAN bus: stamp of its last frame.
+    can_stamps: []u64 = &.{},
+    scratch_can_stamps: []u64 = &.{},
     /// Per input: stamp of its last change, checked by the order of stamps.
     last_stamps: []u64 = &.{},
     scratch_stamps: []u64 = &.{},
@@ -154,7 +164,12 @@ pub const Session = struct {
         const scratch_stamps = try gpa.alloc(u64, wiring.inputs.len);
         errdefer gpa.free(scratch_stamps);
         const seen = try gpa.alloc(bool, wiring.outputs.len);
+        errdefer gpa.free(seen);
+        const can_stamps = try gpa.alloc(u64, wiring.can.len);
+        errdefer gpa.free(can_stamps);
+        const scratch_can_stamps = try gpa.alloc(u64, wiring.can.len);
         @memset(last_stamps, 0);
+        @memset(can_stamps, 0);
         return .{
             .gpa = gpa,
             .link = link,
@@ -163,6 +178,8 @@ pub const Session = struct {
             .last_stamps = last_stamps,
             .scratch_stamps = scratch_stamps,
             .seen = seen,
+            .can_stamps = can_stamps,
+            .scratch_can_stamps = scratch_can_stamps,
         };
     }
 
@@ -178,6 +195,10 @@ pub const Session = struct {
         self.receive_buffer.deinit(self.gpa);
         self.changes.deinit(self.gpa);
         self.events.deinit(self.gpa);
+        self.can_in.deinit(self.gpa);
+        self.can_out.deinit(self.gpa);
+        self.gpa.free(self.can_stamps);
+        self.gpa.free(self.scratch_can_stamps);
         self.gpa.free(self.last_stamps);
         self.gpa.free(self.scratch_stamps);
         self.gpa.free(self.seen);
@@ -241,7 +262,10 @@ pub const Session = struct {
             },
             .name = slot.name,
         };
-        try protocol.encodeBindings(self.gpa, &self.send_buffer, input_bindings, self.output_kinds);
+        const can_names = try self.gpa.alloc([]const u8, self.wiring.can.len);
+        defer self.gpa.free(can_names);
+        for (can_names, self.wiring.can) |*name, port| name.* = port.name;
+        try protocol.encodeBindings(self.gpa, &self.send_buffer, input_bindings, self.output_kinds, can_names);
         try self.send();
     }
 
@@ -254,7 +278,7 @@ pub const Session = struct {
         self.reached_ps = reached_ps;
         if (self.granted) {
             try self.collect(reached_ps);
-            try protocol.encodeReached(self.gpa, &self.send_buffer, reached_ps, self.events.items);
+            try protocol.encodeReached(self.gpa, &self.send_buffer, reached_ps, self.events.items, self.can_out.items);
             try self.send();
         }
         for (self.wiring.inputs) |slot| switch (slot.driver) {
@@ -267,12 +291,14 @@ pub const Session = struct {
             .advance => {},
             else => return self.violation(.unexpected_frame, "expected advance, got frame type {d}", .{@intFromEnum(frame.type)}),
         }
-        const advance = protocol.decodeAdvance(self.gpa, frame.payload, &self.changes) catch |err| switch (err) {
+        const advance = protocol.decodeAdvance(self.gpa, frame.payload, &self.changes, &self.can_in) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.violation(.malformed_frame, "malformed advance", .{}),
         };
         try self.validate(advance.changes);
+        try self.validateCan(advance.can_frames);
         try self.apply(advance.changes, advance.to_ps);
+        try self.applyCan(advance.can_frames);
         self.granted = true;
         self.grants += 1;
         self.grant_end_ps = advance.to_ps;
@@ -284,7 +310,7 @@ pub const Session = struct {
     pub fn finish(self: *Session, reason: u8, reached_ps: u64) void {
         self.dispatcher.flush();
         self.collect(reached_ps) catch return;
-        protocol.encodeEnd(self.gpa, &self.send_buffer, reason, reached_ps, self.events.items) catch return;
+        protocol.encodeEnd(self.gpa, &self.send_buffer, reason, reached_ps, self.events.items, self.can_out.items) catch return;
         self.send() catch {};
     }
 
@@ -298,6 +324,14 @@ pub const Session = struct {
     /// Fills `events` with the outputs of the pending changes up to `reached_ps`:
     /// every change of a wire, the last value of a real.
     fn collect(self: *Session, reached_ps: u64) GrantError!void {
+        // Frames that ended by now are on the bus timeline once it is run up
+        // to the time reached.
+        self.can_out.clearRetainingCapacity();
+        for (self.wiring.can, 0..) |port, index| {
+            port.advance(reached_ps);
+            if (port.overflow) return self.violation(.malformed_frame, "{s}: out of memory collecting CAN frames", .{port.name});
+            try port.collect(@intCast(index), reached_ps, &self.can_out);
+        }
         self.events.clearRetainingCapacity();
         @memset(self.seen, false);
         var index = self.pending.items.len;
@@ -320,7 +354,8 @@ pub const Session = struct {
             kept += 1;
         }
         self.pending.shrinkRetainingCapacity(kept);
-        const reply_bytes = protocol.header_bytes + 1 + 1 + 8 + 4 + self.events.items.len * protocol.output_event_bytes;
+        const reply_bytes = protocol.header_bytes + 1 + 1 + 8 + 4 + self.events.items.len * protocol.output_event_bytes +
+            4 + self.can_out.items.len * protocol.can_event_max_bytes;
         if (reply_bytes > protocol.max_frame_bytes) {
             return self.violation(.malformed_frame, "{d} output changes in one grant do not fit a frame: use shorter grants", .{self.events.items.len});
         }
@@ -349,6 +384,30 @@ pub const Session = struct {
                 .analog => {},
             }
         }
+    }
+
+    /// Checks the CAN frames of a grant: known bus, stamps not before the
+    /// time reached and in order for each bus.
+    fn validateCan(self: *Session, frames: []const protocol.CanEvent) GrantError!void {
+        @memcpy(self.scratch_can_stamps, self.can_stamps);
+        for (frames) |event| {
+            if (event.bus >= self.wiring.can.len) {
+                return self.violation(.unknown_input, "CAN bus {d} is not bound (the board file binds {d})", .{ event.bus, self.wiring.can.len });
+            }
+            const name = self.wiring.can[event.bus].name;
+            if (event.ps < self.reached_ps) {
+                return self.violation(.stamp_in_past, "{s}: time stamp {d} ps is before the current time {d} ps", .{ name, event.ps, self.reached_ps });
+            }
+            if (event.ps < self.scratch_can_stamps[event.bus]) {
+                return self.violation(.stamp_order, "{s}: time stamp {d} ps is before the previous frame of the bus ({d} ps)", .{ name, event.ps, self.scratch_can_stamps[event.bus] });
+            }
+            self.scratch_can_stamps[event.bus] = event.ps;
+        }
+    }
+
+    fn applyCan(self: *Session, frames: []const protocol.CanEvent) GrantError!void {
+        for (frames) |event| try self.wiring.can[event.bus].push(event.ps, event.frame);
+        @memcpy(self.can_stamps, self.scratch_can_stamps);
     }
 
     fn apply(self: *Session, changes: []const protocol.InputChange, to_ps: u64) GrantError!void {
@@ -402,6 +461,7 @@ pub const Session = struct {
 
 const testing = std.testing;
 const timebase = @import("../timebase.zig");
+const can_bus = @import("../vbus/can/bus.zig");
 
 /// Master stand-in: serves canned bytes, records what the session writes.
 const ScriptLink = struct {
@@ -448,13 +508,6 @@ const ScriptLink = struct {
     }
 };
 
-fn frameOf(build: anytype) !std.ArrayList(u8) {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(testing.allocator);
-    try build(&list);
-    return list;
-}
-
 const Rig = struct {
     link: ScriptLink = .{},
     cycles: u64 = 0,
@@ -468,6 +521,7 @@ const Rig = struct {
     volts: trace.SignalId = 0,
     session: Session = undefined,
     send: std.ArrayList(u8) = .empty,
+    can_ports: []const *CanPort = &.{},
 
     fn start(self: *Rig, timeout_ns: ?u64) !void {
         const gpa = testing.allocator;
@@ -482,7 +536,7 @@ const Rig = struct {
             .{ .name = "gpio.GPIO8", .driver = .{ .gpio = &self.gpio } },
             .{ .name = "analog.A2", .driver = .{ .analog = &self.analog } },
         };
-        self.session = try .init(gpa, self.link.link(), .{ .inputs = &self.slots, .outputs = &self.outputs }, timeout_ns);
+        self.session = try .init(gpa, self.link.link(), .{ .inputs = &self.slots, .outputs = &self.outputs, .can = self.can_ports }, timeout_ns);
         try self.session.connect(&self.bus);
         try self.bus.begin(gpa);
     }
@@ -502,7 +556,7 @@ const Rig = struct {
     }
 
     fn advance(self: *Rig, to_ps: u64, changes: []const protocol.InputChange) !void {
-        try protocol.encodeAdvance(testing.allocator, &self.send, to_ps, changes);
+        try protocol.encodeAdvance(testing.allocator, &self.send, to_ps, changes, &.{});
         try self.link.push(self.send.items);
     }
 };
@@ -554,7 +608,9 @@ test "lockstep session: inputs reach the drivers, outputs come back up to the ti
     try testing.expectEqual(protocol.Type.reached, reply.type);
     var events: std.ArrayList(protocol.OutputEvent) = .empty;
     defer events.deinit(testing.allocator);
-    const outcome = try protocol.decodeOutcome(testing.allocator, .reached, reply.payload, &events);
+    var can_events: std.ArrayList(protocol.CanEvent) = .empty;
+    defer can_events.deinit(testing.allocator);
+    const outcome = try protocol.decodeOutcome(testing.allocator, .reached, reply.payload, &events, &can_events);
     try testing.expectEqual(@as(u64, 500_000), outcome.reached_ps);
     // The wire change, then only the last value of the real.
     try testing.expectEqualSlices(protocol.OutputEvent, &.{
@@ -564,7 +620,7 @@ test "lockstep session: inputs reach the drivers, outputs come back up to the ti
     // The held change comes with the next reply.
     try rig.session.exchange(1_000_000);
     const later = rig.link.frameAt(&offset).?;
-    const next = try protocol.decodeOutcome(testing.allocator, .reached, later.payload, &events);
+    const next = try protocol.decodeOutcome(testing.allocator, .reached, later.payload, &events, &can_events);
     try testing.expectEqualSlices(protocol.OutputEvent, &.{.{ .output = 0, .ps = 900_000, .value = 0 }}, next.events);
 }
 
@@ -682,7 +738,7 @@ test "lockstep session: malformed frames" {
         try rig.start(null);
         defer rig.stop();
         try rig.hello();
-        try protocol.encodeReached(testing.allocator, &rig.send, 1, &.{});
+        try protocol.encodeReached(testing.allocator, &rig.send, 1, &.{}, &.{});
         try rig.link.push(rig.send.items);
         try rig.session.handshake();
         try testing.expectError(error.Protocol, rig.session.exchange(0));
@@ -749,7 +805,78 @@ test "lockstep session: the end frame carries the reason and the last outputs" {
     try testing.expectEqual(protocol.Type.end, frame.type);
     var events: std.ArrayList(protocol.OutputEvent) = .empty;
     defer events.deinit(testing.allocator);
-    const outcome = try protocol.decodeOutcome(testing.allocator, .end, frame.payload, &events);
+    var can_events: std.ArrayList(protocol.CanEvent) = .empty;
+    defer can_events.deinit(testing.allocator);
+    const outcome = try protocol.decodeOutcome(testing.allocator, .end, frame.payload, &events, &can_events);
     try testing.expectEqual(@as(?u8, 5), outcome.end_reason);
     try testing.expectEqual(@as(usize, 1), outcome.events.len);
+}
+
+/// Acknowledges, answers every frame with the identifier + 1 right away.
+const CanDevice = struct {
+    pending: ?can_bus.Frame = null,
+
+    pub fn nextTx(self: *CanDevice) ?can_bus.TxRequest {
+        return .{ .frame = &(self.pending orelse return null), .ready_ps = 0 };
+    }
+
+    pub fn onTxDone(self: *CanDevice, _: can_bus.Time, _: *const can_bus.Frame, acked: bool) void {
+        if (acked) self.pending = null;
+    }
+
+    pub fn onRx(self: *CanDevice, _: can_bus.Time, frame: *const can_bus.Frame) void {
+        var answer = frame.*;
+        answer.id += 1;
+        self.pending = answer;
+    }
+};
+
+test "lockstep session: CAN frames go to the bus from their stamp, the device's come back" {
+    var rig: Rig = .{};
+    var can_bus_state: can_bus.Bus = .init("MCANA", .{ .bit_rate = 1_000_000 });
+    defer can_bus_state.deinit(testing.allocator);
+    var port: CanPort = .{ .gpa = testing.allocator, .name = "MCANA" };
+    defer port.deinit();
+    var device: CanDevice = .{};
+    try port.attach(&can_bus_state);
+    _ = try can_bus_state.attach(testing.allocator, .of(CanDevice, &device));
+    const ports = [_]*CanPort{&port};
+    rig.can_ports = &ports;
+    try rig.start(null);
+    defer rig.stop();
+    try rig.hello();
+    try rig.session.handshake();
+    try rig.advance(50_000_000, &.{});
+    try rig.session.exchange(0);
+    var offset: usize = 0;
+    const bindings_frame = rig.link.frameAt(&offset).?;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const bindings = try protocol.decodeBindings(arena.allocator(), bindings_frame.payload);
+    try testing.expectEqualStrings("MCANA", bindings.can_buses[0]);
+
+    // Frame stamped at 100 us, grant to 1 ms: the answer ends inside it.
+    rig.send.clearRetainingCapacity();
+    try protocol.encodeAdvance(testing.allocator, &rig.send, 1_000_000_000, &.{}, &.{.{ .bus = 0, .ps = 100_000_000, .frame = .classic(0x100, false, &.{7}) }});
+    try rig.link.push(rig.send.items);
+    try rig.advance(2_000_000_000, &.{});
+    try rig.session.exchange(50_000_000);
+    _ = rig.link.frameAt(&offset).?;
+    try rig.session.exchange(1_000_000_000);
+    const reply = rig.link.frameAt(&offset).?;
+    var events: std.ArrayList(protocol.OutputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    var frames: std.ArrayList(protocol.CanEvent) = .empty;
+    defer frames.deinit(testing.allocator);
+    const outcome = try protocol.decodeOutcome(testing.allocator, .reached, reply.payload, &events, &frames);
+    try testing.expectEqual(1, outcome.can_frames.len);
+    try testing.expectEqual(0x101, outcome.can_frames[0].frame.id);
+    try testing.expect(outcome.can_frames[0].ps > 100_000_000 and outcome.can_frames[0].ps < 1_000_000_000);
+
+    // A frame stamped before the time reached is refused.
+    rig.send.clearRetainingCapacity();
+    try protocol.encodeAdvance(testing.allocator, &rig.send, 3_000_000_000, &.{}, &.{.{ .bus = 0, .ps = 1, .frame = .classic(0x100, false, &.{}) }});
+    try rig.link.push(rig.send.items);
+    try testing.expectError(error.Protocol, rig.session.exchange(2_000_000_000));
+    try testing.expectEqual(protocol.ErrorCode.stamp_in_past, rig.session.failure.?.code);
 }

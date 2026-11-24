@@ -21,7 +21,8 @@ One per plugin, defined with `C2K_PLUGIN_DESCRIPTOR` in C/C++, or as
 | `destroy(instance)` | may be `NULL` |
 | `i2c_target` | I2C target callbacks, `NULL` when the role is not supported |
 | `i2c_tap` | I2C tap callbacks, `NULL` when the role is not supported |
-| `can_node`, `can_tap` | reserved, must be `NULL` |
+| `can_node` | CAN node callbacks, `NULL` when the role is not supported |
+| `can_tap` | CAN tap callbacks, `NULL` when the role is not supported |
 | `gpio_input` | GPIO input callbacks, `NULL` when the role is not supported |
 | `analog_input` | analog input callbacks, `NULL` when the role is not supported |
 | `pin_tap` | pin tap callbacks, `NULL` when the role is not supported |
@@ -41,7 +42,8 @@ One instance is created per participant of the board file naming the plugin.
 | `C2K_ROLE_ANALOG_INPUT` | source of the voltage of an analog pin |
 | `C2K_ROLE_PIN_TAP` | observer of GPIO pin levels |
 | `C2K_ROLE_ANALOG_OUTPUT_TAP` | observer of analog output voltages |
-| `C2K_ROLE_CAN_NODE`, `C2K_ROLE_CAN_TAP` | reserved |
+| `C2K_ROLE_CAN_NODE` | node of a CAN bus: sends and receives frames |
+| `C2K_ROLE_CAN_TAP` | observer of the frames of a CAN bus |
 
 ## Host services
 
@@ -105,6 +107,39 @@ for every event of the bus.
 | `response` | start | `C2K_I2C_ACK`, `C2K_I2C_NACK`, `C2K_I2C_STUCK` (a target holds the bus) |
 | `value` | byte | the byte |
 | `acked` | byte | acknowledged by the target (write) or the controller (read) |
+
+## CAN node
+
+The plugin is a node of the virtual CAN bus of an MCAN or DCAN module, like the
+other ECUs of the network. It sends one frame at a time and receives the frames
+of the other nodes (`[[participant]]` with `bus = "can.MCANA"`, role `node`).
+`c2k_can_node_ops`:
+
+| Callback | Description |
+|---|---|
+| `next_tx(instance, frame, ready_ps)` | the frame to send next and the earliest time it may start, in picoseconds; `false` when there is nothing to send. Called at every arbitration and by the scheduler, often: it must not change the state of the node and keeps returning the same frame until `on_tx_done` |
+| `on_tx_done(instance, now, acked)` | end of the transmission of that frame. Unacknowledged (no other node listening, error frame): the frame stays queued and is sent again, unless `next_tx` returns another one |
+| `on_rx(instance, now, frame)` | frame sent by another node, at its end of frame |
+| `on_reset(instance, kind)` | device reset; may be `NULL`. Off-chip nodes usually react to power-on resets only |
+
+`c2k_can_frame`: `id` (11 bits, 29 when `extended`), `extended`, `remote`
+(classic frames), `fd`, `bit_rate_switch`, `error_state_indicator`, `dlc`
+(0 to 15), `length` (data bytes of a frame the emulator gives, ignored for one
+the plugin gives: `dlc` and the format decide), `data[64]`. Out-of-range values
+are brought back into range (identifier masked, DLC limited to 15, no remote
+frame in FD).
+
+Frames are placed on the bus timeline by the bit rate of the bus; the node sees
+a frame at its end. Nothing reaches the firmware before it enables its
+controller.
+
+## CAN tap
+
+`c2k_can_tap_ops` has one callback, `on_frame(instance, now, frame, acked)`,
+called at the end of every frame of the bus, in order. `acked` is false for an
+attempt nobody acknowledged (it ends with an error frame). The bus is evaluated
+lazily: `now` is the time of the frame on the bus and may precede the cycle
+count the emulator has reached.
 
 ## GPIO input
 

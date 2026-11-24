@@ -12,6 +12,11 @@ an analog pin:
 * **tap**: observes every transaction on the bus, without taking part
   (protocol checker, custom logger).
 
+On a CAN bus (`bus = "can.MCANA"`) a plugin is a **node** that sends and
+receives frames like the other ECUs, or a **tap** that sees every frame:
+`.can_node` and `.can_tap` in the descriptor, described in the
+[plugin API](../reference/plugin-api.md#can-node).
+
 ## Use a built-in plugin
 
 Plugins shipped with the emulator are in `plugins/`. They are compiled in on
