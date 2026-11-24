@@ -161,7 +161,7 @@ test "plugins of each language answer as targets and observe as taps" {
         try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x5A }, &buffer);
         try writeRegisters(bus, 0x51, 0x00, &.{0x77}, &.{.nack});
 
-        bus.reset(.power_on);
+        bus.reset(.{ .cycle = 0, .ps = 0 }, .power_on);
         try readRegisters(bus, 0x50, 0x03, buffer[0..1]);
         try testing.expectEqual(0x5A, buffer[0]);
         try readRegisters(bus, 0x51, 0x00, buffer[0..1]);

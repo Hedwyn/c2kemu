@@ -296,7 +296,9 @@ cycle      3463400 0.019762310002 s: i2c.I2CA: S 0x50 W A 0x01 A 0x00 A P
 
 `S` start, `Sr` repeated start, address and direction (`W`, `R`), bytes, `A` /
 `N` acknowledge (by the target on writes, by the controller on reads), `stuck`
-when a target holds the bus, `P` stop. Bus activity is also traced for waveform
+when a target holds the bus, `P` stop, `abandoned (<reason>)` for a transaction
+that ends without a stop (module reset by firmware, device reset, end of the
+run). Bus activity is also traced for waveform
 exports (`i2c.*` signals, below).
 
 ## Host CAN interfaces

@@ -16,9 +16,11 @@ const timebase = @import("../../timebase.zig");
 
 /// Transaction log of one bus. Tokens: `S` start, `Sr` repeated start, address
 /// and direction (`W`, `R`), bytes, acknowledge (`A`, `N`, or `stuck` when a
-/// target holds the bus), `P` stop. A line is written when its transaction ends
-/// (stop, or the bus held by a target), so that it never mixes with other output
-/// to the same writer.
+/// target holds the bus), `P` stop, or `abandoned (<reason>)` when the
+/// transaction ends without a stop (module reset by firmware, device reset, end
+/// of the run). A line is written when its transaction ends (stop, abandon, or
+/// the bus held by a target), so that it never mixes with other output to the
+/// same writer.
 pub const LogTap = struct {
     gpa: std.mem.Allocator,
     writer: *Io.Writer,
@@ -52,12 +54,17 @@ pub const LogTap = struct {
         if (self.writer.buffered().len != 0) try self.writer.flush();
     }
 
-    /// End of the run: writes the pending transaction, unterminated, then
-    /// flushes.
+    /// End of the run: writes the pending transaction, marked as abandoned,
+    /// then flushes.
     pub fn finish(self: *LogTap) !void {
-        if (self.err == null and self.started_at != null) self.writeLine() catch |err| {
-            self.err = err;
-        };
+        if (self.err == null and self.started_at != null) {
+            self.line.appendSlice(self.gpa, " abandoned (end of run)") catch |err| {
+                self.err = err;
+            };
+            if (self.err == null) self.writeLine() catch |err| {
+                self.err = err;
+            };
+        }
         try self.flush();
     }
 
@@ -91,6 +98,14 @@ pub const LogTap = struct {
                 // A stop on an idle bus (bus recovery) is a line of its own.
                 if (self.started_at == null) self.started_at = now else try self.line.append(gpa, ' ');
                 try self.line.append(gpa, 'P');
+                try self.writeLine();
+            },
+            .abandoned => |reason| {
+                if (self.started_at == null) return;
+                try self.line.print(gpa, " abandoned ({s})", .{switch (reason) {
+                    .module_reset => "module reset",
+                    .device_reset => "device reset",
+                }});
                 try self.writeLine();
             },
         }
@@ -148,7 +163,7 @@ pub const SignalTap = struct {
                 self.byte = byte.value;
                 self.trace_bus.publishAt(self.byte_signal, byte.value, now.cycle, now.ps);
             },
-            .stop => self.setBusy(now, false),
+            .stop, .abandoned => self.setBusy(now, false),
         }
     }
 
@@ -235,7 +250,35 @@ test "log tap: pending transaction written at the end of the run" {
     _ = bus.start(at(1), 0x50, .write);
     _ = bus.writeByte(at(2), 0xFF);
     try log.finish();
-    try testing.expectEqualStrings("cycle            1 0.000000010000 s: i2c.I2CB: S 0x50 W A 0xff A\n", writer.buffered());
+    try testing.expectEqualStrings("cycle            1 0.000000010000 s: i2c.I2CB: S 0x50 W A 0xff A abandoned (end of run)\n", writer.buffered());
+}
+
+test "log tap: abandoned transaction with its reason, then a normal one" {
+    var bus: i2c.Bus = .init("I2CA");
+    defer bus.deinit(testing.allocator);
+    var target: TestTarget = .{};
+    try bus.attach(0x50, .of(TestTarget, &target));
+    var text: [256]u8 = undefined;
+    var writer: Io.Writer = .fixed(&text);
+    var log: LogTap = .init(testing.allocator, &writer, "i2c.I2CA");
+    defer log.deinit();
+    try bus.attachTap(testing.allocator, .of(LogTap, &log));
+
+    _ = bus.start(at(1), 0x50, .write);
+    bus.abandon(at(2), .module_reset);
+    // Nothing pending: no line.
+    bus.abandon(at(3), .module_reset);
+    _ = bus.start(at(4), 0x50, .write);
+    bus.reset(at(5), .warm);
+    _ = bus.start(at(6), 0x50, .write);
+    bus.stop(at(7));
+    try log.flush();
+    try testing.expectEqualStrings(
+        "cycle            1 0.000000010000 s: i2c.I2CA: S 0x50 W A abandoned (module reset)\n" ++
+            "cycle            4 0.000000040000 s: i2c.I2CA: S 0x50 W A abandoned (device reset)\n" ++
+            "cycle            6 0.000000060000 s: i2c.I2CA: S 0x50 W A P\n",
+        writer.buffered(),
+    );
 }
 
 test "signal tap: busy, address and byte on the trace bus, stamped with the bus call time" {

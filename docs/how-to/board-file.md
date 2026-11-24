@@ -107,7 +107,9 @@ cycle      3463400 0.019762310002 s: i2c.I2CA: S 0x50 W A 0x01 A 0x00 A P
 ```
 
 `S` start, `Sr` repeated start, address and direction (`W`, `R`), bytes, `A`
-/ `N` acknowledge, `P` stop.
+/ `N` acknowledge, `P` stop. A transaction that ends without a stop (firmware
+reset the I2C module, e.g. after a timeout; device reset; end of the run) ends
+with `abandoned (<reason>)`.
 
 An address without any part gets a NACK, as on a real bus.
 

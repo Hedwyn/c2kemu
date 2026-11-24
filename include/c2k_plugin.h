@@ -115,6 +115,8 @@ typedef enum c2k_i2c_event_kind {
     C2K_I2C_EVENT_START = 0,
     C2K_I2C_EVENT_BYTE = 1,
     C2K_I2C_EVENT_STOP = 2,
+    /* Transaction dropped without a stop (module or device reset). */
+    C2K_I2C_EVENT_ABANDONED = 3,
 } c2k_i2c_event_kind;
 
 typedef enum c2k_i2c_response {

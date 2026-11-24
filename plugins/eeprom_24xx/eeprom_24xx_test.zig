@@ -12,6 +12,7 @@ const emu = @import("c2kemu");
 const plugin_registry = @import("plugin_registry");
 
 const board = emu.board;
+const Io = std.Io;
 const i2c = emu.vbus.i2c;
 const testing = std.testing;
 
@@ -27,19 +28,23 @@ const Outcome = struct {
 };
 
 fn loadBoard(participant: []const u8) !*board.Board {
+    return loadBoardOn("LAUNCHXL-F28P65X", participant);
+}
+
+fn loadBoardOn(preset: []const u8, participant: []const u8) !*board.Board {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diag: board.Diagnostic = .{};
     const plugins = try board.plugins.toModels(arena, plugin_registry.descriptors, board.models.native, &diag);
     const source = try std.fmt.allocPrint(arena,
-        \\preset = "LAUNCHXL-F28P65X"
+        \\preset = "{s}"
         \\[[participant]]
         \\bus = "i2c.I2CA"
         \\address = 0x50
         \\model = "eeprom_24xx"
         \\{s}
-    , .{participant});
+    , .{ preset, participant });
     return board.Board.load(testing.allocator, source, .{ .native = board.models.native, .plugins = plugins }, &diag) catch |err| {
         std.debug.print("board: {f}\n", .{diag});
         return err;
@@ -59,39 +64,67 @@ const Firmware = enum {
     }
 };
 
-/// Runs `firmware` on I2CA of `loaded` until it reports a result (100 ms of
-/// emulated time at most), then persists the board.
-fn runFirmware(loaded: *board.Board, firmware: Firmware) !Outcome {
-    var elf = try emu.elf.Elf.parse(testing.allocator, firmware.image());
-    defer elf.deinit(testing.allocator);
-    var mem = try emu.memory.Memory.init(testing.allocator, emu.device.f28p65x.regions);
-    defer mem.deinit(testing.allocator);
+/// Image run to its result: memory and symbols are kept for reading it.
+const Run = struct {
+    elf: emu.elf.Elf,
+    mem: emu.memory.Memory,
+
+    fn deinit(self: *Run) void {
+        self.elf.deinit(testing.allocator);
+        self.mem.deinit(testing.allocator);
+    }
+
+    fn read16(self: *Run, symbol: []const u8) !u16 {
+        return self.mem.read16(@intCast(self.elf.findSymbol(symbol).?.value));
+    }
+
+    fn read32(self: *Run, symbol: []const u8) !u32 {
+        return self.mem.read32(@intCast(self.elf.findSymbol(symbol).?.value));
+    }
+};
+
+/// Runs `image` on I2CA of `loaded` until `status_symbol` becomes non-zero
+/// (`max_cycles` CPU cycles at most), then persists the board.
+fn runImage(loaded: *board.Board, device: *const emu.device.Device, image: []const u8, status_symbol: []const u8, max_cycles: u64) !Run {
+    var run: Run = .{
+        .elf = try emu.elf.Elf.parse(testing.allocator, image),
+        .mem = try emu.memory.Memory.init(testing.allocator, device.regions),
+    };
+    errdefer run.deinit();
     var periph: emu.peripherals.Peripherals = .{};
-    try periph.attach(&mem, testing.allocator, &emu.device.f28p65x.peripherals);
+    try periph.attach(&run.mem, testing.allocator, &device.peripherals);
     periph.clocks.xtal_hz = loaded.xtal_hz;
     periph.i2cByName("I2CA").?.bus = loaded.i2cBus("I2CA");
 
-    var cpu = emu.cpu.Cpu.init(&mem, try emu.loader.entryPoint(&elf, .auto, emu.device.f28p65x.flash_entry));
-    _ = try emu.loader.load(&mem, &elf);
+    var cpu = emu.cpu.Cpu.init(&run.mem, try emu.loader.entryPoint(&run.elf, .auto, device.flash_entry));
+    _ = try emu.loader.load(&run.mem, &run.elf);
     cpu.reset_controller = &periph.reset_controller;
     cpu.pie = &periph.pie;
-    cpu.lpmcr = emu.device.f28p65x.peripherals.lpmcr;
+    cpu.lpmcr = device.peripherals.lpmcr;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
 
-    const status_address: emu.memory.Address = @intCast(elf.findSymbol("eeprom_status").?.value);
-    while (try mem.read16(status_address) == 0 and cpu.cycles < 20_000_000) {
+    const status_address: emu.memory.Address = @intCast(run.elf.findSymbol(status_symbol).?.value);
+    while (try run.mem.read16(status_address) == 0 and cpu.cycles < max_cycles) {
         try testing.expectEqual(.none, try cpu.run(cpu.cycles + 100_000));
     }
     try loaded.persist();
+    return run;
+}
+
+/// Runs `firmware` on I2CA of `loaded` until it reports a result (100 ms of
+/// emulated time at most), then persists the board.
+fn runFirmware(loaded: *board.Board, firmware: Firmware) !Outcome {
+    var run = try runImage(loaded, &emu.device.f28p65x, firmware.image(), "eeprom_status", 20_000_000);
+    defer run.deinit();
     var outcome: Outcome = .{
-        .status = @enumFromInt(try mem.read16(status_address)),
-        .run_count = try mem.read16(@intCast(elf.findSymbol("eeprom_run_count").?.value)),
-        .ack_polls = try mem.read16(@intCast(elf.findSymbol("eeprom_ack_polls").?.value)),
+        .status = @enumFromInt(try run.read16("eeprom_status")),
+        .run_count = try run.read16("eeprom_run_count"),
+        .ack_polls = try run.read16("eeprom_ack_polls"),
     };
     if (firmware == .isr) {
         for (&outcome.interrupts, [_][]const u8{ "i2c_basic_isr_count", "i2c_fifo_isr_count" }) |*count, name| {
-            count.* = try mem.read32(@intCast(elf.findSymbol(name).?.value));
+            count.* = try run.read32(name);
         }
     }
     return outcome;
@@ -152,6 +185,64 @@ fn checkPersistence(firmware: Firmware) !void {
     try testing.expectEqual(contents.len, file_bytes.len);
     for (0..64) |i| try testing.expectEqual(@as(u8, @truncate(1 + i * 13)), contents[0x100 + i]);
     try testing.expectEqual(0xFF, contents[0]);
+}
+
+/// `RepeatStatus` and results of the `i2c_repeat` firmware.
+const RepeatOutcome = struct {
+    status: u16,
+    rounds_done: u16,
+    ack_polls: u16,
+    worst_percent: u16,
+    /// Bus transactions that ended without a stop.
+    abandoned: usize,
+    /// Transactions on the bus log.
+    transactions: usize,
+};
+
+fn runRepeat(preset: []const u8, device: *const emu.device.Device, image: []const u8) !RepeatOutcome {
+    const loaded = try loadBoardOn(preset, "");
+    defer loaded.destroy();
+    var text: Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    var log: emu.vbus.i2c_taps.LogTap = .init(testing.allocator, &text.writer, "i2c.I2CA");
+    defer log.deinit();
+    // The board does not free taps attached by the test.
+    var tap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tap_arena.deinit();
+    try loaded.i2cBus("I2CA").?.attachTap(tap_arena.allocator(), .of(emu.vbus.i2c_taps.LogTap, &log));
+
+    var run = try runImage(loaded, device, image, "repeat_status", 60_000_000);
+    defer run.deinit();
+    try log.flush();
+    const lines = text.writer.buffered();
+    return .{
+        .status = try run.read16("repeat_status"),
+        .rounds_done = try run.read16("repeat_rounds_done"),
+        .ack_polls = try run.read16("repeat_ack_polls"),
+        .worst_percent = try run.read16("repeat_worst_percent"),
+        .abandoned = std.mem.count(u8, lines, "abandoned"),
+        .transactions = std.mem.count(u8, lines, "\n"),
+    };
+}
+
+test "i2c_repeat: repeat mode sequences back to back at 100 kHz and 400 kHz, on both device families" {
+    const Case = struct { preset: []const u8, device: *const emu.device.Device, image: []const u8 };
+    for ([_]Case{
+        .{ .preset = "LAUNCHXL-F28P65X", .device = &emu.device.f28p65x, .image = @embedFile("i2c_repeat_elf") },
+        .{ .preset = "LAUNCHXL-F280049C", .device = &emu.device.f280049, .image = @embedFile("i2c_repeat_f28004x_elf") },
+    }) |case| {
+        const outcome = try runRepeat(case.preset, case.device, case.image);
+        // 1 = pass; 2 rates x 3 rounds.
+        try testing.expectEqual(1, outcome.status);
+        try testing.expectEqual(6, outcome.rounds_done);
+        // Ack polling waited out the write cycles (5 ms each, 4 per rate x round pair).
+        try testing.expect(outcome.ack_polls > 24);
+        // No poll loop reached its timeout, and none nearly did.
+        try testing.expect(outcome.worst_percent < 90);
+        try testing.expectEqual(0, outcome.abandoned);
+        // Per round: 2 writes, 2 reads, 2 ack-poll series (each NACKed attempt is a transaction).
+        try testing.expect(outcome.transactions > 6 * 6);
+    }
 }
 
 test "absent device: the firmware takes its NACK error path" {

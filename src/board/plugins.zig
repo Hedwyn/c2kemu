@@ -152,6 +152,7 @@ const Instance = struct {
                 .acked = byte.acked,
             },
             .stop => .{ .kind = .stop },
+            .abandoned => .{ .kind = .abandoned },
         };
         self.descriptor.i2c_tap.?.on_event(self.handle, time(now), &converted);
     }

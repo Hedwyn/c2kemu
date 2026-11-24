@@ -25,6 +25,21 @@
 //! written byte) sets NACK and ends with a stop if STP is set, holds the bus
 //! otherwise. The controller NACKs the last byte of a read ending with a stop.
 //!
+//! Repeat mode flags (CNT unused): STT starts the address phase; with no data
+//! written, ARDY is set when it ends and the clock is held (XSMT clear) until
+//! DXR is written, which clears ARDY and sets XSMT. ARDY is set again at the end
+//! of every byte, sent or received (a transmitter without queued data also
+//! clears XSMT); a received byte also sets RRDY. ARDY stays set until firmware
+//! clears it or the module uses new DXR data. STP on a transmitter without
+//! data stops at once, otherwise after the queued byte; STP on a receiver NACKs
+//! the byte in flight (NACKSNT set) and stops after it. STT while a write is
+//! held (after the address phase or an underflow) is a repeated start, with the
+//! direction TRX holds then. STT and STP written together in repeat mode are a
+//! reserved combination: ignored. NACKMOD NACKs the next received byte and
+//! clears itself. SCD and BB: set and cleared with the stop, as in non-repeat
+//! mode. Clearing IRS in mid-transfer drops the transaction without a stop
+//! (targets see none; the bus log shows it as abandoned).
+//!
 //! Data path, FIFO off: DXR is copied to the transmit shift register when the
 //! previous byte is out (XRDY set), a received byte lands in DRR (RRDY set).
 //! FIFO on (FFTX.I2CFFEN): 16-byte transmit and receive FIFOs with their level
@@ -338,7 +353,7 @@ pub const Controller = struct {
 
     /// Device reset: module back to its reset state, bus freed.
     pub fn reset(self: *Controller, kind: mmio.ResetKind) void {
-        if (self.bus) |bus| bus.reset(kind);
+        if (self.bus) |bus| bus.reset(self.timeAt(0), kind);
         self.* = .{ .clocks = self.clocks, .bus = self.bus, .elapsed = self.elapsed, .interrupts = self.interrupts };
     }
 
@@ -361,9 +376,15 @@ pub const Controller = struct {
     }
 
     fn writeMode(self: *Controller, value: u32) void {
+        const before = self.regs.get("MDR");
         self.regs.write(Regs.offsetOf("MDR"), value, .w16);
         const mdr = self.regs.get("MDR");
         if (mdr & mdr_irs == 0) return self.moduleReset();
+        // Repeat mode with STT and STP written together: reserved, no activity.
+        const start_stop: u32 = mdr_stt | mdr_stp;
+        if (mdr & mdr_rm != 0 and value & start_stop == start_stop and before & start_stop == 0) {
+            return self.regs.set("MDR", mdr & ~start_stop);
+        }
         if (value & mdr_stt != 0) {
             // Target mode is not modelled.
             if (mdr & mdr_mst == 0) return self.regs.set("MDR", mdr & ~@as(u32, mdr_stt));
@@ -388,9 +409,10 @@ pub const Controller = struct {
         }
     }
 
-    /// IRS cleared: transfer abandoned, status back to its reset value.
+    /// IRS cleared: transfer abandoned (no stop goes out), status back to its
+    /// reset value.
     fn moduleReset(self: *Controller) void {
-        if (self.step != .idle and self.step != .stuck) self.busStop(0);
+        if (self.step != .idle and self.step != .stuck) self.busAbandon(0, .module_reset);
         self.regs.set("STR", str_reset);
         self.regs.set("MDR", self.regs.get("MDR") & ~@as(u32, mdr_stt | mdr_stp));
         self.step = .idle;
@@ -439,12 +461,19 @@ pub const Controller = struct {
                 },
                 .read => {
                     const mdr = self.regs.get("MDR");
-                    const last = mdr & mdr_rm == 0 and self.remaining == 1 and mdr & mdr_stp != 0;
+                    // STP in repeat mode NACKs the byte in flight, in non-repeat
+                    // mode the last one of the count.
+                    const stopping = mdr & mdr_stp != 0;
+                    const last = stopping and (mdr & mdr_rm != 0 or self.remaining == 1);
                     const controller_ack = !last and mdr & mdr_nackmod == 0;
                     const value = self.busRead(lag, controller_ack) orelse {
                         self.step = .stuck;
                         return;
                     };
+                    if (!controller_ack) {
+                        self.setStatus(str_nacksnt, true);
+                        self.regs.set("MDR", mdr & ~@as(u32, mdr_nackmod));
+                    }
                     if (self.receive(value)) {
                         self.byteDone();
                     } else {
@@ -479,12 +508,16 @@ pub const Controller = struct {
                 self.step = .hold;
                 return;
             }
-        } else if (mdr & mdr_stp != 0) {
-            // Repeat mode: a transmitter first sends the data already written
-            // (DXR or FIFO), a receiver stops after the current byte.
-            if (self.direction == .read) return self.beginStop();
-            if (self.tx_shift == null) self.tx_shift = self.takeTxData();
-            if (self.tx_shift == null) return self.beginStop();
+        } else {
+            // Repeat mode: ARDY at the end of each byte.
+            self.setStatus(str_ardy, true);
+            if (mdr & mdr_stp != 0) {
+                // A transmitter first sends the data already written (DXR or
+                // FIFO), a receiver stops after the current byte.
+                if (self.direction == .read) return self.beginStop();
+                if (self.tx_shift == null) self.tx_shift = self.takeTxData();
+                if (self.tx_shift == null) return self.beginStop();
+            }
         }
         self.nextByte();
     }
@@ -494,11 +527,15 @@ pub const Controller = struct {
             if (self.tx_shift == null) self.tx_shift = self.takeTxData();
             if (self.tx_shift == null) {
                 if (self.startPending()) return self.repeatedStart();
+                // Repeat mode: registers ready, also after the address phase
+                // (only when the wait begins: firmware may have cleared ARDY).
+                if (self.step != .stalled and self.regs.get("MDR") & mdr_rm != 0) self.setStatus(str_ardy, true);
                 self.setStatus(str_xsmt, false);
                 self.step = .stalled;
                 return;
             }
             self.setStatus(str_xsmt, true);
+            self.setStatus(str_ardy, false);
         } else if (self.startPending()) {
             return self.repeatedStart();
         }
@@ -628,6 +665,11 @@ pub const Controller = struct {
     fn busStop(self: *Controller, lag: u64) void {
         const bus = self.bus orelse return;
         bus.stop(self.timeAt(lag));
+    }
+
+    fn busAbandon(self: *Controller, lag: u64, reason: i2c.Abandon) void {
+        const bus = self.bus orelse return;
+        bus.abandon(self.timeAt(lag), reason);
     }
 };
 
@@ -1112,4 +1154,105 @@ test "i2c_eeprom: driverlib page write, ack polling and read-back against a test
     // Address-only polls during the write cycle: ~110 us each.
     const polls = try mem.read16(polls_addr);
     try testing.expect(polls > 10 and polls < 60);
+}
+
+test "repeat mode write without data: ARDY after the address phase and each byte, cleared when DXR is used" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm);
+    f.mdrOr(mdr_stt);
+    try f.expectStatus(str_bb | str_xrdy | str_xsmt, str_ardy);
+    f.run(20_000);
+    // Nothing to send: the transfer waits for DXR, registers are ready.
+    try f.expectStatus(str_ardy | str_bb | str_xrdy, str_xsmt | str_scd);
+    try testing.expectEqual(std.math.maxInt(u64), f.ctl.cyclesUntilChange());
+    f.set("STR", str_ardy);
+    try f.expectStatus(0, str_ardy);
+
+    f.set("DXR", 0x10);
+    try f.expectStatus(str_xsmt | str_xrdy, str_ardy);
+    f.run(18_000);
+    // Byte out, nothing queued: underflow (XSMT clear), ARDY again.
+    try f.expectStatus(str_ardy | str_bytesent, str_xsmt);
+    f.set("DXR", 0x77);
+    try f.expectStatus(str_xsmt, str_ardy);
+    f.run(18_000);
+    try f.expectStatus(str_ardy, str_xsmt);
+
+    f.mdrOr(mdr_stp);
+    f.run(2_000);
+    try f.expectStatus(str_scd, str_bb | str_nack);
+    try testing.expectEqual(0, f.get("MDR") & (mdr_mst | mdr_stp));
+    try testing.expectEqual(0x11, f.target.pointer);
+    try testing.expectEqual(0x77, f.target.data[0x10]);
+}
+
+test "repeat mode read: STP NACKs the byte in flight, NACKSNT set" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.target.data[0] = 0x31;
+    f.target.data[1] = 0x32;
+
+    f.set("MDR", mdr_irs | mdr_mst | mdr_rm);
+    f.mdrOr(mdr_stt);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_rrdy | str_ardy, str_nacksnt);
+    try testing.expectEqual(0x31, f.get("DRR"));
+    f.mdrOr(mdr_stp);
+    f.run(18_000);
+    try f.expectStatus(str_rrdy | str_ardy | str_nacksnt, str_rsfull);
+    try testing.expectEqual(0x32, f.get("DRR"));
+    f.run(2_000);
+    try f.expectStatus(str_scd, str_bb | str_rrdy);
+    try testing.expectEqual(0, f.get("MDR") & (mdr_mst | mdr_stp));
+    // start, 2 bytes (the second NACKed), stop.
+    try testing.expectEqual(4, f.tap.count);
+    try testing.expectEqual(true, f.tap.events[1].byte.acked);
+    try testing.expectEqual(false, f.tap.events[2].byte.acked);
+}
+
+test "NACKMOD: next byte NACKed, NACKSNT set, NACKMOD clears itself" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("CNT", 3);
+    f.set("MDR", mdr_irs | mdr_mst);
+    f.mdrOr(mdr_stt);
+    f.mdrOr(mdr_nackmod);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_nacksnt | str_rrdy, 0);
+    try testing.expectEqual(0, f.get("MDR") & mdr_nackmod);
+    try testing.expectEqual(false, f.tap.events[1].byte.acked);
+}
+
+test "repeat mode: STT and STP written together are reserved, no activity" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm | mdr_stt | mdr_stp);
+    try testing.expectEqual(0, f.get("MDR") & (mdr_stt | mdr_stp));
+    try testing.expectEqual(std.math.maxInt(u64), f.ctl.cyclesUntilChange());
+    try f.expectStatus(0, str_bb);
+    try testing.expectEqual(0, f.tap.count);
+}
+
+test "module reset mid-transfer abandons the transaction: no stop, bus free" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+
+    f.set("MDR", mdr_irs | mdr_mst | mdr_trx | mdr_rm);
+    f.mdrOr(mdr_stt);
+    f.run(20_000);
+    try testing.expect(f.bus.isBusy());
+    f.set("MDR", 0);
+    try testing.expect(!f.bus.isBusy());
+    try testing.expectEqual(2, f.tap.count);
+    try testing.expectEqual(i2c.Event{ .abandoned = .module_reset }, f.tap.events[1]);
+    try f.expectStatus(str_xrdy | str_xsmt, str_bb | str_scd | str_ardy);
 }
