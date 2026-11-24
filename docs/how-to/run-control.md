@@ -19,6 +19,8 @@ A run stops on the first of:
 | Cycle budget reached | `--max_cycles <n>` (`0`: no limit) |
 | Emulated time reached | `--max_time <duration>`, e.g. `10s`, `250ms`, `50us` |
 | Execution reaches a symbol | `--stop_at <symbol>`, e.g. `--stop_at main` |
+| CPU about to execute a zero word | `--stop_on_null_exec` |
+| A watched word is written | `--watch_write <address \| symbol>[+<words>]` |
 | Firmware executes `ESTOP0` or `ESTOP1` | always |
 | Ctrl-C | always; exports are finalized (a second Ctrl-C kills the process) |
 

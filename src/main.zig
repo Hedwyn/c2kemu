@@ -83,6 +83,9 @@ const Options = struct {
     lockstep: ?[]const u8 = null,
     lockstep_timeout: ?[]const u8 = null,
     dap: ?[]const u8 = null,
+    history: u32 = 0,
+    stop_on_null_exec: bool = false,
+    watch_write: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -113,6 +116,9 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
     .{ .name = "lockstep", .help = "Lockstep run mode: waits for a master that owns emulated time on a TCP port of the loopback interface (e.g. 5555, 0 for a free port) or a Unix socket (unix:<path>); the master grants \"run until t\", supplies pin levels and voltages and receives what the device drives (board file [lockstep] section). No wall clock: not combined with --can" },
     .{ .name = "lockstep_timeout", .help = "Lockstep mode: longest wait for the next grant before the run stops, e.g. 10s, 0s for none (default: 10s, none with --dap)" },
+    .{ .name = "history", .help = "Keeps the last N taken branches, calls, returns and interrupt entries (rounded up to a power of two), printed with the stop of the run and with any fault report (default: 0, off; the fault report then has no history)" },
+    .{ .name = "stop_on_null_exec", .help = "Stops the run before the CPU executes a zero word (a call through a null pointer, a return to address 0), reporting the jump that got there; keeps a history of 64 transfers unless --history asks for more" },
+    .{ .name = "watch_write", .help = "Stops the run after an instruction writes one of these words, naming the writer, e.g. 0x9000, 0x9000+4 (4 words) or a symbol, comma-separated" },
     .{ .name = "dap", .help = "Serves a debugger (Debug Adapter Protocol) on stdio or on a local TCP port (e.g. 4711); the run waits at its entry point until the debugger is configured. Without a program, the debugger launches one (launch request, options under their command-line names); with a program, it attaches to it. Not combined with --stop_at nor --vcd_mark" },
 };
 
@@ -234,6 +240,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (session.dap != null) {
         if (options.stop_at != null) return failure.fail("--stop_at is not available with a debugger (set a breakpoint instead)", .{});
         if (options.vcd_mark != null) return failure.fail("--vcd_mark is not available with a debugger", .{});
+        if (options.stop_on_null_exec or options.watch_write != null) return failure.fail("--stop_on_null_exec and --watch_write are not available with a debugger (set a breakpoint or a data watchpoint instead)", .{});
         if (session.stdout_taken) for (export_specs) |spec| {
             if (spec.target == .stdout) return failure.fail("exports cannot stream to stdout with --dap stdio: it carries the debugger's messages", .{});
         };
@@ -502,6 +509,24 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
 
     try out.print("\nrun:\n", .{});
     var cpu = emu.cpu.Cpu.init(&mem, entry);
+    var history_ring: ?emu.debug_history.History = null;
+    defer if (history_ring) |*ring| ring.deinit(arena);
+    const history_len = if (options.history != 0) options.history else if (options.stop_on_null_exec) null_exec_history else 0;
+    if (history_len != 0) {
+        history_ring = try emu.debug_history.History.init(arena, history_len);
+        cpu.enableHistory(&history_ring.?);
+    }
+    if (options.stop_on_null_exec) cpu.stopOnNullExec(true);
+    var write_watches: emu.debug_points.Watches = .{};
+    if (options.watch_write) |text| {
+        var specs = std.mem.splitScalar(u8, text, ',');
+        while (specs.next()) |spec| {
+            const watch = parseWatch(spec, elf) orelse return failure.fail("--watch_write {s}: expected <address | symbol>[+<words>]", .{spec});
+            try write_watches.items.append(arena, watch);
+        }
+        try mem.applyWatches(arena, &write_watches);
+        cpu.trackWriter();
+    }
     cpu.reset_controller = &periph.reset_controller;
     cpu.pie = &periph.pie;
     cpu.lpmcr = device.peripherals.lpmcr;
@@ -697,9 +722,14 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         } else {
             if (hook_table.failure) |hook_failure| try out.print("hook {s} failed: {t}\n", .{ hook_failure.hook, hook_failure.err });
             if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
-            if (mem.fetch(cpu.pc)) |words| {
-                try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
-            } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });
+            if (err == error.UnmappedAddress) {
+                try out.print("fault: {t} (access at 0x{x:0>6})\n", .{ err, mem.fault_address });
+            } else try out.print("fault: {t}\n", .{err});
+            try emu.debug_postmortem.write(out, &cpu, .{
+                .history_count = if (options.history != 0) options.history else 16,
+                .names = .{ .symbols = elf.symbols },
+                .heading = "stopped",
+            });
         }
         can_network.advanceAll(.{ .cycle = cpu.cycles, .ps = time.nowPs() });
         for (bus_logs.items) |log| log.finish() catch {};
@@ -723,6 +753,28 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
     try out.print(" ({t})\n", .{reason});
+    switch (reason) {
+        .null_execution => try emu.debug_postmortem.write(out, &cpu, .{
+            .history_count = if (options.history != 0) options.history else 16,
+            .names = .{ .symbols = elf.symbols },
+            .heading = "execution reached zeroed memory",
+        }),
+        .watch_write => {
+            const hit = mem.watch_hit.?;
+            try out.print("0x{x:0>6} written by the instruction at 0x{x:0>6}", .{ hit.addr, mem.watch_pc });
+            try (emu.debug_history.Names{ .symbols = elf.symbols }).write(out, mem.watch_pc);
+            try out.print(", value 0x{x:0>4}\n", .{mem.peek16(hit.addr) catch 0});
+            try emu.debug_postmortem.write(out, &cpu, .{
+                .history_count = if (options.history != 0) options.history else 16,
+                .names = .{ .symbols = elf.symbols },
+                .heading = "stopped after the write",
+            });
+        },
+        else => if (options.history != 0) if (cpu.history) |ring| {
+            try out.print("last {d} of {d} control transfers (oldest first):\n", .{ @min(options.history, ring.len()), ring.pushed });
+            try ring.write(out, options.history, .{ .symbols = elf.symbols });
+        },
+    }
     if (options.stats) {
         const wall_s = @as(f64, @floatFromInt(@max(wall_ns, 1))) / 1e9;
         const emulated_s = @as(f64, @floatFromInt(time.nowPs())) / 1e12;
@@ -1003,6 +1055,11 @@ const Run = struct {
             if (self.taps) |taps| taps.flush();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
+            if (event == .debug_halt) break switch (self.mem.debug_halt) {
+                .null_exec => .null_execution,
+                .watchpoint => .watch_write,
+                else => .interrupted,
+            };
             if (limits.stop_at) |target| if (cpu.pc == target) break .stop_address;
         };
         if (self.bus.firstError()) |err| return err;
@@ -1199,6 +1256,22 @@ fn imagePaths(arena: std.mem.Allocator, program: []const u8, argv: []const [:0]c
         i += 1;
     }
     return paths.items;
+}
+
+/// Entries kept by `--stop_on_null_exec` unless `--history` sets more.
+const null_exec_history: u32 = 64;
+
+/// `--watch_write` item: `<address | symbol>[+<words>]`.
+fn parseWatch(spec: []const u8, elf: emu.elf.Elf) ?emu.debug_points.Watch {
+    var parts = std.mem.splitScalar(u8, spec, '+');
+    const place = parts.next() orelse return null;
+    const start: u32 = std.fmt.parseInt(u32, place, 0) catch blk: {
+        const symbol = elf.findSymbol(place) orelse return null;
+        break :blk symbol.value;
+    };
+    const len: u23 = if (parts.next()) |text| std.fmt.parseInt(u23, text, 0) catch return null else 1;
+    if (len == 0 or start > std.math.maxInt(emu.memory.Address)) return null;
+    return .{ .start = @intCast(start), .len = len, .access = .write };
 }
 
 fn regionName(mem: *const emu.memory.Memory, addr: u32) []const u8 {

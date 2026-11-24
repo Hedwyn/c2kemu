@@ -58,6 +58,7 @@ const hooks_mod = @import("hooks.zig");
 const pie_mod = @import("pie.zig");
 const trace = @import("trace.zig");
 const points = @import("debugger/points.zig");
+const history_mod = @import("debugger/history.zig");
 
 const Memory = memory.Memory;
 const Address = memory.Address;
@@ -336,6 +337,11 @@ pub const Cpu = struct {
     hooks: ?*hooks_mod.Table = null,
     /// Debugger breakpoints, see `setBreakpoints`.
     breakpoints: ?*const points.Breakpoints = null,
+    /// Stop before executing a zero word (an ITRAP0 no program means to run:
+    /// execution fell into cleared memory), see `Halt.null_exec`.
+    null_exec: bool = false,
+    /// Control-flow history, see `enableHistory`.
+    history: ?*history_mod.History = null,
     /// Breakpoint address decoded as the instruction it stands in for, while
     /// `stepBypassing` executes it.
     bypass_pc: ?Address = null,
@@ -465,6 +471,8 @@ pub const Cpu = struct {
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
             .breakpoints = self.breakpoints,
+            .history = self.history,
+            .null_exec = self.null_exec,
             .pie = self.pie,
             .lpmcr = self.lpmcr,
             .extensions = self.extensions,
@@ -542,6 +550,29 @@ pub const Cpu = struct {
         self.breakpoints = set;
         self.decode_cache = @splat(.{});
         self.flushBlocks();
+    }
+
+    /// Records taken branches, calls, returns and interrupt entries in `ring`
+    /// (null: stops recording). Blocks built before are dropped: the recording
+    /// ones are chosen when a block is built, so that a run without history
+    /// pays nothing for it.
+    pub fn enableHistory(self: *Cpu, ring: ?*history_mod.History) void {
+        self.history = ring;
+        self.decode_cache = @splat(.{});
+        self.flushBlocks();
+    }
+
+    /// Stops before executing a zero word, or stops doing so.
+    pub fn stopOnNullExec(self: *Cpu, enabled: bool) void {
+        self.null_exec = enabled;
+        self.decode_cache = @splat(.{});
+        self.flushBlocks();
+    }
+
+    /// Lets watch hits name the instruction that caused them
+    /// (`Memory.watch_pc`). The CPU must not move afterwards.
+    pub fn trackWriter(self: *Cpu) void {
+        self.mem.executing_pc = &self.pc;
     }
 
     /// `step`, executing the instruction at PC even if a breakpoint is set
@@ -1061,10 +1092,11 @@ pub const Cpu = struct {
         // applied at the end of this one.
         self.attention = true;
         self.cycle_limit = std.math.maxInt(u64);
-        return self.stepInline();
+        return if (self.history != null) self.stepInline(true) else self.stepInline(false);
     }
 
-    inline fn stepInline(self: *Cpu) Error!Event {
+    /// `record`: taken control transfers go to the history.
+    inline fn stepInline(self: *Cpu, comptime record: bool) Error!Event {
         const pc = self.pc;
         const entry = &self.decode_cache[pc % decode_cache_len];
         if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) try self.decode(entry, pc);
@@ -1072,7 +1104,19 @@ pub const Cpu = struct {
         const instr = &entry.instr;
 
         if (self.rptc != null) return self.stepRepeated(instr);
-        return self.finish(try self.execute(instr), 0);
+        const outcome = try self.execute(instr);
+        if (record) self.recordTransfer(pc, instr, outcome.pc);
+        return self.finish(outcome, 0);
+    }
+
+    /// Pushes the transfer `instr` at `pc` made to `target` to the history,
+    /// when it is a taken one.
+    noinline fn recordTransfer(self: *Cpu, pc: Address, instr: *const Instruction, target: Address) void {
+        if (target == pc +% instr.size) return;
+        const kind: history_mod.Kind = switch (instr.op) {
+            inline else => |opcode| historyKind(opcode) orelse return,
+        };
+        self.history.?.push(.{ .cycle = self.cycles, .source = pc, .target = target, .kind = kind });
     }
 
     /// Executes `instr` after RPT: all repetitions in this step.
@@ -1138,6 +1182,7 @@ pub const Cpu = struct {
     fn decodeAt(self: *Cpu, pc: Address) Error!Instruction {
         const words = try self.mem.fetch(pc);
         if (self.breakpoints) |set| if (pc != self.bypass_pc and set.contains(pc)) return .{ .op = .breakpoint };
+        if (self.null_exec and words & 0xFFFF == 0 and pc != self.bypass_pc) return .{ .op = .breakpoint };
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
         const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return .{ .op = .itrap0 };
@@ -1463,6 +1508,7 @@ pub const Cpu = struct {
             bus.publish(self.int_depth_signal, self.int_depth);
         }
         self.int_vector = vector;
+        if (self.history) |ring| ring.push(.{ .cycle = self.cycles, .source = return_pc, .target = isr, .kind = .interrupt });
         return isr;
     }
 
@@ -1558,10 +1604,14 @@ pub const Cpu = struct {
     /// between instructions). Returns the event that stopped execution early, or
     /// `.none`.
     pub fn runUntil(self: *Cpu, target: Address, max_cycles: u64) Error!Event {
+        return if (self.history != null) self.runUntilLoop(target, max_cycles, true) else self.runUntilLoop(target, max_cycles, false);
+    }
+
+    inline fn runUntilLoop(self: *Cpu, target: Address, max_cycles: u64, comptime record: bool) Error!Event {
         self.attention = true;
         self.cycle_limit = max_cycles;
         while (self.pc != target and self.cycles < max_cycles) {
-            const event = try @call(.always_inline, stepInline, .{self});
+            const event = try @call(.always_inline, stepInline, .{ self, record });
             if (event != .none) return event;
         }
         return .none;
@@ -1575,6 +1625,17 @@ pub const Cpu = struct {
     /// (seen on `mcan_echo` after a change in the trace bus, a path the bench
     /// never executes).
     pub fn run(self: *Cpu, max_cycles: u64) align(64) Error!Event {
+        if (self.history != null) return self.runRecording(max_cycles);
+        return self.runLoop(max_cycles, false);
+    }
+
+    /// `run` with the history on, kept out of line so that `run` stays the
+    /// loop it was.
+    noinline fn runRecording(self: *Cpu, max_cycles: u64) Error!Event {
+        return self.runLoop(max_cycles, true);
+    }
+
+    inline fn runLoop(self: *Cpu, max_cycles: u64, comptime record: bool) Error!Event {
         self.attention = true;
         self.cycle_limit = max_cycles;
         while (self.cycles < max_cycles) {
@@ -1589,7 +1650,7 @@ pub const Cpu = struct {
                     continue;
                 }
             }
-            const event = try @call(.always_inline, stepInline, .{self});
+            const event = try @call(.always_inline, stepInline, .{ self, record });
             if (event != .none) return event;
         }
         return .none;
@@ -1627,7 +1688,7 @@ pub const Cpu = struct {
     /// Handler running `opcode` in a block. Cycles accumulate in `now` (held in a
     /// register from one handler to the next); the block ends after a branch or
     /// when `Memory.exit_at` is reached.
-    fn handlerOf(comptime opcode: Op, comptime kind: BlockKind, comptime class: LocClass) Handler {
+    fn handlerOf(comptime opcode: Op, comptime kind: BlockKind, comptime class: LocClass, comptime record: bool) Handler {
         return &struct {
             fn run(cpu: *Cpu, ops: [*]const BlockOp, now: u64) BlockExit {
                 const op = &ops[0];
@@ -1641,6 +1702,14 @@ pub const Cpu = struct {
                 else
                     cpu.executeAs(opcode, class, &op.instr)) catch |err| return cpu.blockFailed(op, now, err);
                 const end = now + outcome.cycles;
+                if (comptime record) {
+                    if (outcome.pc != op.pc +% op.instr.size) cpu.history.?.push(.{
+                        .cycle = now +% cpu.clock_delta,
+                        .source = op.pc,
+                        .target = outcome.pc,
+                        .kind = comptime historyKind(opcode).?,
+                    });
+                }
                 if (comptime kind != .repeat_prefix and endsBlock(opcode)) {
                     if (comptime !chains(opcode)) return cpu.blockEnd(outcome.pc, end, op.index + 1, outcome.event);
                     // Straight on to the block at the target, when it is decoded.
@@ -1666,15 +1735,45 @@ pub const Cpu = struct {
             for (classes) |class| {
                 // Operations without a specialised body share the generic one.
                 const used: LocClass = if (hasLoc(tag)) class else .any;
-                table[@intFromEnum(BlockKind.plain)][@intFromEnum(class)][@intFromEnum(tag)] = handlerOf(tag, .plain, used);
+                table[@intFromEnum(BlockKind.plain)][@intFromEnum(class)][@intFromEnum(tag)] = handlerOf(tag, .plain, used, false);
                 table[@intFromEnum(BlockKind.repeat_prefix)][@intFromEnum(class)][@intFromEnum(tag)] =
-                    if (tag == .rpt_imm8 or tag == .rpt_loc16) handlerOf(tag, .repeat_prefix, used) else endHandler;
+                    if (tag == .rpt_imm8 or tag == .rpt_loc16) handlerOf(tag, .repeat_prefix, used, false) else endHandler;
                 table[@intFromEnum(BlockKind.repeated)][@intFromEnum(class)][@intFromEnum(tag)] =
-                    if (tag.repeatable()) handlerOf(tag, .repeated, used) else endHandler;
+                    if (tag.repeatable()) handlerOf(tag, .repeated, used, false) else endHandler;
             }
         }
         break :blk table;
     };
+
+    /// Handlers of the control-transfer operations that push to the history,
+    /// by addressing-mode class. The others have none and use `handler_table`.
+    const history_table = blk: {
+        @setEvalBranchQuota(1_000_000);
+        const tags = std.meta.tags(Op);
+        const classes = std.meta.tags(LocClass);
+        var table: [classes.len][tags.len]?Handler = undefined;
+        for (tags) |tag| {
+            for (classes) |class| {
+                const used: LocClass = if (hasLoc(tag)) class else .any;
+                table[@intFromEnum(class)][@intFromEnum(tag)] =
+                    if (historyKind(tag) != null) handlerOf(tag, .plain, used, true) else null;
+            }
+        }
+        break :blk table;
+    };
+
+    /// What the control transfer `opcode` is in the history, null when it is
+    /// not recorded there (interrupt entries are, from `enterInterrupt`).
+    fn historyKind(comptime opcode: Op) ?history_mod.Kind {
+        return switch (opcode) {
+            .lb_imm22, .lb_xar7, .b_cond, .bf_cond, .sb_cond, .banz, .sbf_cond, .bar, .xb_al, .xb_pma_arpn,
+            .xb_pma_cond, .xbanz, .xbanz_arpn => .branch,
+            .lcr_imm22, .lcr_xarn, .lc_imm22, .lc_xar7, .ffc_imm22, .xcall_al, .xcall_pma_arpn, .xcall_pma_cond => .call,
+            .lretr, .lret, .lrete, .xretc_cond => .ret,
+            .iret => .interrupt_return,
+            else => null,
+        };
+    }
 
     /// Handler of the op closing a block that stops short of a branch.
     fn endHandler(cpu: *Cpu, ops: [*]const BlockOp, now: u64) BlockExit {
@@ -1751,7 +1850,10 @@ pub const Cpu = struct {
             // Only the generation of the first page is tracked.
             if (instr.size == 2 and (at +% 1) % memory.page_words == 0) break;
             const kind: BlockKind = if (after_prefix) .repeated else if (self.repeatFollows(at, instr)) .repeat_prefix else .plain;
-            ops[len] = .{ .handler = handler_table[@intFromEnum(kind)][@intFromEnum(LocClass.of(instr.loc))][@intFromEnum(instr.op)], .pc = at, .index = len, .instr = instr };
+            const class = @intFromEnum(LocClass.of(instr.loc));
+            const handler = (if (self.history != null and kind == .plain) history_table[class][@intFromEnum(instr.op)] else null) orelse
+                handler_table[@intFromEnum(kind)][class][@intFromEnum(instr.op)];
+            ops[len] = .{ .handler = handler, .pc = at, .index = len, .instr = instr };
             len += 1;
             after_prefix = kind == .repeat_prefix;
             ended = kind == .plain and switch (instr.op) {
@@ -1812,7 +1914,8 @@ pub const Cpu = struct {
     fn debugBreak(self: *Cpu) Outcome {
         @branchHint(.cold);
         self.instructions -%= 1;
-        self.mem.debug_halt = .breakpoint;
+        const user = if (self.breakpoints) |set| set.contains(self.pc) else false;
+        self.mem.debug_halt = if (user) .breakpoint else .null_exec;
         self.attention = true;
         return .{ .pc = self.pc, .cycles = 0 };
     }

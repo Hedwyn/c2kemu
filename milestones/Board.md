@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] [[M15.3 Application start state]]: out of scope for now (user responsibility), demo implementation on branch `feat/start-state` #M15
 - [ ] CAN on the emulated time base, follow-ups of [[M14.7 Scripted CAN traffic]]: FD data bit rate (`data_bit_rate`) in `[[can]]`, `fault` for CAN participants (`Bus.Fault`: absent, no_ack, tx_error), host bridge (`--can`) following the board bit rate, an example firmware reacting to the mode and setpoint frames visibly (a pin or the PWM, instead of the `dcan_echo` echo), an example CAN node plugin in Zig and C (only unit tests so far), run `examples/lockstep/master.py` against the version 2 protocol (updated, not run) #M14
 - [ ] control_loop: when the duty crosses 1/3 the falling compare match of ePWM3 coincides with the sync pulse from ePWM1 and is skipped (one 46.6 us pulse at 24.19 ms with `board_plant.toml`, phase currents unbalanced afterwards); check on hardware or against the TRM that a sync reload skips a match at the same instant, and whether the firmware phase setup should avoid it #M11
 - [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
@@ -92,8 +93,6 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
-- [ ] [[M15.4 Fault post-mortem]] #M15
-- [ ] [[M15.3 Application start state]] #M15
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: closed loop with `BuckPlant.fmu` (FMPy, `tools/fmu_closed_loop.py`) settles at 6.3 A / 6.35 V into 1 ohm, whereas the plugin plant and the Python master (`examples/lockstep/master.py`) regulate 8 A; independent of the step (0.5 to 40 us). Find the cause (Modelica diode/switch model, exchange order in the script, sense seen by the device) #M14
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
@@ -134,6 +133,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.4 Fault post-mortem]] #M15
 - [x] [[M15.1 I2C repeat mode conformance]] #M15
 - [x] [[M14.7 Scripted CAN traffic]] #M14
 - [x] [[M14.3 Lockstep run mode]] #M14

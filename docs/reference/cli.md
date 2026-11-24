@@ -20,6 +20,9 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | `--max_cycles` | integer | none | stops after this many CPU cycles; `0` for no limit |
 | `--max_time` | duration | none | stops after this much emulated time |
 | `--stop_at` | symbol | none | stops when execution reaches the symbol |
+| `--stop_on_null_exec` | flag | off | stops before the CPU executes a zero word (call through a null pointer, return to address 0) and reports the jump that got there; keeps 64 control transfers unless `--history` asks for more. Not combined with `--dap` |
+| `--watch_write` | `<address \| symbol>[+<words>]`, comma-separated | none | stops after an instruction writes one of the words and names the writer. Not combined with `--dap` |
+| `--history` | integer | 0 (off) | keeps the last N taken branches, calls, returns and interrupt entries (rounded up to a power of two); printed at the end of the run and in fault reports, served to debuggers by `c2k/controlFlowHistory` |
 
 ## Images and boot
 
@@ -150,7 +153,9 @@ stopped at 0x0001b1 after 400000003 cycles, 2.000608255002 s (cycle_budget)
 | `time_limit` | `--max_time` reached |
 | `--stop_at` symbol | execution reached the symbol |
 | `ESTOP0` | firmware executed `ESTOP0` or `ESTOP1` |
-| emulation error | unsupported instruction or access; PC and opcode are printed |
+| `null_execution` | `--stop_on_null_exec`: the CPU is about to execute a zero word |
+| `watch_write` | `--watch_write`: a watched word was written |
+| emulation error | unsupported instruction or access; a fault report is printed (see [Debug a stopped run](../how-to/post-mortem.md)) |
 | Ctrl-C | interrupted by the user |
 
 After the run, when relevant: number of device resets, ignored writes to

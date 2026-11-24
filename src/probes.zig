@@ -36,6 +36,10 @@ pub const StopReason = enum(u4) {
     master_disconnect = 7,
     /// Lockstep: no grant from the master within the timeout.
     grant_timeout = 8,
+    /// Execution reached zeroed memory (`--stop_on_null_exec`).
+    null_execution = 9,
+    /// A watched range was written (`--watch_write`).
+    watch_write = 10,
 };
 
 pub const RunState = struct {

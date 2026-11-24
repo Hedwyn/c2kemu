@@ -4374,3 +4374,107 @@ test "IDLE in STANDBY or HALT mode is not supported" {
     try b.wr(data, 0);
     try stepTo(b, 0x8000, 5);
 }
+
+const history_mod = @import("debugger/history.zig");
+
+/// Runs the bench until it fails, through `run` (blocks) or `step`.
+fn runToFault(b: *Bench, blocks: bool) anyerror {
+    for (0..1000) |_| {
+        const event = if (blocks) b.cpu.run(b.cpu.cycles + 1) else b.cpu.step();
+        _ = event catch |err| return err;
+    }
+    return error.NoFault;
+}
+
+fn expectTransfer(ring: *const history_mod.History, index: usize, kind: history_mod.Kind, source: Address, target: Address) !void {
+    const entry = ring.at(index);
+    try t.expectEqual(kind, entry.kind);
+    try t.expectEqual(source, entry.source);
+    try t.expectEqual(target, entry.target);
+}
+
+test "history: a return to a zeroed address reports the returning instruction and the calls" {
+    for ([_]bool{ true, false }) |blocks| {
+        // 0x8000: LCR 0x8100 ; 0x8100: LCR 0x8200, LRETR ; 0x8200: LRETR
+        var b = try Bench.init(&.{ 0x7640, 0x8100 });
+        defer b.deinit();
+        for ([_]u16{ 0x7640, 0x8200, 0x0006 }, 0..) |word, k| try b.wr(@intCast(0x8100 + k), word);
+        try b.wr(0x8200, 0x0006);
+        var ring = try history_mod.History.init(t.allocator, 8);
+        defer ring.deinit(t.allocator);
+        b.cpu.enableHistory(&ring);
+        // The callee's return address is lost.
+        try t.expectEqual(.none, try b.cpu.runUntil(0x8200, 1000));
+        b.cpu.rpc = 0;
+        try t.expectEqual(error.IllegalInstruction, runToFault(b, blocks));
+        try t.expectEqual(0, b.cpu.pc);
+        try t.expectEqual(@as(usize, 3), ring.len());
+        try expectTransfer(&ring, 0, .call, 0x8000, 0x8100);
+        try expectTransfer(&ring, 1, .call, 0x8100, 0x8200);
+        try expectTransfer(&ring, 2, .ret, 0x8200, 0);
+    }
+}
+
+test "history: a call through a null pointer reports the call site" {
+    for ([_]bool{ true, false }) |blocks| {
+        var b = try Bench.init(&.{0x3E67});
+        defer b.deinit();
+        var ring = try history_mod.History.init(t.allocator, 8);
+        defer ring.deinit(t.allocator);
+        b.cpu.enableHistory(&ring);
+        b.cpu.xar[7] = 0;
+        try t.expectEqual(error.IllegalInstruction, runToFault(b, blocks));
+        try t.expectEqual(0, b.cpu.pc);
+        try expectTransfer(&ring, ring.len() - 1, .call, 0x8000, 0);
+    }
+}
+
+test "history: taken branches only, interrupt entries included" {
+    // B 241,UNC ; at 0x80F1: B 0x10,EQ (not taken), then NOP.
+    var b = try Bench.init(&.{ 0xFFEF, 0x00F1 });
+    defer b.deinit();
+    try b.wr(0x80F1, 0xFFE1);
+    try b.wr(0x80F2, 0x0010);
+    var ring = try history_mod.History.init(t.allocator, 8);
+    defer ring.deinit(t.allocator);
+    b.cpu.enableHistory(&ring);
+    try b.exec(7, null);
+    try b.exec(4, 2);
+    try t.expectEqual(@as(usize, 1), ring.len());
+    try expectTransfer(&ring, 0, .branch, 0x8000, 0x80F1);
+}
+
+test "null exec: stops before a zero word, at the jump that got there" {
+    for ([_]bool{ true, false }) |blocks| {
+        var b = try Bench.init(&.{0x3E67});
+        defer b.deinit();
+        var ring = try history_mod.History.init(t.allocator, 8);
+        defer ring.deinit(t.allocator);
+        b.cpu.enableHistory(&ring);
+        b.cpu.stopOnNullExec(true);
+        // Zeroed RAM.
+        b.cpu.xar[7] = data;
+        const err = runToFault(b, blocks);
+        try t.expectEqual(error.NoFault, err);
+        try t.expectEqual(points_mod.Halt.null_exec, b.mem.debug_halt);
+        try t.expectEqual(data, b.cpu.pc);
+        try expectTransfer(&ring, ring.len() - 1, .call, 0x8000, data);
+    }
+}
+
+test "write watch: names the instruction that wrote" {
+    // MOVW DP,#0x240 (0x9000); MOV @0,#5; MOV AL,@0; ESTOP0.
+    var b = try Bench.init(&.{ 0x761F, 0x0240, 0x2800, 0x0005, 0x9200, 0x7625 });
+    defer b.deinit();
+    var watches: points_mod.Watches = .{};
+    defer watches.deinit(t.allocator);
+    try watches.items.append(t.allocator, .{ .start = data, .len = 1, .access = .write });
+    try b.mem.applyWatches(t.allocator, &watches);
+    b.cpu.trackWriter();
+    try t.expectEqual(cpu_mod.Event.debug_halt, try b.cpu.run(1000));
+    try t.expectEqual(points_mod.Halt.watchpoint, b.mem.debug_halt);
+    try t.expectEqual(0x8002, b.mem.watch_pc);
+    try t.expectEqual(0x8004, b.cpu.pc);
+}
+
+const points_mod = @import("debugger/points.zig");
