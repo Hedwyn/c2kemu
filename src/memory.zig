@@ -357,6 +357,8 @@ pub const Memory = struct {
     exit_at: u64 = 0,
     /// CPU writes to flash, OTP or ROM, ignored.
     ignored_writes: u32 = 0,
+    /// Address of the last access to unmapped memory.
+    fault_address: Address = 0,
     /// Bus ignored writes are reported on, and their signals.
     trace: ?*trace.Bus = null,
     ignored_writes_signal: trace.SignalId = 0,
@@ -370,6 +372,11 @@ pub const Memory = struct {
     debug_halt: points.Halt = .none,
     /// The access that set `debug_halt` to `.watchpoint`.
     watch_hit: ?points.Hit = null,
+    /// Where the PC of the executing instruction is kept (`Cpu.trackWriter`),
+    /// so that a watch hit can name the instruction that caused it.
+    executing_pc: ?*const Address = null,
+    /// PC of the instruction that caused `watch_hit`, when `executing_pc` is set.
+    watch_pc: Address = 0,
     /// Exceptions the CPU stops on for the debugger (`Cpu.finishSlow`).
     catch_exceptions: points.Exceptions = .empty,
     /// The exception that set `debug_halt` to `.exception`.
@@ -478,6 +485,7 @@ pub const Memory = struct {
         if (self.debug_halt != .none) return;
         self.debug_halt = .watchpoint;
         self.watch_hit = .{ .index = index, .addr = addr, .access = access };
+        if (self.executing_pc) |pc| self.watch_pc = pc.*;
         // The running block ends after this instruction, and `Cpu.finishSlow`
         // runs.
         self.exit_at = 0;
@@ -1081,14 +1089,21 @@ pub const Memory = struct {
         return null;
     }
 
-    fn check(self: *const Memory, addr: Address) Error!void {
-        if (self.page_region[addr / page_words] == no_region) return error.UnmappedAddress;
+    fn check(self: *Memory, addr: Address) Error!void {
+        if (self.page_region[addr / page_words] == no_region) return self.unmapped(addr);
+    }
+
+    /// Records the address of the access that failed, for the fault report.
+    fn unmapped(self: *Memory, addr: Address) error{UnmappedAddress} {
+        @branchHint(.cold);
+        self.fault_address = addr;
+        return error.UnmappedAddress;
     }
 
     /// Like `check`, for CPU writes: false when the write must be ignored.
     fn checkWrite(self: *Memory, addr: Address) Error!bool {
         const index = self.page_region[addr / page_words];
-        if (index == no_region) return error.UnmappedAddress;
+        if (index == no_region) return self.unmapped(addr);
         if (self.regions[index].kind.cpuWritable()) return true;
         self.ignored_writes +%= 1;
         if (self.trace) |bus| {

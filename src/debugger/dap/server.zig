@@ -286,6 +286,7 @@ pub const Server = struct {
             .readMemory => self.readMemory(request),
             .writeMemory => self.writeMemory(request),
             .disassemble => self.disassemble(request),
+            .@"c2k/controlFlowHistory" => self.controlFlowHistory(request),
             .stackTrace => self.stackTrace(request),
             .scopes => self.scopes(request),
             .variables => self.variables(request),
@@ -320,6 +321,8 @@ pub const Server = struct {
         readMemory,
         writeMemory,
         disassemble,
+        /// Custom request: the control-flow history (`--history`).
+        @"c2k/controlFlowHistory",
         stackTrace,
         scopes,
         variables,
@@ -1146,6 +1149,59 @@ pub const Server = struct {
     /// Largest `disassemble` answer.
     const max_instructions = 4096;
 
+    /// Custom request `c2k/controlFlowHistory` (`count` newest entries, all
+    /// by default): the taken branches, calls, returns and interrupt entries
+    /// kept by `--history`, oldest first, empty when it is off. Each entry
+    /// holds `cycle`, `kind` (branch, call, return, interrupt, iret),
+    /// `source` and `target` as `0x......` text, and the function names of
+    /// both when known.
+    fn controlFlowHistory(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { count: u32 = std.math.maxInt(u32) };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const Entry = struct { cycle: u64, kind: []const u8, source: []const u8, target: []const u8, sourceName: ?[]const u8 = null, targetName: ?[]const u8 = null };
+        const Job = struct {
+            arena: std.mem.Allocator,
+            program: *const Program,
+            count: u32,
+            entries: ?[]const Entry = null,
+
+            fn name(job: *@This(), address: u22) ?[]const u8 {
+                var text: std.Io.Writer.Allocating = .init(job.arena);
+                const found = job.program.writeName(&text.writer, address) catch return null;
+                return if (found) text.written() else null;
+            }
+
+            fn run(job: *@This(), control: *Control) void {
+                const ring = control.cpu.history orelse {
+                    job.entries = &.{};
+                    return;
+                };
+                const shown = @min(job.count, ring.len());
+                const entries = job.arena.alloc(Entry, shown) catch return;
+                for (entries, ring.len() - shown..) |*slot, index| {
+                    const entry = ring.at(index);
+                    slot.* = .{
+                        .cycle = entry.cycle,
+                        .kind = entry.kind.label(),
+                        .source = std.fmt.allocPrint(job.arena, "0x{x:0>6}", .{entry.source}) catch return,
+                        .target = std.fmt.allocPrint(job.arena, "0x{x:0>6}", .{entry.target}) catch return,
+                        .sourceName = job.name(entry.source),
+                        .targetName = job.name(entry.target),
+                    };
+                }
+                job.entries = entries;
+            }
+        };
+        var job: Job = .{ .arena = arena, .program = target.program, .count = arguments.count };
+        target.inspect(&job);
+        self.respond(request, .{ .entries = job.entries orelse return self.fail(request, "out of memory") });
+    }
+
     fn stackTrace(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
         defer self.release();
@@ -1640,9 +1696,9 @@ fn testEmulation(server: *Server) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const max_cycles, const program_name, const elf_bytes = while (true) {
+    const max_cycles, const program_name, const elf_bytes, const history_len = while (true) {
         const start = server.waitStart() orelse return;
-        const Arguments = struct { program: []const u8, max_cycles: u64 };
+        const Arguments = struct { program: []const u8, max_cycles: u64, history: u32 = 0 };
         const arguments = start.request.parseArguments(Arguments, arena) catch {
             server.startFailed("invalid arguments");
             continue;
@@ -1653,7 +1709,7 @@ fn testEmulation(server: *Server) !void {
             server.startFailed(std.fmt.allocPrint(arena, "{s}: no such file", .{arguments.program}) catch "no such file");
             continue;
         };
-        break .{ arguments.max_cycles, found.name, found.elf };
+        break .{ arguments.max_cycles, found.name, found.elf, arguments.history };
     };
     var image = try loader.Image.parse(arena, program_name, elf_bytes, null);
     var mem = try memory.Memory.init(arena, test_device.regions);
@@ -1661,6 +1717,8 @@ fn testEmulation(server: *Server) !void {
     try periph.attach(&mem, arena, &test_device.peripherals);
     try image.load(&mem);
     var cpu = cpu_mod.Cpu.init(&mem, try image.entryPoint(.auto, test_device.flash_entry));
+    var history = try @import("../history.zig").History.init(arena, @max(history_len, 2));
+    if (history_len != 0) cpu.enableHistory(&history);
     var control: Control = .init(arena, testing.io, &cpu);
     try control.attach();
     var output_buffer: [64]u8 = undefined;
@@ -1788,6 +1846,37 @@ fn successBody(client: *Client, seq: u32) !json.ObjectMap {
     }
     if (message.get("body")) |body| return body.object;
     return try .init(client.arena.allocator(), &.{}, &.{});
+}
+
+test "scripted client: control-flow history shows the call to main" {
+    var session: Session = undefined;
+    session.emulation_result = {};
+    const port = try session.start();
+    var client: Client = undefined;
+    try client.connect(port);
+    defer client.deinit();
+
+    _ = try successBody(&client, try client.request("initialize", .{ .adapterID = "c2kemu" }));
+    _ = try successBody(&client, try client.request("launch", .{ .program = "led_blink.out", .max_cycles = 100_000_000, .history = 64 }));
+    _ = try client.event("initialized");
+    _ = try successBody(&client, try client.request("setInstructionBreakpoints", .{
+        .breakpoints = .{.{ .instructionReference = "main" }},
+    }));
+    _ = try successBody(&client, try client.request("configurationDone", null));
+    _ = try client.event("stopped");
+
+    const body = try successBody(&client, try client.request("c2k/controlFlowHistory", .{ .count = 4 }));
+    const entries = body.get("entries").?.array.items;
+    try testing.expect(entries.len != 0 and entries.len <= 4);
+    const last = entries[entries.len - 1].object;
+    try testing.expectEqualStrings("call", last.get("kind").?.string);
+    try testing.expectEqualStrings("main", last.get("targetName").?.string);
+
+    const disconnect_seq = try client.request("disconnect", .{ .terminateDebuggee = true });
+    _ = try client.event("exited");
+    _ = try client.event("terminated");
+    try testing.expect((try client.response(disconnect_seq)).get("success").?.bool);
+    try session.finish();
 }
 
 test "scripted client: instruction breakpoint, registers, memory, disassembly, step, data breakpoint" {

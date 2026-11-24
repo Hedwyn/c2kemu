@@ -55,6 +55,8 @@ Default selection: `gpio.*,marker.*`.
 | 6 | Ctrl-C |
 | 7 | the lockstep master left (closed the connection or sent `bye`) |
 | 8 | lockstep grant timeout (`--lockstep_timeout`) |
+| 9 | `--stop_on_null_exec` |
+| 10 | `--watch_write` |
 
 ## Selection patterns
 

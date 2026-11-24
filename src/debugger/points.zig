@@ -28,6 +28,9 @@ pub const Halt = enum(u8) {
     watchpoint,
     /// A caught exception (`Cpu.caught`).
     exception,
+    /// The CPU is about to execute a zero word (`Cpu.null_exec`): PC points
+    /// to it.
+    null_exec,
 };
 
 /// Device events the debugger may stop on instead of letting the program

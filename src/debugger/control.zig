@@ -302,6 +302,8 @@ pub const Control = struct {
                 cpu.mem.watch_hit = null;
                 return .{ .watchpoint = hit };
             },
+            // Only set when the CLI asks for it, which a debugger does not.
+            .null_exec => return .pause,
             .exception => {
                 self.clearTemporary();
                 const exception = cpu.mem.caught.?;
