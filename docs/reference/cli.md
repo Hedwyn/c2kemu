@@ -110,7 +110,7 @@ covers the whole object.
 | Option | Value | Default | Description |
 |---|---|---|---|
 | `--log_pins` | flag | off | prints GPIO pin changes as they happen |
-| `--log_bus` | globs | none | prints the transactions of the board buses, e.g. `i2c.*` |
+| `--log_bus` | globs | none | prints the transactions of the board buses, e.g. `i2c.*`, and the frames of the CAN buses in use, e.g. `can.*` (candump format) |
 | `--stats` | flag | off | prints executed instructions and emulation speed at the end |
 | `--export` | `<kind>:<file\|->` | none | exports traced signals; repeatable. Kinds: `vcd` |
 | `--vcd` | file | none | short for `--export vcd:<file>` |

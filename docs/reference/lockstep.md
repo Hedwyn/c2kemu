@@ -71,8 +71,9 @@ the master in an `end` frame when the connection is still there.
 
 **Determinism.** Nothing depends on the host clock, so a lockstep run is
 repeatable. What does is rejected: `--can` (host CAN interfaces) is an error at
-startup; the pacing options are not available. Scripted CAN traffic in the
-board file is allowed. The grant timeout only decides when a silent master ends
+startup; the pacing options are not available. CAN traffic on the emulated time
+base is allowed: scripted nodes (`[[can]]` in the board file) and CAN plugins
+give the same bus traffic and VCD in a lockstep run as in a plain one. The grant timeout only decides when a silent master ends
 the run, never what the device does.
 
 **Cost of outputs.** A signal listed in `outputs` is an observable event: the
@@ -108,10 +109,10 @@ malformed: the emulator answers with an `error` frame, ends the run and exits
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
-| 1 | `hello` | master → emulator | `u16` version (1) |
-| 2 | `bindings` | emulator → master | `u16` version, `u16` input count, per input (`u8` kind, name); `u16` output count, per output (`u8` kind, `u8` width, name) |
-| 3 | `advance` | master → emulator | `u64` `to_ps`, `u32` count, per change (27 bytes): `u16` input, `u8` flags (bit 0: slope given), `u64` stamp_ps, `i64` value, `i64` slope_uv_per_s |
-| 4 | `reached` | emulator → master | `u64` reached_ps, `u32` count, per event (18 bytes): `u16` output, `u64` ps, `u64` value |
+| 1 | `hello` | master → emulator | `u16` version (2) |
+| 2 | `bindings` | emulator → master | `u16` version, `u16` input count, per input (`u8` kind, name); `u16` output count, per output (`u8` kind, `u8` width, name); `u16` CAN bus count, per bus (name) |
+| 3 | `advance` | master → emulator | `u64` `to_ps`, `u32` count, per change (27 bytes): `u16` input, `u8` flags (bit 0: slope given), `u64` stamp_ps, `i64` value, `i64` slope_uv_per_s; `u32` CAN frame count, per frame (CAN frame record) |
+| 4 | `reached` | emulator → master | `u64` reached_ps, `u32` count, per event (18 bytes): `u16` output, `u64` ps, `u64` value; `u32` CAN frame count, per frame (CAN frame record) |
 | 5 | `end` | emulator → master | `u8` stop reason (`cpu.stop_reason`, [values](signals.md#cpustop_reason-values)), then as `reached` |
 | 6 | `error` | emulator → master | `u16` code, name (text); the connection closes |
 | 7 | `bye` | master → emulator | empty: ends the run |
@@ -128,6 +129,35 @@ stamp in the past, 6 stamps out of order, 7 bad value.
 
 The first `reached` answers the first `advance`; the emulator does not run
 before it.
+
+## CAN buses
+
+A CAN bus bound in the board file (`can` of [`[lockstep]`](board-file.md#lockstep))
+lets the master stand for the rest of the CAN network of a module. The emulator
+puts a node on the virtual bus of the module: it acknowledges the frames it
+receives, and sends the frames of the master. Buses are numbered in the order of
+the `bindings` list, by module name (`MCANA`, `CANA`).
+
+CAN frame record: `u16` bus, `u64` ps, `u32` identifier (29 bits at most), `u8`
+flags (bit 0 extended, 1 remote, 2 FD, 3 bit rate switch, 4 error state
+indicator), `u8` DLC, `u8` data length, the data bytes. The length follows from
+the DLC and the format (classic: min(DLC, 8), none for a remote frame; FD: 0 to
+64 by DLC), and must agree with it.
+
+* In `advance`, `ps` is the time stamp from which the frame is queued. It may
+  not precede the time reached (error 5), nor the previous frame of the same bus
+  (error 6). Frames of a bus are sent in order, each no earlier than its stamp;
+  a busy bus or a lost arbitration delays them, and a frame nobody acknowledges
+  is sent again. An unknown bus is error 4.
+* In `reached` and `end`, `ps` is the end of frame, when receivers get it, of
+  every frame other nodes sent on the bus up to the time reached: the device's
+  and its scripted nodes' (`[[can]]`), not the master's own. A frame ending past
+  the time reached comes with the next reply. Acknowledged frames only:
+  unacknowledged attempts are not reported.
+
+The run stays deterministic: the same grants and frames give the same bus
+traffic, whatever the grant sizes. A frame the device answers within a grant is
+reported by the reply of that grant when it ended before the time reached.
 
 ## Cost per grant
 

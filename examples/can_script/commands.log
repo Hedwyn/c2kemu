@@ -1,0 +1,4 @@
+# Commands of a host controller to the device (dcan_echo echoes ID 0x100..0x1FF as ID + 1).
+# Absolute emulated times, in seconds; the firmware accepts frames from about 6.7 ms.
+(0000000000.010000) can0 100#01
+(0000000000.012000) can0 110#00000FA0

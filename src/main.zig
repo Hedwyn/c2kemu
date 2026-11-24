@@ -240,7 +240,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     }
     const max_cycles: ?u64 = if (options.max_cycles) |count|
         (if (count == 0) null else count)
-    else null;
+    else
+        null;
     const vcd_signals = if (options.vcd_signals) |text| try emu.data_backends.parsePatterns(arena, text) else &default_vcd_signals;
     const mark_names = if (options.vcd_mark) |text| try emu.data_backends.parsePatterns(arena, text) else &.{};
 
@@ -254,7 +255,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (options.board) |path| {
         const source = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err|
             return failure.fail("board file {s}: {t}", .{ path, err });
-        const models: emu.board.models.Registry = .{ .native = emu.board.models.native, .plugins = plugins };
+        var board_files: BoardFiles = .{ .io = io };
+        const models: emu.board.models.Registry = .{ .native = emu.board.models.native, .plugins = plugins, .files = board_files.files() };
         board = emu.board.Board.load(arena, source, models, &diag) catch |err| switch (err) {
             error.InvalidInput => return failure.fail("board file {s}: {f}", .{ path, diag }),
             else => return err,
@@ -322,12 +324,31 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         }
         try out.flush();
     }
+    var can_network: emu.can_network.Network = .init(arena);
+    if (board) |b| {
+        for (b.can_nodes) |entry| {
+            const link = try can_network.link(&periph, entry.bus, .{ .bit_rate = b.canBitRate(entry.bus) });
+            _ = try link.bus.attach(arena, entry.node);
+            if (entry.log_path) |path| can_network.openLog(io, entry.scripted.?, path) catch |err|
+                return failure.fail("board file: can log {s}: {t}", .{ path, err });
+        }
+        // The master's CAN buses, in lockstep runs only.
+        if (lockstep_spec != null) for (b.lockstep.can) |port| {
+            const link = try can_network.link(&periph, port.name, .{ .bit_rate = b.canBitRate(port.name) });
+            try port.attach(&link.bus);
+        };
+        for (b.can_taps) |entry| {
+            const link = try can_network.link(&periph, entry.bus, .{ .bit_rate = b.canBitRate(entry.bus) });
+            try link.bus.attachTap(arena, entry.tap);
+        }
+    }
+    defer can_network.finishLogs(io) catch {};
     var bridges: std.ArrayList(*CanBridge) = .empty;
     defer for (bridges.items) |bridge| bridge.host.close();
     if (options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(io, out, arena, &periph, spec, options.real_time_mode != .fast, options.can_bit_rate) catch |err| switch (err) {
+            const bridge = openCanBridge(io, out, arena, &periph, &can_network, spec, options.real_time_mode != .fast, options.can_bit_rate) catch |err| switch (err) {
                 error.UnknownModule => {
                     const set = &device.peripherals;
                     if (set.mcan.len != 0 and set.dcan.len != 0) {
@@ -451,6 +472,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
 
     const LogTap = emu.vbus.i2c_taps.LogTap;
     var bus_logs: std.ArrayList(*LogTap) = .empty;
+    var can_logs: std.ArrayList(*emu.vbus.can_taps.LogTap) = .empty;
     if (options.log_bus) |text| {
         const patterns = try emu.data_backends.parsePatterns(arena, text);
         if (board) |b| for (b.i2c_buses) |*bus| {
@@ -463,7 +485,17 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             try b.attachI2cTap(bus.name, .of(LogTap, log));
             try bus_logs.append(arena, log);
         };
-        if (bus_logs.items.len == 0) {
+        for (can_network.links.items) |link| {
+            const selected = for (patterns) |pattern| {
+                if (emu.trace.matches(pattern, .{ .scope = "can", .name = link.module.name })) break true;
+            } else false;
+            if (!selected) continue;
+            const log = try arena.create(emu.vbus.can_taps.LogTap);
+            log.* = .init(run_out, link.module.name);
+            try link.bus.attachTap(arena, .of(emu.vbus.can_taps.LogTap, log));
+            try can_logs.append(arena, log);
+        }
+        if (bus_logs.items.len + can_logs.items.len == 0) {
             try out.print("\n--log_bus {s}: no board bus matches (buses: {f})\n", .{ text, emu.board.BusList{ .device = device } });
         }
     }
@@ -476,7 +508,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     cpu.extensions = device.cpu_extensions;
     var time: emu.timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
     periph.clocks.time_base = &time;
-    for (bridges.items) |bridge| bridge.bus.time_base = &time;
+    can_network.setTimeBase(&time);
     var bus: emu.trace.Bus = .init(&time);
     // Levels applied from outside hold from the start, before the pin signals
     // are registered with their initial value.
@@ -510,6 +542,12 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         signals.* = try .connect(arena, &bus, i2c_bus.name);
         try b.attachI2cTap(i2c_bus.name, .of(SignalTap, signals));
     };
+    for (can_network.links.items) |link| {
+        const SignalTap = emu.vbus.can_taps.SignalTap;
+        const signals = try arena.create(SignalTap);
+        signals.* = try .connect(arena, &bus, link.module.name);
+        try link.bus.attachTap(arena, .of(SignalTap, signals));
+    }
     if (board) |b| try b.taps.connect(arena, &bus);
     var lockstep_session: emu.lockstep.Session = undefined;
     var lockstep_active = false;
@@ -574,6 +612,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .markers = if (marks.len != 0) markers else null,
         .pin_log = if (log_pins) &pin_log else null,
         .bus_logs = bus_logs.items,
+        .can_logs = can_logs.items,
         .backends = backends,
         .export_specs = export_specs,
         .resets = &resets,
@@ -650,7 +689,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         run_out.flush() catch {};
         spool_thread.stop();
         run_state.stop(.fault);
-        if (lockstep_active and err != error.LockstepProtocol) lockstep_session.finish(@intFromEnum(emu.probes.StopReason.fault), time.nowPs());
+        if (lockstep_active and err != error.LockstepProtocol) lockstep_session.finish(@backingInt(emu.probes.StopReason.fault), time.nowPs());
         if (board) |b| b.persist() catch |persist_err| try out.print("board: saving participant state failed ({t})\n", .{persist_err});
         try saveFlashImage(io, arena, out, &mem, options.flash_image);
         if (err == error.LockstepProtocol) {
@@ -662,7 +701,10 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
                 try out.print("{t} at pc 0x{x:0>6}: 0x{x:0>4} 0x{x:0>4}\n", .{ err, cpu.pc, words & 0xFFFF, words >> 16 });
             } else |_| try out.print("{t} at pc 0x{x:0>6}\n", .{ err, cpu.pc });
         }
+        can_network.advanceAll(.{ .cycle = cpu.cycles, .ps = time.nowPs() });
         for (bus_logs.items) |log| log.finish() catch {};
+        for (can_logs.items) |log| log.flush() catch {};
+        can_network.finishLogs(io) catch {};
         for (backends) |backend| backend.finish(time.nowPs()) catch {};
         try out.flush();
         return err;
@@ -672,8 +714,11 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     try run_out.flush();
     spool_thread.stop();
     run_state.stop(reason);
-    if (lockstep_active) lockstep_session.finish(@intFromEnum(reason), time.nowPs());
+    if (lockstep_active) lockstep_session.finish(@backingInt(reason), time.nowPs());
+    can_network.advanceAll(.{ .cycle = cpu.cycles, .ps = time.nowPs() });
     for (bus_logs.items) |log| try log.finish();
+    for (can_logs.items) |log| try log.flush();
+    can_network.finishLogs(io) catch |err| return failure.fail("can log: {t}", .{err});
     for (backends) |backend| try backend.finish(time.nowPs());
     try out.print("stopped at 0x{x:0>6} after {d} cycles, ", .{ cpu.pc, cpu.cycles });
     try emu.timebase.formatSeconds(time.nowPs(), out);
@@ -850,6 +895,7 @@ const Run = struct {
     pin_log: ?*emu.trace.LogSubscriber,
     /// Transaction logs of the buses selected by `--log_bus`.
     bus_logs: []const *emu.vbus.i2c_taps.LogTap,
+    can_logs: []const *emu.vbus.can_taps.LogTap,
     backends: []const emu.data_backends.Backend,
     /// Spec of each backend, for notices.
     export_specs: []const emu.data_backends.Spec,
@@ -908,6 +954,8 @@ const Run = struct {
                         error.OutOfMemory => return error.OutOfMemory,
                     };
                     self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
+                    // Frames of the master changed what the CAN modules wait for.
+                    if (session.wiring.can.len != 0) self.mem.requestSync();
                     if (interrupt_requested.load(.monotonic)) break :run .interrupted;
                 }
             }
@@ -951,6 +999,7 @@ const Run = struct {
                 try cpu.run(slice_end);
             if (self.pin_log) |log| try log.flush();
             for (self.bus_logs) |log| try log.flush();
+            for (self.can_logs) |log| try log.flush();
             if (self.taps) |taps| taps.flush();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
@@ -966,6 +1015,7 @@ const Run = struct {
         // Trace output up to the stop is visible while stopped.
         if (self.pin_log) |log| try log.flush();
         for (self.bus_logs) |log| try log.flush();
+        for (self.can_logs) |log| try log.flush();
         if (self.taps) |taps| taps.flush();
         try self.flushBackends();
         if (!try control.waitResume(stop)) return false;
@@ -990,6 +1040,21 @@ const Run = struct {
     }
 };
 
+/// Reads the files a board file names (CAN scripts), relative to the working
+/// directory.
+const BoardFiles = struct {
+    io: Io,
+
+    fn files(self: *BoardFiles) emu.board.models.Files {
+        return .{ .ctx = self, .read_fn = read };
+    }
+
+    fn read(ctx: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
+        const self: *BoardFiles = @ptrCast(@alignCast(ctx));
+        return Io.Dir.cwd().readFileAlloc(self.io, path, gpa, .limited(64 << 20));
+    }
+};
+
 /// Idle work of the pacer: takes host frames in while the emulation waits.
 const BridgeDrain = struct {
     bridges: []const *CanBridge,
@@ -1000,9 +1065,9 @@ const BridgeDrain = struct {
 };
 
 /// CAN module (MCAN or DCAN) bridged to a host SocketCAN interface: the module
-/// and the bridge are the nodes of a virtual CAN bus.
+/// and the bridge are nodes of the virtual CAN bus of the module.
 const CanBridge = struct {
-    bus: emu.vbus.can.Bus,
+    bus: *emu.vbus.can.Bus,
     interface: []const u8,
     host: emu.vbus.can_host.HostCan,
     node: emu.vbus.can_bridge.HostBridge,
@@ -1054,25 +1119,25 @@ fn canOpenErrorText(err: anyerror) []const u8 {
 /// Opens the bridge of `spec`, `<module>:<interface>`.
 /// `timestamps`: host frames stamped with their receive time (kernel or driver).
 /// `bit_rate`: host channel bit rate in bit/s, used by backends that set it (PCAN).
-fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, spec: []const u8, timestamps: bool, bit_rate: u32) !*CanBridge {
+fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, network: *emu.can_network.Network, spec: []const u8, timestamps: bool, bit_rate: u32) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
     if (interface.len == 0) return error.InvalidSpec;
-    const controller = periph.canModule(module) orelse return error.UnknownModule;
-    if (controller.attached()) return error.ModuleInUse;
-    const bus_name = controller.name;
+    const link = try network.link(periph, module, .{});
+    if (link.bridged) return error.ModuleInUse;
+    const bus_name = link.module.name;
     const bridge = try arena.create(CanBridge);
     bridge.* = .{
-        .bus = .init(bus_name, .{}),
+        .bus = &link.bus,
         .interface = interface,
         .host = try .open(interface, timestamps, bit_rate),
         .node = undefined,
         .lag_log = .{ .io = io, .out = out, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
     };
     bridge.node = .init(.of(emu.vbus.can_host.HostCan, &bridge.host));
-    try controller.attachBus(arena, &bridge.bus);
-    try bridge.node.attach(arena, &bridge.bus);
+    try bridge.node.attach(arena, bridge.bus);
+    link.bridged = true;
     return bridge;
 }
 

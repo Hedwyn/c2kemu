@@ -20,7 +20,6 @@ pub const Time = extern struct {
 pub const Role = enum(c_int) {
     i2c_target = 0,
     i2c_tap = 1,
-    /// Reserved: no CAN bus yet.
     can_node = 2,
     can_tap = 3,
     gpio_input = 4,
@@ -145,6 +144,43 @@ pub const AnalogOutputTapOps = extern struct {
     on_value: *const fn (instance: *anyopaque, now: Time, pin: [*:0]const u8, microvolts: i64) callconv(.c) void,
 };
 
+/// CAN frame. `length` is the number of data bytes of a frame the emulator
+/// gives; for a frame the plugin gives, it is ignored (`dlc` and the format
+/// decide).
+pub const CanFrame = extern struct {
+    /// 11-bit identifier, 29-bit when `extended`.
+    id: u32,
+    extended: bool,
+    remote: bool,
+    fd: bool,
+    bit_rate_switch: bool,
+    error_state_indicator: bool,
+    dlc: u8,
+    length: u8,
+    data: [64]u8,
+};
+
+/// CAN node callbacks: the plugin is a node of the virtual CAN bus of a
+/// module. `on_reset` may be null.
+pub const CanNodeOps = extern struct {
+    /// Frame to send next and the earliest time it may start, in picoseconds;
+    /// false when there is none. Called often: must not change the node's
+    /// state, and keeps returning the same frame until `on_tx_done`.
+    next_tx: *const fn (instance: *anyopaque, frame: *CanFrame, ready_ps: *u64) callconv(.c) bool,
+    /// End of the transmission of the frame `next_tx` returned.
+    on_tx_done: *const fn (instance: *anyopaque, now: Time, acked: bool) callconv(.c) void,
+    /// Frame sent by another node, at its end of frame.
+    on_rx: *const fn (instance: *anyopaque, now: Time, frame: *const CanFrame) callconv(.c) void,
+    /// Device reset.
+    on_reset: ?*const fn (instance: *anyopaque, kind: ResetKind) callconv(.c) void = null,
+};
+
+/// CAN tap callbacks: observes every frame on the bus.
+pub const CanTapOps = extern struct {
+    /// End of a frame; `acked` is false for an attempt nobody acknowledged.
+    on_frame: *const fn (instance: *anyopaque, now: Time, frame: *const CanFrame, acked: bool) callconv(.c) void,
+};
+
 pub const Plugin = extern struct {
     abi_version: u32,
     /// Model name in board files, unique among compiled-in plugins.
@@ -155,9 +191,8 @@ pub const Plugin = extern struct {
     /// Callbacks of each role, null for roles the plugin does not support.
     i2c_target: ?*const I2cTargetOps = null,
     i2c_tap: ?*const I2cTapOps = null,
-    /// Reserved: no CAN bus yet, must be null.
-    can_node: ?*const anyopaque = null,
-    can_tap: ?*const anyopaque = null,
+    can_node: ?*const CanNodeOps = null,
+    can_tap: ?*const CanTapOps = null,
     gpio_input: ?*const GpioInputOps = null,
     analog_input: ?*const AnalogInputOps = null,
     pin_tap: ?*const PinTapOps = null,

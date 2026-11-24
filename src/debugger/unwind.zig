@@ -157,25 +157,12 @@ const testing = std.testing;
 const elf = @import("../elf.zig");
 const loader = @import("../loader.zig");
 const memory = @import("../memory.zig");
-const trace = @import("../trace.zig");
 const Cpu = @import("../cpu.zig").Cpu;
-const Peripherals = @import("../peripherals.zig").Peripherals;
-const TimeBase = @import("../timebase.zig").TimeBase;
 const test_device = &@import("../device/root.zig").f28p65x;
 
 fn readMemoryWord(context: *anyopaque, address: u32) ?u16 {
     const mem: *memory.Memory = @ptrCast(@alignCast(context));
     return mem.read16(@intCast(address)) catch null;
-}
-
-fn frameNames(gpa: std.mem.Allocator, frames: []const Frame) ![]const u8 {
-    var names: std.ArrayList(u8) = .empty;
-    errdefer names.deinit(gpa);
-    for (frames) |frame| {
-        if (names.items.len != 0) try names.append(gpa, ' ');
-        try names.appendSlice(gpa, if (frame.function) |function| function.name else "?");
-    }
-    return names.toOwnedSlice(gpa);
 }
 
 fn registersOf(cpu: *const Cpu) Registers {
@@ -213,33 +200,25 @@ test "led_blink: nested C calls unwind to main" {
 }
 
 test "timer_isr: backtrace inside an ISR shows the interrupted frame" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var image = try elf.Elf.parse(arena, @embedFile("timer_isr_elf"));
-    var mem = try memory.Memory.init(arena, test_device.regions);
-    var periph: Peripherals = .{};
-    try periph.attach(&mem, arena, &test_device.peripherals);
-    _ = try loader.load(&mem, &image);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&image, .auto, test_device.flash_entry));
-    cpu.reset_controller = &periph.reset_controller;
-    cpu.pie = &periph.pie;
-    cpu.lpmcr = test_device.peripherals.lpmcr;
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-    var bus: trace.Bus = .init(&time);
-    try periph.connect(arena, &bus);
-    try cpu.connect(arena, &bus);
-    try bus.begin(arena);
+    var rig: @import("../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("timer_isr_elf"), .{ .arena = true });
+    defer rig.deinit();
+    const arena = rig.gpa;
+    const cpu = &rig.cpu;
+    rig.wireCpu();
+    rig.startTime();
+    try rig.periph.connect(arena, &rig.bus);
+    try cpu.connect(arena, &rig.bus);
+    try rig.bus.begin(arena);
 
-    var symbols = try info.Symbols.fromElf(arena, &image);
-    var frame_info = try cfi.Cfi.fromElf(arena, &image);
-    const unwinder: Unwinder = .{ .symbols = &symbols, .cfi = &frame_info, .memory_context = &mem, .read_word = readMemoryWord };
+    var symbols = try info.Symbols.fromElf(arena, &rig.elf);
+    var frame_info = try cfi.Cfi.fromElf(arena, &rig.elf);
+    const unwinder: Unwinder = .{ .symbols = &symbols, .cfi = &frame_info, .memory_context = &rig.mem, .read_word = readMemoryWord };
 
     const isr = symbols.findByName("timer0Isr").?;
     // Past ASP and the first pushes.
     try testing.expectEqual(.none, try cpu.runUntil(@intCast(isr.low_pc + 6), 100_000_000));
-    const frames = try unwinder.backtrace(arena, registersOf(&cpu), 16);
+    const frames = try unwinder.backtrace(arena, registersOf(cpu), 16);
 
     try testing.expect(frames.len >= 3);
     try testing.expectEqualStrings("timer0Isr", frames[0].function.?.name);

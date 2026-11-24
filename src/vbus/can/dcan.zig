@@ -1262,29 +1262,19 @@ const devices = @import("../../device/root.zig");
 /// against a scripted node; checks every accepted frame is echoed with ID + 1
 /// and the remote frame answered.
 fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_hz: u64, isr: bool) !void {
-    const elf_mod = @import("../../elf.zig");
-    const loader = @import("../../loader.zig");
-    const memory = @import("../../memory.zig");
-    const peripherals = @import("../../peripherals.zig");
     const board = @import("../../board/root.zig");
     const scripted = @import("scripted.zig");
-    const Cpu = @import("../../cpu.zig").Cpu;
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, elf_bytes);
-    var mem = try memory.Memory.init(arena, device.regions);
-    var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena, &device.peripherals);
+    var rig: @import("../../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, elf_bytes, .{ .target = device, .arena = true });
+    defer rig.deinit();
+    const arena = rig.gpa;
+    const cpu = &rig.cpu;
+    const mem = &rig.mem;
+    const periph = &rig.periph;
     periph.clocks.xtal_hz = board.presetByName(device.default_preset).?.xtal_hz;
-    _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, device.flash_entry));
-    cpu.reset_controller = &periph.reset_controller;
-    cpu.pie = &periph.pie;
-    cpu.lpmcr = device.peripherals.lpmcr;
-    var time: timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
+    rig.wireCpu();
+    rig.startTime();
 
     // Accepted: standard range (object 1), extended FIFO burst (objects 2..4,
     // read before the FIFO wraps), extended exact ID (object 5).
@@ -1305,7 +1295,7 @@ fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_h
         \\(0.018000) can0 7E0#R
     , .{}, &error_line);
     var bus: can.Bus = .init("CANA", .{});
-    bus.time_base = &time;
+    bus.time_base = &rig.time;
     _ = try bus.attach(arena, .of(scripted.ScriptedNode, &node));
     const module = &periph.dcans()[0];
     try module.attachBus(arena, &bus);
@@ -1333,21 +1323,16 @@ fn expectDcanEcho(elf_bytes: []const u8, device: *const devices.Device, sysclk_h
     try testing.expect(!answer.remote);
     try testing.expectEqualSlices(u8, &.{ accepted.len, 0, 0, 0 }, answer.payload());
 
-    const symbol = struct {
-        fn address(e: *const elf_mod.Elf, name: []const u8) memory.Address {
-            return @intCast(e.findSymbol(name).?.value);
-        }
-    };
-    try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "rxCount")));
-    try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "txCount")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "busOffCount")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "txErrCount")));
-    try testing.expectEqual(0x1FF, try mem.read32(symbol.address(&elf, "lastRxId")));
-    try testing.expectEqual(0, try mem.read16(symbol.address(&elf, "lastRxExtended")));
+    try testing.expectEqual(accepted.len, try mem.read32(rig.symbol("rxCount")));
+    try testing.expectEqual(accepted.len, try mem.read32(rig.symbol("txCount")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("busOffCount")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("txErrCount")));
+    try testing.expectEqual(0x1FF, try mem.read32(rig.symbol("lastRxId")));
+    try testing.expectEqual(0, try mem.read16(rig.symbol("lastRxExtended")));
     try testing.expectEqual(0, module.txRequests() & ~@as(u32, 1 << 5));
     if (isr) {
         // One interrupt per received frame, the CPU asleep in between.
-        try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "isrCount")));
+        try testing.expectEqual(accepted.len, try mem.read32(rig.symbol("isrCount")));
         try testing.expect(cpu.instructions < cpu.cycles / 10);
         try testing.expectEqual(0, module.glb_int_flg);
     }

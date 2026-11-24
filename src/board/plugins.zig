@@ -19,6 +19,7 @@ const c2k = @import("c2k_plugin");
 const models = @import("models.zig");
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
+const can = @import("../vbus/can/bus.zig");
 const mmio = @import("../mmio.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
@@ -39,9 +40,6 @@ pub fn toModels(
             return diag.fail(0, "plugin '{s}': ABI version {d}, the emulator expects {d}", .{ name, descriptor.abi_version, c2k.abi_version });
         }
         if (name.len == 0) return diag.fail(0, "plugin #{d}: empty name", .{i});
-        if (descriptor.can_node != null or descriptor.can_tap != null) {
-            return diag.fail(0, "plugin '{s}': CAN roles are not supported yet", .{name});
-        }
         for (native) |other| {
             if (std.mem.eql(u8, other.name, name)) return diag.fail(0, "plugin '{s}': name taken by a native model", .{name});
         }
@@ -53,6 +51,8 @@ pub fn toModels(
             .context = descriptor,
             .i2c_target = if (descriptor.i2c_target != null) buildTarget else null,
             .i2c_tap = if (descriptor.i2c_tap != null) buildTap else null,
+            .can_node = if (descriptor.can_node != null) buildCanNode else null,
+            .can_tap = if (descriptor.can_tap != null) buildCanTap else null,
             .gpio_input = if (descriptor.gpio_input != null) buildGpioInput else null,
             .analog_input = if (descriptor.analog_input != null) buildAnalogInput else null,
             .pin_tap = if (descriptor.pin_tap != null) buildPinTap else null,
@@ -71,6 +71,8 @@ pub const RoleList = struct {
         const roles = [_]struct { present: bool, name: []const u8 }{
             .{ .present = self.descriptor.i2c_target != null, .name = "i2c target" },
             .{ .present = self.descriptor.i2c_tap != null, .name = "i2c tap" },
+            .{ .present = self.descriptor.can_node != null, .name = "can node" },
+            .{ .present = self.descriptor.can_tap != null, .name = "can tap" },
             .{ .present = self.descriptor.gpio_input != null, .name = "gpio input" },
             .{ .present = self.descriptor.analog_input != null, .name = "analog input" },
             .{ .present = self.descriptor.pin_tap != null, .name = "pin tap" },
@@ -219,6 +221,102 @@ fn buildTap(build: models.Build) models.BuildError!i2c.Tap {
     return .of(Instance, try create(build, .i2c_tap));
 }
 
+/// Node of a CAN bus backed by a plugin instance. The frame `next_tx` gives
+/// is converted into `tx_frame`, which the bus reads until the next call.
+const CanNodeAdapter = struct {
+    instance: *Instance,
+    tx_frame: can.Frame = .{ .id = 0 },
+
+    fn ops(self: *const CanNodeAdapter) *const c2k.CanNodeOps {
+        return self.instance.descriptor.can_node.?;
+    }
+
+    pub fn nextTx(self: *CanNodeAdapter) ?can.TxRequest {
+        var frame: c2k.CanFrame = undefined;
+        var ready_ps: u64 = 0;
+        if (!self.ops().next_tx(self.instance.handle, &frame, &ready_ps)) return null;
+        self.tx_frame = frameFromC(&frame);
+        return .{ .frame = &self.tx_frame, .ready_ps = ready_ps };
+    }
+
+    pub fn onTxDone(self: *CanNodeAdapter, now: can.Time, _: *const can.Frame, acked: bool) void {
+        self.ops().on_tx_done(self.instance.handle, .{ .cycle = now.cycle, .ps = now.ps }, acked);
+    }
+
+    pub fn onRx(self: *CanNodeAdapter, now: can.Time, frame: *const can.Frame) void {
+        const converted = frameToC(frame);
+        self.ops().on_rx(self.instance.handle, .{ .cycle = now.cycle, .ps = now.ps }, &converted);
+    }
+
+    pub fn reset(self: *CanNodeAdapter, kind: mmio.ResetKind) void {
+        if (self.ops().on_reset) |f| f(self.instance.handle, switch (kind) {
+            .power_on => .power_on,
+            .warm => .warm,
+        });
+    }
+};
+
+/// Observer of a CAN bus backed by a plugin instance: told of every frame
+/// at its end.
+const CanTapAdapter = struct {
+    instance: *Instance,
+
+    pub fn onEvent(self: *CanTapAdapter, now: can.Time, event: *const can.Event) void {
+        const end = switch (event.*) {
+            .frame_start => return,
+            .frame_end => |end| end,
+        };
+        const converted = frameToC(end.frame);
+        self.instance.descriptor.can_tap.?.on_frame(self.instance.handle, .{ .cycle = now.cycle, .ps = now.ps }, &converted, end.acked);
+    }
+};
+
+fn frameToC(frame: *const can.Frame) c2k.CanFrame {
+    var converted: c2k.CanFrame = .{
+        .id = frame.id,
+        .extended = frame.extended,
+        .remote = frame.remote,
+        .fd = frame.fd,
+        .bit_rate_switch = frame.bit_rate_switch,
+        .error_state_indicator = frame.error_state_indicator,
+        .dlc = frame.dlc,
+        .length = frame.len(),
+        .data = @splat(0),
+    };
+    @memcpy(converted.data[0..frame.len()], frame.payload());
+    return converted;
+}
+
+/// Frame given by a plugin, brought into the ranges the bus expects.
+fn frameFromC(frame: *const c2k.CanFrame) can.Frame {
+    const id_mask: u32 = if (frame.extended) 0x1FFF_FFFF else 0x7FF;
+    var converted: can.Frame = .{
+        .id = @intCast(frame.id & id_mask),
+        .extended = frame.extended,
+        .remote = frame.remote,
+        .fd = frame.fd,
+        .bit_rate_switch = frame.fd and frame.bit_rate_switch,
+        .error_state_indicator = frame.fd and frame.error_state_indicator,
+        .dlc = @intCast(@min(frame.dlc, 15)),
+    };
+    // Remote frames do not exist in CAN FD.
+    if (converted.fd) converted.remote = false;
+    @memcpy(converted.data[0..converted.len()], frame.data[0..converted.len()]);
+    return converted;
+}
+
+fn buildCanNode(build: models.Build) models.BuildError!can.Node {
+    const adapter = try build.arena.create(CanNodeAdapter);
+    adapter.* = .{ .instance = try create(build, .can_node) };
+    return .of(CanNodeAdapter, adapter);
+}
+
+fn buildCanTap(build: models.Build) models.BuildError!can.Tap {
+    const adapter = try build.arena.create(CanTapAdapter);
+    adapter.* = .{ .instance = try create(build, .can_tap) };
+    return .of(CanTapAdapter, adapter);
+}
+
 fn buildGpioInput(build: models.Build) models.BuildError!gpio_input.Driver {
     return .of(Instance, try create(build, .gpio_input));
 }
@@ -330,11 +428,9 @@ test "startup checks" {
     const good: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "good", .create = noCreate, .i2c_tap = &tap_ops };
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
-    const can: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "can", .create = noCreate, .can_node = &tap_ops };
     try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 4");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
-    try expectRejected(&.{&can}, "plugin 'can': CAN roles are not supported yet");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -345,4 +441,112 @@ test "startup checks" {
     try testing.expect(result[0].i2c_tap != null);
     var buffer: [32]u8 = undefined;
     try testing.expectEqualStrings("i2c tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &good }}));
+    try testing.expectEqualStrings("can node, can tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &CanPluginState.descriptor }}));
+}
+
+/// Plugin state of the CAN tests: sends a frame (id + 1) after each frame it
+/// receives and counts what the tap sees.
+const CanPluginState = struct {
+    pending: ?c2k.CanFrame = null,
+    done: u32 = 0,
+    last_acked: bool = false,
+    tapped: u32 = 0,
+    tapped_unacked: u32 = 0,
+
+    fn cast(instance: *anyopaque) *CanPluginState {
+        return @ptrCast(@alignCast(instance));
+    }
+
+    fn nextTx(instance: *anyopaque, frame: *c2k.CanFrame, ready_ps: *u64) callconv(.c) bool {
+        const self = cast(instance);
+        frame.* = self.pending orelse return false;
+        ready_ps.* = 1_000_000;
+        return true;
+    }
+
+    fn onTxDone(instance: *anyopaque, _: c2k.Time, acked: bool) callconv(.c) void {
+        const self = cast(instance);
+        self.done += 1;
+        self.last_acked = acked;
+        if (acked) self.pending = null;
+    }
+
+    fn onRx(instance: *anyopaque, _: c2k.Time, frame: *const c2k.CanFrame) callconv(.c) void {
+        var answer = frame.*;
+        answer.id += 1;
+        cast(instance).pending = answer;
+    }
+
+    fn onFrame(instance: *anyopaque, _: c2k.Time, _: *const c2k.CanFrame, acked: bool) callconv(.c) void {
+        const self = cast(instance);
+        self.tapped += 1;
+        if (!acked) self.tapped_unacked += 1;
+    }
+
+    const node_ops: c2k.CanNodeOps = .{ .next_tx = nextTx, .on_tx_done = onTxDone, .on_rx = onRx };
+    const tap_ops: c2k.CanTapOps = .{ .on_frame = onFrame };
+    const descriptor: c2k.Plugin = .{
+        .abi_version = c2k.abi_version,
+        .name = "can_test",
+        .create = noCreate,
+        .can_node = &node_ops,
+        .can_tap = &tap_ops,
+    };
+};
+
+test "CAN roles: a plugin node answers frames, a plugin tap sees them" {
+    var state: CanPluginState = .{};
+    var dispatcher: pin_tap.Dispatcher = .{};
+    var instance: Instance = .{ .descriptor = &CanPluginState.descriptor, .handle = &state, .taps = &dispatcher };
+    var node_adapter: CanNodeAdapter = .{ .instance = &instance };
+    var tap_adapter: CanTapAdapter = .{ .instance = &instance };
+
+    var bus: can.Bus = .init("MCANA", .{ .bit_rate = 1_000_000 });
+    defer bus.deinit(testing.allocator);
+    const Sender = struct {
+        frame: can.Frame,
+        sent: bool = false,
+        pub fn nextTx(self: *@This()) ?can.TxRequest {
+            return if (self.sent) null else .{ .frame = &self.frame, .ready_ps = 0 };
+        }
+        pub fn onTxDone(self: *@This(), _: can.Time, _: *const can.Frame, acked: bool) void {
+            self.sent = acked;
+        }
+        pub fn onRx(_: *@This(), _: can.Time, _: *const can.Frame) void {}
+    };
+    var sender: Sender = .{ .frame = .classic(0x100, false, &.{ 1, 2, 3 }) };
+    _ = try bus.attach(testing.allocator, .of(Sender, &sender));
+    _ = try bus.attach(testing.allocator, .of(CanNodeAdapter, &node_adapter));
+    try bus.attachTap(testing.allocator, .of(CanTapAdapter, &tap_adapter));
+    bus.advance(.{ .cycle = 0, .ps = 1_000_000_000 });
+    try testing.expect(sender.sent);
+    try testing.expectEqual(1, state.done);
+    try testing.expect(state.last_acked);
+    // The request and the answer.
+    try testing.expectEqual(2, state.tapped);
+    try testing.expectEqual(0, state.tapped_unacked);
+}
+
+test "CAN roles: frames cross the ABI intact, out-of-range values are brought back" {
+    var frame: can.Frame = .classic(0x1ABCDEF, true, &.{ 0xDE, 0xAD });
+    const converted = frameToC(&frame);
+    try testing.expectEqual(2, converted.length);
+    try testing.expect(frameFromC(&converted).eql(&frame));
+
+    var fd: can.Frame = .{ .id = 0x55, .fd = true, .bit_rate_switch = true, .dlc = 9 };
+    fd.data[11] = 7;
+    try testing.expect(frameFromC(&frameToC(&fd)).eql(&fd));
+
+    var odd = frameToC(&frame);
+    odd.extended = false;
+    odd.id = 0xFFFF_FFFF;
+    odd.dlc = 200;
+    odd.fd = true;
+    odd.remote = true;
+    odd.bit_rate_switch = true;
+    const fixed = frameFromC(&odd);
+    try testing.expectEqual(0x7FF, fixed.id);
+    try testing.expectEqual(15, fixed.dlc);
+    try testing.expect(!fixed.remote);
+    try testing.expectEqual(64, fixed.len());
 }

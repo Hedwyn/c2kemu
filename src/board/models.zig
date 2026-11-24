@@ -1,7 +1,7 @@
 //! Models of off-chip parts that a board file can place on the virtual buses.
 //!
 //! A board file names a model per participant; the model builds an instance for
-//! the participant's role (I2C target, I2C tap, GPIO input, analog input, pin tap, analog output tap) from the participant's
+//! the participant's role (I2C target, I2C tap, CAN node, CAN tap, GPIO input, analog input, pin tap, analog output tap) from the participant's
 //! parameters. Models are either native (part of the emulator) or plugins
 //! compiled into it (`plugins.zig`); both are looked up by name in a
 //! `Registry`.
@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
+const can = @import("../vbus/can/bus.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
 const pin_tap = @import("../pin_tap.zig");
@@ -59,6 +60,10 @@ pub const Model = struct {
     i2c_target: ?*const fn (build: Build) BuildError!i2c.Target = null,
     /// Builds an I2C bus observer. Null when the model cannot be an I2C tap.
     i2c_tap: ?*const fn (build: Build) BuildError!i2c.Tap = null,
+    /// Builds a node of a CAN bus. Null when the model cannot be a CAN node.
+    can_node: ?*const fn (build: Build) BuildError!can.Node = null,
+    /// Builds a CAN bus observer. Null when the model cannot be a CAN tap.
+    can_tap: ?*const fn (build: Build) BuildError!can.Tap = null,
     /// Builds a source of the level of a GPIO pin. Null when the model cannot
     /// drive a pin.
     gpio_input: ?*const fn (build: Build) BuildError!gpio_input.Driver = null,
@@ -73,9 +78,22 @@ pub const Model = struct {
     analog_output_tap: ?*const fn (build: Build) BuildError!pin_tap.Tap = null,
 };
 
+/// Reads files named by the board file (CAN scripts); the board loader does no
+/// I/O itself.
+pub const Files = struct {
+    ctx: *anyopaque,
+    read_fn: *const fn (ctx: *anyopaque, arena: Allocator, path: []const u8) anyerror![]const u8,
+
+    pub fn read(self: Files, arena: Allocator, path: []const u8) anyerror![]const u8 {
+        return self.read_fn(self.ctx, arena, path);
+    }
+};
+
 pub const Registry = struct {
     native: []const Model,
     plugins: []const Model,
+    /// Without it, board files cannot name files.
+    files: ?Files = null,
 
     pub fn find(self: Registry, name: []const u8) ?*const Model {
         for ([_][]const Model{ self.native, self.plugins }) |list| {

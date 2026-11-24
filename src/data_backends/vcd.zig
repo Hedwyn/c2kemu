@@ -290,28 +290,14 @@ test "advance: idle timestamps, none backwards or repeated" {
     , writer.buffered());
 }
 
-const test_device = &@import("../device/root.zig").f28p65x;
-
 test "led_blink: golden VCD of GPIO12 toggles" {
-    const elf_mod = @import("../elf.zig");
-    const loader = @import("../loader.zig");
-    const memory = @import("../memory.zig");
-    const Peripherals = @import("../peripherals.zig").Peripherals;
-    const Cpu = @import("../cpu.zig").Cpu;
-
-    var elf = try elf_mod.Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
-    defer elf.deinit(testing.allocator);
-    var mem = try memory.Memory.init(testing.allocator, test_device.regions);
-    defer mem.deinit(testing.allocator);
-    var periph: Peripherals = .{};
-    try periph.attach(&mem, testing.allocator, &test_device.peripherals);
-
-    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
-    var bus: trace.Bus = .init(&time);
-    defer bus.deinit(testing.allocator);
-    try periph.gpio.connect(testing.allocator, &bus);
+    var rig: @import("../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("led_blink_elf"), .{ .entry = .image });
+    defer rig.deinit();
+    rig.startTime();
+    const cpu = &rig.cpu;
+    const bus = &rig.bus;
+    try rig.periph.gpio.connect(testing.allocator, bus);
 
     var text: [1024]u8 = undefined;
     var writer: Io.Writer = .fixed(&text);
@@ -321,14 +307,14 @@ test "led_blink: golden VCD of GPIO12 toggles" {
     try bus.begin(testing.allocator);
     try vcd.writeHeader("led_blink test");
 
-    const toggle: memory.Address = @intCast(elf.findSymbol("GPIO_togglePin").?.value);
-    const delay: memory.Address = @intCast(elf.findSymbol("SysCtl_delay").?.value);
+    const toggle = rig.symbol("GPIO_togglePin");
+    const delay = rig.symbol("SysCtl_delay");
     for (0..4) |_| {
         try testing.expectEqual(.none, try cpu.runUntil(toggle, cpu.cycles + 1_000_000));
         try testing.expectEqual(.none, try cpu.runUntil(delay, cpu.cycles + 1_000));
         // Shortens the main loop delay (loop count in ACC) to keep the test fast.
         cpu.acc = 10;
     }
-    try vcd.finish(time.nowPs());
+    try vcd.finish(rig.time.nowPs());
     try testing.expectEqualStrings(@embedFile("testdata/led_blink.vcd"), writer.buffered());
 }

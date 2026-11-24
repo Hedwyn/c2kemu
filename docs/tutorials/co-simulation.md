@@ -69,7 +69,13 @@ zig-out/bin/c2kemu examples/control_loop/f28004x/control_loop.out \
 ```
 
 Options that depend on the wall clock (`--can`, the pacing options) are
-refused: they would make runs differ. The run ends when the master says `bye` or
+refused: they would make runs differ. CAN traffic that does not need the host
+runs on the emulated time base and is allowed: the board file `[[can]]` entries
+replay a script (commands, keep-alive frames) on a CAN bus, identically in a
+plain run and a lockstep run. A master that models the other nodes of the network
+binds the bus (`can = ["MCANA"]` in `[lockstep]`): it sends frames from time
+stamps and receives the frames that end on the bus
+([CAN buses](../reference/lockstep.md#can-buses)). The run ends when the master says `bye` or
 disconnects, after `--lockstep_timeout` (10 s default) without a grant, or for
 any usual reason (`--max_time`, a breakpoint, a fault). Under `--dap`, a halt
 freezes the session and the timeout is off.
@@ -154,8 +160,13 @@ Build the FMU and check it (FMPy: `pip install fmpy`):
 ```
 tools/fmu_build_control_loop.sh                  # zig-out/fmu/c2k_fmu.fmu
 fmpy validate zig-out/fmu/c2k_fmu.fmu
-python tools/fmu_master.py zig-out/fmu/c2k_fmu.fmu
+python tools/fmu_master.py zig-out/fmu/c2k_fmu.fmu --stop 21e-3
 ```
+
+`fmpy validate` reports no problem. `fmu_master.py` prints the clock ticks of
+the PWM edges (the PWM starts at 20.5 ms, hence the stop time): the first edges
+are `gpio.GPIO4` at 20523.79 µs, `gpio.GPIO2` at 20530.47 µs and `gpio.GPIO0`
+at 20537.13 µs, the last one the same instant as in the VCD of section 5.
 
 The plant is `examples/control_loop/plant/BuckPlant.mo`, the same stage built
 from Modelica Standard Library components (gate inputs, `sense` and `vout`
@@ -177,6 +188,17 @@ edge only, so it sees each edge at its exact time.
 python tools/fmu_closed_loop.py zig-out/fmu/c2k_fmu.fmu build/BuckPlant.fmu \
     --step 10e-6 --stop 60e-3 --csv out.csv
 ```
+
+The run takes 2.5 s. The plant of `BuckPlant.mo` has a 1 Ω load, so the
+reference current is regulated into 1 Ω rather than 1.2 Ω. Over the last 20 ms
+the mean sense is 6.30 A and the output voltage 6.35 V with a 10 µs step (5.8 A
+at 40 ms with 1 µs or without early return: still settling). The in-process
+plant with the same load (`r_mohm = 1000`, `dcr_mohm = 10`) and the Python
+master (10 µs step) regulate 8 A, the setpoint. The FMU loop therefore does not
+match the other two yet: the current settles 20 % lower, the same for steps from
+0.5 to 40 µs, so it is not the step latency. The cause is not found; the
+Modelica plant (diode and switch models) and the exchange order of
+`fmu_closed_loop.py` are the first suspects.
 
 The script is the one to read to plug another FMI master: the sequence is
 `doStep` of the device with early return allowed, handle the event (read the
@@ -242,7 +264,8 @@ reproduces a plugin exactly; it is not needed to regulate.
   events carry it), not at the end of the step: a PWM edge applied late changes
   the duty the plant sees by up to a step per edge.
 * **Wall-clock peripherals.** `--can` and the pacing options are refused;
-  scripted CAN traffic in the board file is allowed.
+  scripted CAN traffic (`[[can]]` in the board file) and CAN plugins run on
+  the emulated time base and are allowed.
 * **Debugger halts.** Under `--dap`, a breakpoint freezes the session and the
   master waits: do not give the master a timeout of its own while debugging.
 * **Rollback.** The device cannot be rewound: a master that rejects steps and

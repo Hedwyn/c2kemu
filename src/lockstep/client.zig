@@ -33,6 +33,9 @@ pub const Outcome = struct {
     reached_ps: u64,
     /// Changes of the outputs up to `reached_ps`, valid until the next call.
     events: []const protocol.OutputEvent,
+    /// Frames that ended on the bound CAN buses up to `reached_ps`, valid
+    /// until the next call.
+    can_frames: []const protocol.CanEvent = &.{},
     /// Set when the run ended: the stop reason of the emulator (`cpu.stop_reason`).
     end_reason: ?u8,
 };
@@ -43,12 +46,14 @@ pub const Client = struct {
     arena: std.heap.ArenaAllocator,
     inputs: []const protocol.InputBinding = &.{},
     outputs: []const protocol.OutputBinding = &.{},
+    can_buses: []const []const u8 = &.{},
     /// Text of the last `error` frame.
     rejection: [512]u8 = undefined,
     rejection_len: usize = 0,
     send_buffer: std.ArrayList(u8) = .empty,
     receive_buffer: std.ArrayList(u8) = .empty,
     events: std.ArrayList(protocol.OutputEvent) = .empty,
+    can_events: std.ArrayList(protocol.CanEvent) = .empty,
 
     /// Sends `hello` and reads the bindings.
     pub fn init(gpa: std.mem.Allocator, link: Link) Error!Client {
@@ -69,6 +74,7 @@ pub const Client = struct {
         };
         self.inputs = bindings.inputs;
         self.outputs = bindings.outputs;
+        self.can_buses = bindings.can_buses;
         return self;
     }
 
@@ -77,6 +83,7 @@ pub const Client = struct {
         self.send_buffer.deinit(self.gpa);
         self.receive_buffer.deinit(self.gpa);
         self.events.deinit(self.gpa);
+        self.can_events.deinit(self.gpa);
     }
 
     pub fn rejectionText(self: *const Client) []const u8 {
@@ -99,10 +106,23 @@ pub const Client = struct {
         return error.UnboundName;
     }
 
+    /// Index of the CAN bus bound as `name` (`MCANA`).
+    pub fn canBus(self: *const Client, name: []const u8) Error!u16 {
+        for (self.can_buses, 0..) |bus, index| {
+            if (std.mem.eql(u8, bus, name)) return @intCast(index);
+        }
+        return error.UnboundName;
+    }
+
     /// Grants the device time up to `to_ps` with `changes` applied from their
     /// stamps, and waits for what it reached.
     pub fn advance(self: *Client, to_ps: u64, changes: []const protocol.InputChange) Error!Outcome {
-        try protocol.encodeAdvance(self.gpa, &self.send_buffer, to_ps, changes);
+        return self.advanceWithCan(to_ps, changes, &.{});
+    }
+
+    /// As `advance`, with CAN frames sent on the bound buses from their stamps.
+    pub fn advanceWithCan(self: *Client, to_ps: u64, changes: []const protocol.InputChange, can_frames: []const protocol.CanEvent) Error!Outcome {
+        try protocol.encodeAdvance(self.gpa, &self.send_buffer, to_ps, changes, can_frames);
         try self.send();
         return self.outcome();
     }
@@ -120,11 +140,11 @@ pub const Client = struct {
             .@"error" => return self.reject(frame.payload),
             else => return error.MalformedFrame,
         }
-        const decoded = protocol.decodeOutcome(self.gpa, frame.type, frame.payload, &self.events) catch |err| switch (err) {
+        const decoded = protocol.decodeOutcome(self.gpa, frame.type, frame.payload, &self.events, &self.can_events) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.MalformedFrame,
         };
-        return .{ .reached_ps = decoded.reached_ps, .events = decoded.events, .end_reason = decoded.end_reason };
+        return .{ .reached_ps = decoded.reached_ps, .events = decoded.events, .can_frames = decoded.can_frames, .end_reason = decoded.end_reason };
     }
 
     /// Ends the run from the master side.

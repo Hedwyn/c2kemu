@@ -498,22 +498,15 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     // The example is built for the F28P65x.
     const test_device = &device.f28p65x;
     const sector_words = test_device.flash.sector_words;
-    const elf_mod = @import("elf.zig");
-    const loader = @import("loader.zig");
-    const TimeBase = @import("timebase.zig").TimeBase;
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, @embedFile("flash_program_elf"));
-    var mem = try memory.Memory.init(arena, test_device.regions);
-    var periph: Peripherals = .{};
-    try periph.attach(&mem, arena, &test_device.peripherals);
-    _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
+    var rig: @import("test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("flash_program_elf"), .{ .target = test_device, .arena = true });
+    defer rig.deinit();
+    const arena = rig.gpa;
+    const cpu = &rig.cpu;
+    const mem = &rig.mem;
+    const periph = &rig.periph;
     cpu.reset_controller = &periph.reset_controller;
-    var time: TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
+    rig.startTime();
 
     // Leftover content, cleared by the erase.
     const sector = test_device.flash.start + 2 * test_device.flash.bankWords();
@@ -522,13 +515,13 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
     var model: Model = .{ .fsm = .init(test_device, &periph.clocks, periph.flashSemaphore()) };
     var table: hooks.Table = .{};
     const fapi_specs = model.specs();
-    try table.addSymbols(arena, &elf, &fapi_specs);
+    try table.addSymbols(arena, &rig.elf, &fapi_specs);
     // Linked by the example: all but calculateEcc, getLibraryInfo, the data and ECC program command.
     try testing.expectEqual(function_count_linked, table.hooks.items.len);
     cpu.attachHooks(&table);
 
     // flash_result: step, failed, then the Fapi status and FSM status fields.
-    const result: Address = @intCast(elf.findSymbol("flash_result").?.value);
+    const result = rig.symbol("flash_result");
     const step_done = 7;
     while (try mem.read16(result) != step_done) {
         try testing.expectEqual(0, try mem.read16(result + 1));
@@ -545,8 +538,8 @@ test "flash_program: erases, programs and verifies sector 0 of bank 2" {
         try testing.expectEqual(expected, try mem.read16(sector + @as(Address, @intCast(k))));
     }
     // Erase then program at 200 MHz, the FSM polled until ready.
-    try testing.expect(time.nowPs() > test_device.flash_timing.erase_sector_ps + model.fsm.programPs(block_words));
-    const ready_hook = table.find(@intCast(elf.findSymbol("Fapi_checkFsmForReady").?.value)).?;
+    try testing.expect(rig.time.nowPs() > test_device.flash_timing.erase_sector_ps + model.fsm.programPs(block_words));
+    const ready_hook = table.find(rig.symbol("Fapi_checkFsmForReady")).?;
     try testing.expect(table.hooks.items[ready_hook].calls > 100);
     try testing.expectEqual(0, model.fsm.ignored_commands);
     try testing.expectEqual(0, mem.ignored_writes);

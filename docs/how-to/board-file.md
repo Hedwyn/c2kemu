@@ -133,6 +133,32 @@ fault = "nack"
 This exercises the error paths of a driver (timeouts, retries), which are
 hard to trigger on real hardware.
 
+## Script traffic on a CAN bus
+
+A `[[can]]` entry plays a candump log on the bus of a CAN module, as a host
+controller or another ECU would, on the emulated time base. It works in any run
+mode, with no host interface:
+
+```toml
+[[can]]
+bus = "CANA"
+script = "commands.log"      # (seconds) interface ID#DATA, absolute emulated times
+log = "rx.log"               # what the node receives
+
+[[can]]                      # keep-alive: 1F0#AA every millisecond, from 0.5 ms
+bus = "CANA"
+script = "keepalive.log"
+offset = "500us"
+repeat = "1ms"
+```
+
+`--log_bus 'can.*'` prints every frame of the bus; `--vcd_signals 'can.*'` adds
+its activity to the waveforms (`can.<module>_busy`, `can.<module>_id`).
+Firmware ignores frames sent before it enables the controller: schedule the
+first command after the firmware's startup. `examples/can_script` runs
+`dcan_echo` this way, mode and setpoint commands included. Reference:
+[`[[can]]`](../reference/board-file.md#can).
+
 ## Check the file
 
 Unknown keys, buses, models and model parameters are rejected at startup,

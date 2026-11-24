@@ -149,11 +149,6 @@ fn flt(comptime x: f32) u32 {
     return @bitCast(x);
 }
 
-/// 64-bit value at `@0x0` with DP = 4, low word first.
-fn data64(comptime v: u64) []const Word {
-    return words32(data, &.{ @truncate(v), @truncate(v >> 32) });
-}
-
 // STF bits.
 const lvf = 0x1;
 const luf = 0x2;

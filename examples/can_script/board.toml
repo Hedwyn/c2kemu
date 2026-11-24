@@ -1,0 +1,14 @@
+# Host controller on CANA: mode and setpoint commands at set times, a keep-alive every 1 ms.
+preset = "LAUNCHXL-F280049C"
+
+[[can]]
+bus = "CANA"
+bit_rate = 500_000
+script = "examples/can_script/commands.log"
+log = "can_script_rx.log"
+
+[[can]]
+bus = "CANA"
+script = "examples/can_script/keepalive.log"
+offset = "500us"
+repeat = "1ms"

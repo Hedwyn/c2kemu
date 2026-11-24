@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] CAN on the emulated time base, follow-ups of [[M14.7 Scripted CAN traffic]]: FD data bit rate (`data_bit_rate`) in `[[can]]`, `fault` for CAN participants (`Bus.Fault`: absent, no_ack, tx_error), host bridge (`--can`) following the board bit rate, an example firmware reacting to the mode and setpoint frames visibly (a pin or the PWM, instead of the `dcan_echo` echo), an example CAN node plugin in Zig and C (only unit tests so far), run `examples/lockstep/master.py` against the version 2 protocol (updated, not run) #M14
 - [ ] control_loop: when the duty crosses 1/3 the falling compare match of ePWM3 coincides with the sync pulse from ePWM1 and is skipped (one 46.6 us pulse at 24.19 ms with `board_plant.toml`, phase currents unbalanced afterwards); check on hardware or against the TRM that a sync reload skips a match at the same instant, and whether the firmware phase setup should avoid it #M11
 - [ ] Observability for the visualization pass: trace signals for ADC SOC / end of conversion and results, trip zone flags and digital compare events (`epwmN.TZ`, DCAEVT), CMPSS DAC values, CAN frames on the bus, ISR cycle count (only `cpu.int_depth` gives the ISR duration now) #later
 - [ ] GPIO input follow-ups: XINT and input X-BAR sources fed by pin edges (neither is modelled yet), input qualification (`GPxQSELn`, `GPxCTRL`) if a firmware needs it, contention between an external level and a driven pin (pad level on hardware) #later
@@ -25,6 +26,8 @@ kanban-plugin: board
 - [ ] DAP expressions: assignment operators in the debug console (`x = 3`), `setExpression`, `sizeof`, decay of multi-dimensional arrays (only `a[i][j]` works) #M13 #later
 - [ ] DAP: DWARF register numbers of the TI compiler beyond ACC (0), SP (20) and RPC (26): variables held in other registers are unreadable in conditions and log points (and in [[M13.10 DAP variables and expressions]]) #M13
 - [ ] CLI: the real-time report (drift, real-time load) is printed in `fast` mode too, without `--can` #later
+- [ ] Tooling cleanup: decide whether `tools/isa_audit.zig` still adds value next to `tools/isa_sweep.zig` (both check the decoder against `dis2000`), and whether `tools/ring_bench.zig` folds into `tools/bench.zig` now that the ring buffer is no longer tuned #later
+- [ ] Test rig follow-up: tests with their own setup structs (`flash_api.zig`, `flash_api_f021.zig`, `flash_fsm.zig`, `hooks.zig`) and those loading through `loader.Image` (`flash_image.zig`, DAP server) could build on `src/test_rig.zig` #later
 
 - [ ] Flash wait states, prefetch and cache timing #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
@@ -54,7 +57,6 @@ kanban-plugin: board
 - [ ] CLI: repeatable options in zig_easy_cli, replace the raw argv scan for `--export` / `--vcd` / `--load` #later
 - [ ] Program images: TI-TXT / Motorola S-record / hex2000 boot table formats, `--flash_image` region check when the memory map changes (other devices) #later
 - [ ] Board presets as `--board <preset name>` without a file #later
-- [ ] CAN: board file `can.<bus>` sections (bit rate, scripted nodes from a candump file), `--log_bus can.*`, `can.*` VCD signals, wired with the MCAN and DCAN controllers #M5
 - [ ] CAN bus: error-passive transmitter timing (suspend transmission), identical-identifier collisions, FD dynamic stuff bits #later
 - [ ] MCAN: CAN FD operation (data phase bit timing, TDC, FD frames received with FDOE = 0 as format errors), test and loopback modes, external timestamp counter (TSCC.TSS = 2), message RAM watchdog, ECC aggregator #later
 - [ ] MCAN: check on the LaunchPad the C28x mapping of 16-bit accesses to MCAN registers / message RAM (modelled as byte addresses, half at +2) and the CREL value #later
@@ -90,6 +92,11 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] [[M15.4 Fault post-mortem]] #M15
+- [ ] [[M15.3 Application start state]] #M15
+- [ ] [[M15.1 I2C repeat mode conformance]] #M15
+- [ ] [[M15 Firmware bring-up robustness]] #M15
+- [ ] FMI FMU: closed loop with `BuckPlant.fmu` (FMPy, `tools/fmu_closed_loop.py`) settles at 6.3 A / 6.35 V into 1 ohm, whereas the plugin plant and the Python master (`examples/lockstep/master.py`) regulate 8 A; independent of the step (0.5 to 40 us). Find the cause (Modelica diode/switch model, exchange order in the script, sense seen by the device) #M14
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
 - [ ] [[M14 Co-simulation]] #M14
@@ -128,6 +135,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M14.7 Scripted CAN traffic]] #M14
 - [x] [[M14.3 Lockstep run mode]] #M14
 - [x] [[M14.2 Output tap roles]] #M14
 - [x] [[M14.1 Analog input plugin role]] #M14

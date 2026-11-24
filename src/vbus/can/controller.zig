@@ -49,7 +49,6 @@
 
 const std = @import("std");
 const mmio = @import("../../mmio.zig");
-const memory = @import("../../memory.zig");
 const clk = @import("../../clocks.zig");
 const timebase = @import("../../timebase.zig");
 const trace = @import("../../trace.zig");
@@ -1614,8 +1613,6 @@ const StartTap = struct {
     }
 };
 
-const test_device = &@import("../../device/root.zig").f28p65x;
-
 test "mcan_echo: filtered frames echoed with ID + 1 through the TX FIFO, timestamps at start of frame" {
     try checkMcanEcho(@embedFile("mcan_echo_elf"), false);
 }
@@ -1627,26 +1624,17 @@ test "mcan_echo_isr: same echoes from the RX FIFO 0 interrupt, main loop in IDLE
 /// Runs mcan_echo or its interrupt-driven variant (`isr`) against a scripted
 /// node and checks the echoes, counters and last received frame.
 fn checkMcanEcho(image: []const u8, isr: bool) !void {
-    const elf_mod = @import("../../elf.zig");
-    const loader = @import("../../loader.zig");
-    const peripherals = @import("../../peripherals.zig");
     const scripted = @import("scripted.zig");
-    const Cpu = @import("../../cpu.zig").Cpu;
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var elf = try elf_mod.Elf.parse(arena, image);
-    var mem = try memory.Memory.init(arena, test_device.regions);
-    var periph: peripherals.Peripherals = .{};
-    try periph.attach(&mem, arena, &test_device.peripherals);
-    _ = try loader.load(&mem, &elf);
-    var cpu = Cpu.init(&mem, try loader.entryPoint(&elf, .auto, test_device.flash_entry));
-    cpu.reset_controller = &periph.reset_controller;
-    cpu.pie = &periph.pie;
-    cpu.lpmcr = test_device.peripherals.lpmcr;
-    var time: timebase.TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
-    periph.clocks.time_base = &time;
+    var rig: @import("../../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, image, .{ .arena = true });
+    defer rig.deinit();
+    const arena = rig.gpa;
+    const cpu = &rig.cpu;
+    const mem = &rig.mem;
+    const periph = &rig.periph;
+    rig.wireCpu();
+    rig.startTime();
 
     // Accepted: range filter, mask filter, then a burst in the range filter.
     // Rejected: outside the filters, standard identifier, remote frame. The
@@ -1672,7 +1660,7 @@ fn checkMcanEcho(image: []const u8, isr: bool) !void {
         \\(0.013000) can0 123456B2#0A
     , .{}, &error_line);
     var bus: can.Bus = .init("MCANA", .{});
-    bus.time_base = &time;
+    bus.time_base = &rig.time;
     _ = try bus.attach(arena, .of(scripted.ScriptedNode, &node));
     try periph.mcans()[0].attachBus(arena, &bus);
     var tap: StartTap = .{};
@@ -1702,24 +1690,19 @@ fn checkMcanEcho(image: []const u8, isr: bool) !void {
         try testing.expectEqual(tap.startOf(echo.frame.id).? + bus.frameDurationPs(&echo.frame), echo.time.ps);
     }
 
-    const symbol = struct {
-        fn address(e: *const elf_mod.Elf, name: []const u8) memory.Address {
-            return @intCast(e.findSymbol(name).?.value);
-        }
-    };
-    try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "rxCount")));
-    try testing.expectEqual(accepted.len, try mem.read32(symbol.address(&elf, "txCount")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "txDropped")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "rxLost")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "busOffCount")));
-    try testing.expectEqual(0, try mem.read32(symbol.address(&elf, "txErrCount")));
+    try testing.expectEqual(accepted.len, try mem.read32(rig.symbol("rxCount")));
+    try testing.expectEqual(accepted.len, try mem.read32(rig.symbol("txCount")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("txDropped")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("rxLost")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("busOffCount")));
+    try testing.expectEqual(0, try mem.read32(rig.symbol("txErrCount")));
     // TX FIFO drained.
     try testing.expectEqual(8, periph.mcans()[0].txFifoFree());
     try testing.expectEqual(0, periph.mcans()[0].regs.get("TXBRP"));
 
     // Last received frame (MCAN_RxBufElement: id, rtr, xtd, esi, rxts, dlc,
     // ..., data): RXTS counts 15 bit times per tick from reset.
-    const last_rx = symbol.address(&elf, "lastRx");
+    const last_rx = rig.symbol("lastRx");
     try testing.expectEqual(0x123456B2, try mem.read32(last_rx));
     try testing.expectEqual(1, try mem.read32(last_rx + 4));
     try testing.expectEqual(1, try mem.read32(last_rx + 10));
@@ -1730,7 +1713,7 @@ fn checkMcanEcho(image: []const u8, isr: bool) !void {
     if (isr) {
         // At least one interrupt per burst, at most one per frame; the CPU
         // sleeps in between.
-        const interrupts = try mem.read32(symbol.address(&elf, "isrCount"));
+        const interrupts = try mem.read32(rig.symbol("isrCount"));
         try testing.expect(interrupts >= 3 and interrupts <= accepted.len);
         try testing.expect(cpu.instructions < cpu.cycles / 10);
     }

@@ -71,7 +71,7 @@ zig-out/bin/c2kemu app.hex --boot 0x88000 --max_time 2s
 | Option | Output |
 |---|---|
 | `--log_pins` | each GPIO pin change, with cycle count and emulated time |
-| `--log_bus 'i2c.*'` | each transaction on the selected [board](board-file.md) buses |
+| `--log_bus 'i2c.*'` | each transaction on the selected [board](board-file.md) buses; `can.*` logs the frames of the CAN buses in use (candump format) |
 | `--stats` | executed instructions and emulation speed at the end |
 | `--vcd <file>` | waveform file, see [Export and view waveforms](waveforms.md) |
 

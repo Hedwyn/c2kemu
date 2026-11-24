@@ -57,7 +57,6 @@ typedef struct c2k_time {
 typedef enum c2k_role {
     C2K_ROLE_I2C_TARGET = 0,
     C2K_ROLE_I2C_TAP = 1,
-    /* Reserved: no CAN bus yet. */
     C2K_ROLE_CAN_NODE = 2,
     C2K_ROLE_CAN_TAP = 3,
     C2K_ROLE_GPIO_INPUT = 4,
@@ -192,6 +191,56 @@ typedef struct c2k_analog_output_tap_ops {
     void (*on_value)(void *instance, c2k_time now, const char *pin, int64_t microvolts);
 } c2k_analog_output_tap_ops;
 
+/* CAN frame. `length` is the number of data bytes of a frame the emulator
+ * gives (0 for a remote frame); for a frame the plugin gives, it is ignored:
+ * the number of bytes follows from `dlc` and the format (classic: min(dlc, 8),
+ * FD: 0 to 64 by DLC). */
+typedef struct c2k_can_frame {
+    /* 11-bit identifier, 29-bit when extended. */
+    uint32_t id;
+    bool extended;
+    /* Remote transmission request (classic frames). */
+    bool remote;
+    /* CAN FD format and its flags (bit rate switch, error state indicator). */
+    bool fd;
+    bool bit_rate_switch;
+    bool error_state_indicator;
+    /* Data length code, 0 to 15. */
+    uint8_t dlc;
+    uint8_t length;
+    uint8_t data[64];
+} c2k_can_frame;
+
+/* CAN node callbacks: the plugin is a node of the virtual CAN bus of a module
+ * (MCAN, DCAN), such as the other ECUs of the network. It sends one frame at a
+ * time and receives the frames of the other nodes. on_reset may be NULL. All
+ * times are emulated. */
+typedef struct c2k_can_node_ops {
+    /* Frame to send next and the earliest time it may start, in picoseconds;
+     * false when the node has nothing to send. Called at every arbitration and
+     * by the emulator's scheduler, often: it must not change the node's state
+     * and must keep returning the same frame until on_tx_done. */
+    bool (*next_tx)(void *instance, c2k_can_frame *frame, uint64_t *ready_ps);
+    /* End of the transmission of the frame next_tx returned. Unless the plugin
+     * returns another frame, an unacknowledged frame is sent again (automatic
+     * retransmission). */
+    void (*on_tx_done)(void *instance, c2k_time now, bool acked);
+    /* Frame sent by another node, at its end of frame. */
+    void (*on_rx)(void *instance, c2k_time now, const c2k_can_frame *frame);
+    /* Device reset; off-chip nodes usually only react to power-on resets. */
+    void (*on_reset)(void *instance, c2k_reset_kind kind);
+} c2k_can_node_ops;
+
+/* CAN tap callbacks: the plugin observes every frame on the bus without taking
+ * part in it. Called at the end of each frame, in order; the bus is evaluated
+ * lazily, so `now` can precede the cycle count the emulator has reached. The
+ * callback may not call back into the emulator. */
+typedef struct c2k_can_tap_ops {
+    /* End of a frame. `acked` is false for an attempt nobody acknowledged,
+     * which ends with an error frame. */
+    void (*on_frame)(void *instance, c2k_time now, const c2k_can_frame *frame, bool acked);
+} c2k_can_tap_ops;
+
 typedef struct c2k_plugin {
     uint32_t abi_version;
     /* Model name in board files, unique among compiled-in plugins. */
@@ -203,9 +252,8 @@ typedef struct c2k_plugin {
     /* Callbacks of each role, NULL for roles the plugin does not support. */
     const c2k_i2c_target_ops *i2c_target;
     const c2k_i2c_tap_ops *i2c_tap;
-    /* Reserved: no CAN bus yet, must be NULL. */
-    const void *can_node;
-    const void *can_tap;
+    const c2k_can_node_ops *can_node;
+    const c2k_can_tap_ops *can_tap;
     const c2k_gpio_input_ops *gpio_input;
     const c2k_analog_input_ops *analog_input;
     const c2k_pin_tap_ops *pin_tap;

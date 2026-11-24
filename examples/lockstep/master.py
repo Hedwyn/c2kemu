@@ -80,6 +80,7 @@ def advance(link, to_ps, changes):
     payload = struct.pack("<QI", to_ps, len(changes))
     for index, stamp_ps, value, slope in changes:
         payload += struct.pack("<HBQqq", index, 0 if slope is None else 1, stamp_ps, value, slope or 0)
+    payload += struct.pack("<I", 0)  # CAN frames: none (no CAN bus bound)
     link.send(ADVANCE, payload)
     frame_type, payload = link.receive()
     if frame_type == ERROR:
@@ -183,7 +184,7 @@ def main():
     args = parser.parse_args()
 
     link = Link(connect(args.socket, args.connect_wait))
-    link.send(HELLO, struct.pack("<H", 1))
+    link.send(HELLO, struct.pack("<H", 2))
     frame_type, payload = link.receive()
     if frame_type != BINDINGS:
         sys.exit(f"expected the bindings, got frame {frame_type}")

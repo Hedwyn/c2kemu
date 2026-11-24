@@ -31,6 +31,7 @@ pub const data_backends = @import("data_backends/root.zig");
 pub const gpio = @import("gpio.zig");
 pub const gpio_input = @import("gpio_input.zig");
 pub const pin_tap = @import("pin_tap.zig");
+pub const can_network = @import("can_network.zig");
 pub const flash = @import("flash.zig");
 pub const reset = @import("reset.zig");
 pub const peripherals = @import("peripherals.zig");
@@ -70,4 +71,5 @@ pub const board = @import("board/root.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("cpu_test.zig");
+    _ = @import("peripherals_test.zig");
 }

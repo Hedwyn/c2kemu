@@ -25,6 +25,13 @@ address = 0x50
 model = "eeprom_24xx"
 fault = "none"
 params = { part = "24AA256UID", file = "eeprom.bin" }
+
+[[can]]
+bus = "MCANA"
+bit_rate = 500_000
+script = "commands.log"
+repeat = "100ms"
+log = "rx.log"
 ```
 
 ## Top level
@@ -103,15 +110,19 @@ an analog pin at mid-scale).
 [lockstep]
 inputs = ["analog.A2", "gpio.GPIO8"]
 outputs = ["gpio.GPIO0", "epwm1.A", "dac.DACA"]
+can = ["MCANA"]
 ```
 
 | Key | Type | Description |
 |---|---|---|
 | `inputs` | array of strings | pins the master stimulates: `analog.<pin>` (ADC channel name, as in `[analog]`) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]` or `[gpio]`, nor a participant |
 | `outputs` | array of strings | traced signals the master receives, named as in [Traced signals](signals.md) (`gpio.GPIO12`, `epwm1.A`, `dac.DACA`). A name that is not a signal of the device stops the run at startup |
+| `can` | array of strings | CAN modules (`"MCANA"`, `"CANA"`) whose bus the master is a node of: it sends frames from time stamps it chooses and receives the frames the device and the scripted nodes send, for masters that model the rest of the network. See [CAN buses](lockstep.md#can-buses) |
 
-The master addresses inputs and outputs by their index in these lists (the
-`bindings` frame carries the names).
+The master addresses inputs, outputs and CAN buses by their index in these
+lists (the `bindings` frame carries the names). A bound CAN bus uses the bit
+rate of the bus (`bit_rate` of a [`[[can]]`](#can) entry, else 500 kbit/s) and
+exists in lockstep runs only.
 
 ## `[identity]`
 
@@ -144,22 +155,56 @@ External reset applied during the run. Repeatable.
 | `at` | duration string | required | emulated time of the reset, e.g. `"10s"`, `"250ms"`, `"50us"` |
 | `source` | string | `"xrs"` | `"xrs"`: XRSn pin, RAM kept. `"por"`: power cycle, RAM cleared |
 
+## `[[can]]`
+
+Scripted node on the CAN bus of a module: the rest of a CAN network (a host
+controller, other ECUs) replaying a candump log on the emulated time base.
+Repeatable, with any number of nodes per bus. It works in every run mode and
+does not need a host interface; the run is the same in a plain and a
+[lockstep](lockstep.md) run.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `bus` | string | required | CAN module of the device: `"MCANA"`, `"MCANB"` (F28P65x), `"CANA"`, `"CANB"` (as the device has them); `"can.<module>"` is accepted too |
+| `script` | string | required | candump log file (`(seconds) interface ID#DATA`, as written by `candump -L` and by `--log_bus`), relative to the working directory. CAN FD lines (`##`) are accepted |
+| `bit_rate` | integer | `500000` | nominal bit rate of the bus, in bit/s. It belongs to the bus: nodes of the same bus that set it must agree |
+| `timing` | string | `"absolute"` | `"absolute"`: the time stamps are emulated times. `"relative"`: relative to the first frame of the file (replay of a capture) |
+| `offset` | duration string | `"0s"` | added to every frame time |
+| `interface` | string | all lines | replays only the lines of this interface (`can0`) |
+| `repeat` | duration string | played once | plays the script again every period (keep-alive frames). Must exceed the time from the first frame to the last |
+| `log` | string | none | candump log written with the frames the node receives (from the firmware and from the other nodes), interface field = module name |
+
+Frames are sent in file order, no earlier than their time. A busy bus or a lost
+arbitration delays them, and so the following frames. A frame nobody
+acknowledges (no controller enabled yet) is sent again, as a CAN controller
+would. With `repeat`, a cycle still unfinished when the next one is due is
+dropped instead of piling up: the traffic resumes on schedule once the firmware
+listens. Nothing reaches the firmware before it enables the controller: a
+frame sent earlier is acknowledged by another node, or not at all.
+
+A module nobody uses (no `[[can]]`, no CAN participant, no `--can`) stays
+unconnected, as on a bare chip. The bus is shared with `--can` in the same run
+(the host interface is one more node) and with `--log_bus 'can.*'`, which logs
+every frame of the bus.
+
 ## `[[participant]]`
 
 One part on a virtual bus. Repeatable.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`), `"gpio.GPIO<n>"`, a pin driven by a plugin or tapped, `"gpio"` (taps, with `pins`), `"analog.<output>"` (`DACA`, `DACB` on the F28004x; `DACA`, `DACC` on the F28P65x) or `"analog"` (taps, with `pins`) |
+| `bus` | string | required | `"i2c.<module>"`, an I2C module of the device (F28P65x: `"i2c.I2CA"`, `"i2c.I2CB"`; F28004x: `"i2c.I2CA"`), `"can.<module>"`, a CAN module (`"can.MCANA"`, `"can.CANA"`), `"gpio.GPIO<n>"`, a pin driven by a plugin or tapped, `"gpio"` (taps, with `pins`), `"analog.<output>"` (`DACA`, `DACB` on the F28004x; `DACA`, `DACC` on the F28P65x) or `"analog"` (taps, with `pins`) |
 | `model` | string | required | name of a plugin compiled into the emulator (`--list_plugins`) |
-| `role` | string | `"target"` (`"input"` on a GPIO pin) | `"target"`: answers at `address`. `"tap"`: observes the bus, the GPIO pins or the analog outputs. `"input"`: drives the pin |
+| `role` | string | `"target"` (`"node"` on a CAN bus, `"input"` on a GPIO pin) | `"target"`: answers at `address`. `"node"`: node of a CAN bus. `"tap"`: observes the bus, the GPIO pins or the analog outputs. `"input"`: drives the pin |
 | `pins` | array of strings | | taps on `"gpio"` (`["GPIO0", "GPIO1"]`) or `"analog"` (`["DACA"]`): the pins one instance observes |
 | `address` | integer | | targets only: 7-bit I2C address |
 | `fault` | string | `"none"` | targets only: `"none"`, `"absent"`, `"nack"`, `"stuck_busy"` |
 | `params` | inline table | `{}` | parameters of the model |
 
-`address` and `fault` are refused for taps and for GPIO pins and analog
-outputs. `pins` is only for taps on `gpio` and `analog`, and `bus` then names
+`address` and `fault` are refused for taps, for CAN buses, and for GPIO pins and
+analog outputs. A CAN participant is a plugin sending frames and receiving
+those of the other nodes (`node`) or observing every frame (`tap`); its bit
+rate is that of the bus (`bit_rate` of a `[[can]]` entry, else 500 kbit/s). `pins` is only for taps on `gpio` and `analog`, and `bus` then names
 no pin (a tap on `"gpio.GPIO0"` has none either). An analog output takes taps
 only. Pin taps receive the level the board sees on each pin, after the pin mux;
 analog output taps receive the voltage of a buffered DAC. See
