@@ -100,7 +100,7 @@ for every event of the bus.
 
 | Field | Valid for | Description |
 |---|---|---|
-| `kind` | all | `C2K_I2C_EVENT_START`, `C2K_I2C_EVENT_BYTE`, `C2K_I2C_EVENT_STOP` |
+| `kind` | all | `C2K_I2C_EVENT_START`, `C2K_I2C_EVENT_BYTE`, `C2K_I2C_EVENT_STOP`, `C2K_I2C_EVENT_ABANDONED` (transaction dropped by a module or device reset, no stop; targets get no `on_stop`) |
 | `direction` | start, byte | write or read |
 | `address` | start | 7-bit address |
 | `repeated` | start | start following a start, without stop |

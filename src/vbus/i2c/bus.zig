@@ -138,6 +138,17 @@ pub const Event = union(enum) {
         acked: bool,
     },
     stop,
+    /// Transaction dropped without a stop: the bus is free again, targets
+    /// were not told (a 24xx does not commit a write cycle).
+    abandoned: Abandon,
+};
+
+/// Why a transaction ended without a stop.
+pub const Abandon = enum {
+    /// Firmware cleared MDR.IRS (module reset, e.g. after a timeout).
+    module_reset,
+    /// Warm or power-on device reset.
+    device_reset,
 };
 
 /// Observer receiving every bus event, with no influence on the bus.
@@ -287,9 +298,17 @@ pub const Bus = struct {
         self.publish(now, &.stop);
     }
 
-    /// Frees the bus and resets the targets.
-    pub fn reset(self: *Bus, kind: mmio.ResetKind) void {
+    /// Drops the pending transaction, if any, without a stop condition.
+    pub fn abandon(self: *Bus, now: Time, reason: Abandon) void {
+        if (self.state == .idle) return;
         self.state = .idle;
+        self.publish(now, &.{ .abandoned = reason });
+    }
+
+    /// Frees the bus (a pending transaction is abandoned) and resets the
+    /// targets.
+    pub fn reset(self: *Bus, now: Time, kind: mmio.ResetKind) void {
+        self.abandon(now, .device_reset);
         for (&self.targets) |*slot| {
             const entry = slot.* orelse continue;
             if (entry.target.vtable.on_reset) |f| f(entry.target.ctx, kind);
@@ -475,7 +494,7 @@ test "fault injection" {
     try testing.expectEqual(5, tap.count);
 
     bus.setFault(0x50, .none);
-    bus.reset(.warm);
+    bus.reset(at(0), .warm);
     try testing.expect(!bus.isBusy());
     try testing.expectEqual(.ack, bus.start(at(9), 0x50, .write));
 }
@@ -487,9 +506,9 @@ test "target reset and persistence" {
     try bus.attach(0x50, .of(TestMemory, &memory));
     memory.data[0] = 0x42;
 
-    bus.reset(.warm);
+    bus.reset(at(0), .warm);
     try testing.expectEqual(0x42, memory.data[0]);
-    bus.reset(.power_on);
+    bus.reset(at(0), .power_on);
     try testing.expectEqual(0, memory.data[0]);
     try bus.persist();
     try testing.expectEqual(1, memory.persisted);

@@ -23,6 +23,7 @@ a starting point for your own firmware.
 | [`float_math`](https://github.com/Hedwyn/c2kemu/tree/master/examples/float_math) | 16-bit float conversions, multiply-accumulate, clamps, TMU per-unit conversions, double-precision arithmetic and conversions, FPU32 / FPU64 special values (C at -O4 plus an assembly kernel) | instruction coverage, FPU flags |
 | [`i2c_eeprom`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom) | Writes and reads back a page of an I2C EEPROM | board file, plugins |
 | [`i2c_eeprom_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_eeprom_isr) | Same test, data moved by I2C FIFO interrupts (F28P65x, F28004x) | I2C interrupts |
+| [`i2c_repeat`](https://github.com/Hedwyn/c2kemu/tree/master/examples/i2c_repeat) | Polled I2C driver in repeat mode (address-then-data write, restart read, ACK polling) at 100 and 400 kHz | board file, plugins |
 | [`mcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo) | Echoes CAN frames with ID + 1 | host CAN bridge, real-time profiles |
 | [`mcan_echo_isr`](https://github.com/Hedwyn/c2kemu/tree/master/examples/mcan_echo_isr) | Same echo from the MCAN RX FIFO interrupt, main loop in `IDLE` | MCAN interrupts |
 | [`dcan_echo`](https://github.com/Hedwyn/c2kemu/tree/master/examples/dcan_echo) | Echoes CAN frames with ID + 1 through DCAN message objects (F28P65x, F28004x) | DCAN controller, host CAN bridge |

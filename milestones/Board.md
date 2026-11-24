@@ -94,7 +94,6 @@ kanban-plugin: board
 
 - [ ] [[M15.4 Fault post-mortem]] #M15
 - [ ] [[M15.3 Application start state]] #M15
-- [ ] [[M15.1 I2C repeat mode conformance]] #M15
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: closed loop with `BuckPlant.fmu` (FMPy, `tools/fmu_closed_loop.py`) settles at 6.3 A / 6.35 V into 1 ohm, whereas the plugin plant and the Python master (`examples/lockstep/master.py`) regulate 8 A; independent of the step (0.5 to 40 us). Find the cause (Modelica diode/switch model, exchange order in the script, sense seen by the device) #M14
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
@@ -135,6 +134,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.1 I2C repeat mode conformance]] #M15
 - [x] [[M14.7 Scripted CAN traffic]] #M14
 - [x] [[M14.3 Lockstep run mode]] #M14
 - [x] [[M14.2 Output tap roles]] #M14

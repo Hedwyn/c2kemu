@@ -68,7 +68,7 @@ pub const I2cTargetOps = extern struct {
     on_persist: ?*const fn (instance: *anyopaque) callconv(.c) c_int = null,
 };
 
-pub const I2cEventKind = enum(c_int) { start = 0, byte = 1, stop = 2 };
+pub const I2cEventKind = enum(c_int) { start = 0, byte = 1, stop = 2, abandoned = 3 };
 
 pub const I2cResponse = enum(c_int) {
     ack = 0,
