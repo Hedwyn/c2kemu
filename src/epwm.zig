@@ -1398,9 +1398,11 @@ pub const Bank = struct {
                 // A module whose counter was just replaced by a phase load
                 // has no events at its old position.
                 if (landed & bit == 0) continue;
-                // The counter replaced by a phase load has no events, but a
-                // delayed edge may still come due.
-                if (self.sync_loaded & bit == 0) pwm.landing(self, self.now) else pwm.updatePins(self, self.now);
+                // The counter replaced by a phase load has no events at its
+                // old position, but a load of zero is a zero event (shadow
+                // loads, event trigger). Otherwise a delayed edge may still
+                // come due.
+                if (self.sync_loaded & bit == 0 or pwm.counter == 0) pwm.landing(self, self.now) else pwm.updatePins(self, self.now);
             }
         }
     }
@@ -1890,6 +1892,36 @@ test "sync slaves with zero phase load their shadow registers at zero" {
         // Period 8 cycles, CMPB = 3 matched on the way up 3 cycles after each zero.
         try testing.expectEqual(35, edges[n - 1][0]);
         try testing.expectEqual(et_soca | et_socb, f.port(i).read(Regs.offsetOf("ETFLG"), .w16));
+    }
+}
+
+test "sync slaves keep SOC pulses and ETFLG (up and up-down, zero and shifted phase)" {
+    for ([_]u32{ 0, 2 }) |ctr_mode| {
+        for ([_]u32{ 0, 2 }) |phase| {
+            var f: Fixture = undefined;
+            try f.setUp(3, .select);
+            defer f.tearDown();
+            for (0..3) |i| {
+                f.poke(i, "TBPRD", 5);
+                f.poke(i, "CMPB", 2);
+                f.poke(i, "ETSEL", etsel_socaen | (if (ctr_mode == 0) @as(u32, 2) else 6) << 8 | etsel_socben | 1 << 12);
+                f.poke(i, "ETPS", 1 << 8 | 1 << 12);
+            }
+            f.poke(0, "SYNCOUTEN", syncouten_zero);
+            f.poke(0, "TBCTL", ctr_mode);
+            for (1..3) |i| {
+                f.poke(i, "SYNCINSEL", 1);
+                f.poke(i, "TBPHS", phase);
+                f.poke(i, "TBCTL", ctr_mode | tbctl_phsen);
+            }
+            f.run(60);
+            for (0..3) |i| {
+                var edges: [16][2]u64 = undefined;
+                try testing.expect(edgesOf(&f, f.signal(i, 3), &edges) >= 3);
+                try testing.expect(edgesOf(&f, f.signal(i, 4), &edges) >= 3);
+                try testing.expectEqual(et_soca | et_socb, f.port(i).read(Regs.offsetOf("ETFLG"), .w16));
+            }
+        }
     }
 }
 
