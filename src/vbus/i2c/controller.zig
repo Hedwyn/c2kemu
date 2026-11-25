@@ -40,6 +40,11 @@
 //! mode. Clearing IRS in mid-transfer drops the transaction without a stop
 //! (targets see none; the bus log shows it as abandoned).
 //!
+//! A received byte with no room in DRR (RRDY still set, RSFULL) holds the clock
+//! before its ACK slot: NACKMOD/STP written until firmware reads DRR apply to
+//! that byte, and the ACK slot follows one bit time after the read. RRDY left
+//! set by a previous transaction is cleared when a new one starts (FIFO off).
+//!
 //! Data path, FIFO off: DXR is copied to the transmit shift register when the
 //! previous byte is out (XRDY set), a received byte lands in DRR (RRDY set).
 //! FIFO on (FFTX.I2CFFEN): 16-byte transmit and receive FIFOs with their level
@@ -139,8 +144,6 @@ pub const Controller = struct {
     remaining: u32 = 0,
     /// Transmit shift register: next byte to send.
     tx_shift: ?u8 = null,
-    /// Received byte waiting for room in DRR or the receive FIFO.
-    rx_shift: ?u8 = null,
     tx_fifo: Fifo = .{},
     rx_fifo: Fifo = .{},
     /// PIE channels of I2CINT1 (basic) and I2CINT2 (FIFO), null when not wired.
@@ -417,7 +420,6 @@ pub const Controller = struct {
         self.regs.set("MDR", self.regs.get("MDR") & ~@as(u32, mdr_stt | mdr_stp));
         self.step = .idle;
         self.tx_shift = null;
-        self.rx_shift = null;
     }
 
     fn beginTransfer(self: *Controller) void {
@@ -425,6 +427,8 @@ pub const Controller = struct {
         self.direction = if (mdr & mdr_trx != 0) .write else .read;
         const count = self.regs.get("CNT");
         self.remaining = if (count == 0) 0x10000 else count;
+        // A byte left unread by the previous transaction is dropped.
+        if (self.regs.get("STR") & str_bb == 0 and !self.fifoEnabled()) self.setStatus(str_rrdy, false);
         self.setStatus(str_bb, true);
         self.setStatus(str_ardy, false);
         // The transmit shift register is loaded as the start goes out.
@@ -460,6 +464,14 @@ pub const Controller = struct {
                     }
                 },
                 .read => {
+                    // Without room for the byte the clock is held before the
+                    // ACK slot, so NACKMOD/STP written until firmware frees
+                    // DRR still apply to this byte.
+                    if (!self.canReceive()) {
+                        self.setStatus(str_rsfull, true);
+                        self.step = .stalled;
+                        return;
+                    }
                     const mdr = self.regs.get("MDR");
                     // STP in repeat mode NACKs the byte in flight, in non-repeat
                     // mode the last one of the count.
@@ -474,13 +486,8 @@ pub const Controller = struct {
                         self.setStatus(str_nacksnt, true);
                         self.regs.set("MDR", mdr & ~@as(u32, mdr_nackmod));
                     }
-                    if (self.receive(value)) {
-                        self.byteDone();
-                    } else {
-                        self.rx_shift = value;
-                        self.setStatus(str_rsfull, true);
-                        self.step = .stalled;
-                    }
+                    _ = self.receive(value);
+                    self.byteDone();
                 },
             },
             .stop => {
@@ -568,10 +575,10 @@ pub const Controller = struct {
         switch (self.direction) {
             .write => self.nextByte(),
             .read => {
-                if (!self.receive(self.rx_shift.?)) return;
-                self.rx_shift = null;
+                if (!self.canReceive()) return;
                 self.setStatus(str_rsfull, false);
-                self.byteDone();
+                // The ACK slot of the held byte.
+                self.startStep(.byte, 1);
             },
         }
     }
@@ -586,6 +593,11 @@ pub const Controller = struct {
         if (self.regs.get("STR") & str_xrdy != 0) return null;
         self.setStatus(str_xrdy, true);
         return @truncate(self.regs.get("DXR"));
+    }
+
+    fn canReceive(self: *const Controller) bool {
+        if (self.fifoEnabled()) return self.regs.get("FFRX") & ff_reset != 0 and self.rx_fifo.len < fifo_depth;
+        return self.regs.get("STR") & str_rrdy == 0;
     }
 
     /// Stores a received byte in DRR or the receive FIFO; false when full.
@@ -846,10 +858,12 @@ test "random read: hold with ARDY, repeated start, RSFULL stall, NACKed last byt
     f.mdrOr(mdr_stp);
     f.run(20_000 + 18_000);
     try f.expectStatus(str_rrdy, str_rsfull);
-    // DRR not read: the second byte waits in the shift register.
+    // DRR not read: the second byte waits before its ACK slot.
     f.run(18_000);
     try f.expectStatus(str_rrdy | str_rsfull | str_bb, 0);
     try testing.expectEqual(0x11, f.get("DRR"));
+    try f.expectStatus(0, str_rrdy | str_rsfull);
+    f.run(2_000);
     try f.expectStatus(str_rrdy, str_rsfull);
     f.run(2_000);
     try f.expectStatus(str_scd, str_bb);
@@ -1255,4 +1269,41 @@ test "module reset mid-transfer abandons the transaction: no stop, bus free" {
     try testing.expectEqual(2, f.tap.count);
     try testing.expectEqual(i2c.Event{ .abandoned = .module_reset }, f.tap.events[1]);
     try f.expectStatus(str_xrdy | str_xsmt, str_bb | str_scd | str_ardy);
+}
+
+test "NACKMOD written after a late DRR read still applies to the held byte" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.target.data[0] = 0x11;
+    f.target.data[1] = 0x22;
+    f.target.data[2] = 0x33;
+
+    f.set("MDR", mdr_irs | mdr_mst | mdr_rm);
+    f.mdrOr(mdr_stt);
+    f.run(20_000 + 18_000);
+    try f.expectStatus(str_rrdy, 0);
+    // Byte 2 finished its data bits, DRR unread: held before the ACK slot.
+    f.run(18_000);
+    try f.expectStatus(str_rsfull, 0);
+    try testing.expectEqual(0x11, f.get("DRR"));
+    f.mdrOr(mdr_nackmod);
+    f.run(2_000);
+    try testing.expectEqual(false, f.tap.events[f.tap.count - 1].byte.acked);
+    try f.expectStatus(str_nacksnt, 0);
+}
+
+test "new transaction drops a stale RRDY" {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    f.set("MDR", mdr_irs | mdr_mst | mdr_rm);
+    f.mdrOr(mdr_stt);
+    f.run(20_000 + 18_000);
+    _ = f.get("DRR");
+    f.mdrOr(mdr_stp);
+    f.run(20_000);
+    try f.expectStatus(str_scd | str_rrdy, str_bb);
+    f.mdrOr(mdr_mst | mdr_stt);
+    try f.expectStatus(str_bb, str_rrdy);
 }
