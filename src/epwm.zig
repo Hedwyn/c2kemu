@@ -1863,6 +1863,36 @@ test "sync select: SYNCINSEL picks the source module" {
     try testing.expectEqual(0, f.port(1).read(Regs.offsetOf("TBCTR"), .w16));
 }
 
+test "sync slaves with zero phase load their shadow registers at zero" {
+    var f: Fixture = undefined;
+    try f.setUp(3, .select);
+    defer f.tearDown();
+    for (0..3) |i| {
+        f.poke(i, "TBPRD", 4);
+        f.poke(i, "CMPB", 2);
+        f.poke(i, "ETSEL", etsel_socaen | 6 << 8 | etsel_socben | 7 << 12);
+        f.poke(i, "ETPS", 1 << 8 | 1 << 12);
+    }
+    f.poke(0, "SYNCOUTEN", syncouten_zero);
+    f.poke(0, "TBCTL", 2);
+    for (1..3) |i| {
+        f.poke(i, "SYNCINSEL", 1);
+        f.poke(i, "TBCTL", 2 | tbctl_phsen);
+    }
+    f.run(20);
+    // New CMPB through the shadow, active at the next zero.
+    for (0..3) |i| f.poke(i, "CMPB", 3);
+    f.run(20);
+    for (0..3) |i| {
+        var edges: [16][2]u64 = undefined;
+        const n = edgesOf(&f, f.signal(i, 3), &edges);
+        try testing.expect(n >= 1);
+        // Period 8 cycles, CMPB = 3 matched on the way up 3 cycles after each zero.
+        try testing.expectEqual(35, edges[n - 1][0]);
+        try testing.expectEqual(et_soca | et_socb, f.port(i).read(Regs.offsetOf("ETFLG"), .w16));
+    }
+}
+
 test "idle bank reports no change; running bank reports the next event" {
     var f: Fixture = undefined;
     try f.setUp(1, .chain);
