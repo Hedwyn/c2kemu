@@ -1307,3 +1307,52 @@ test "new transaction drops a stale RRDY" {
     f.mdrOr(mdr_mst | mdr_stt);
     try f.expectStatus(str_bb, str_rrdy);
 }
+
+/// Polling driver read of `length` bytes: STT with the count in CNT, then each
+/// RRDY is polled (every `poll_cycles`) and DRR read; STP and NACKMOD are set
+/// while the last byte is in flight: once the next-to-last byte was read, or,
+/// with `set_before_read`, as soon as it is flagged.
+fn expectPolledRead(length: u32, repeat: bool, poll_cycles: u64, set_before_read: bool) !void {
+    var f: Fixture = .{};
+    try f.init();
+    defer f.deinit();
+    for (&f.target.data, 0..) |*byte, i| byte.* = @truncate(0xA0 + i);
+
+    f.set("CNT", length);
+    const repeat_bit: u32 = if (repeat) mdr_rm else 0;
+    f.set("MDR", mdr_irs | mdr_mst | repeat_bit);
+    f.mdrOr(mdr_stt);
+    if (length == 1) f.mdrOr(mdr_stp | mdr_nackmod);
+    var received: u32 = 0;
+    var polls: u32 = 0;
+    while (received < length and polls < 100_000) : (polls += 1) {
+        f.run(poll_cycles);
+        if (f.get("STR") & str_rrdy == 0) continue;
+        if (set_before_read and received + 2 == length) f.mdrOr(mdr_stp | mdr_nackmod);
+        try testing.expectEqual(0xA0 + received, f.get("DRR"));
+        received += 1;
+        if (!set_before_read and received + 1 == length) f.mdrOr(mdr_stp | mdr_nackmod);
+    }
+    try testing.expectEqual(length, received);
+    // Let the stop go out; nothing more may be clocked.
+    f.run(40_000);
+    try f.expectStatus(str_scd, str_bb | str_rrdy | str_rsfull);
+    // start, `length` bytes, stop.
+    try testing.expectEqual(length + 2, f.tap.count);
+    for (f.tap.events[1 .. 1 + length], 0..) |event, i| {
+        try testing.expectEqual(@as(u8, @truncate(0xA0 + i)), event.byte.value);
+        try testing.expectEqual(i + 1 < length, event.byte.acked);
+    }
+}
+
+test "polled read of 1 to 16 bytes: exactly N bytes, one NACK, RRDY clear" {
+    var length: u32 = 1;
+    while (length <= 16) : (length += 1) {
+        for ([_]bool{ false, true }) |repeat| {
+            for ([_]u64{ 100, 1_000 }) |poll_cycles| {
+                try expectPolledRead(length, repeat, poll_cycles, false);
+                try expectPolledRead(length, repeat, poll_cycles, true);
+            }
+        }
+    }
+}
