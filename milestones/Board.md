@@ -94,6 +94,11 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M15 Firmware bring-up robustness]] #M15
+- [ ] [[M15.7 FMU packing options]] #M15
+- [ ] [[M15.8 I2C read NACK timing]] #M15
+- [ ] [[M15.9 Lockstep analog sampling instants]] #M15
+- [ ] [[M15.10 Reference limit and ramp conformance]] #M15
+- [ ] [[M15.11 Synchronous bridge plant example]] #M15
 - [ ] FMI FMU: closed loop with `BuckPlant.fmu` (FMPy, `tools/fmu_closed_loop.py`) settles at 6.3 A / 6.35 V into 1 ohm, whereas the plugin plant and the Python master (`examples/lockstep/master.py`) regulate 8 A; independent of the step (0.5 to 40 us). Find the cause (Modelica diode/switch model, exchange order in the script, sense seen by the device) #M14
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
