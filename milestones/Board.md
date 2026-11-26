@@ -94,7 +94,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M15 Firmware bring-up robustness]] #M15
-- [ ] [[M15.10 Reference limit and ramp conformance]] #M15
 - [ ] [[M15.11 Synchronous bridge plant example]] #M15
 - [ ] FMI FMU: `BuckPlant.fmu` closed loop settles at 6.3 A / 6.35 V into 1 ohm: not the emulator (M15.9: same device FMU with the Python plant regulates 8 A; sampling staleness excluded). Open loop with the same gate edges (duty 0.33) the FMU gives 3.95 V, the Python plant and the ideal buck 7.9 V: the firmware then saturates its integrator limit (0.5), as with `master.py --vin 12`. Find why the Modelica model (switch Ron/Goff, diode Ids/Vt/R, CVODE at short steps) delivers half the voltage and fix `BuckPlant.mo` #M14
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
@@ -135,6 +134,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.10 Reference limit and ramp conformance]] #M15
 - [x] [[M15.9 Lockstep analog sampling instants]] #M15
 - [x] [[M15.8 I2C read NACK timing]] #M15
 - [x] [[M15.7 FMU packing options]] #M15

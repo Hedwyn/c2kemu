@@ -125,6 +125,10 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("int_math_f28004x_elf", .{
         .root_source_file = b.path("examples/int_math/f28004x/int_math.out"),
     });
+    // F28004x only (`make -C examples/iq_math DEVICE=f28004x`): IQmath, FPU32.
+    test_mod.addAnonymousImport("iq_math_f28004x_elf", .{
+        .root_source_file = b.path("examples/iq_math/f28004x/iq_math.out"),
+    });
     test_mod.addAnonymousImport("float_math_elf", .{
         .root_source_file = b.path("examples/float_math/float_math.out"),
     });

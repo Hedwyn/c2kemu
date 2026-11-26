@@ -597,6 +597,120 @@ fn expectIntMathResults(image: []const u8, device: *const @import("device/root.z
     try t.expectEqual(0, failures);
 }
 
+/// Slots of the `iq_math` results block (enum of its `main.c`), then `done`.
+const iq_math_values = 29;
+
+/// Host computation of the `iq_math` IQ24 results (see its `main.c`).
+fn iqMathExpected() [iq_math_values]u32 {
+    const q = 24;
+    const a: i64 = @as(i64, @intFromFloat(3.75 * (1 << q)));
+    const b: i64 = @as(i64, @intFromFloat(-1.25 * (1 << q)));
+    const big: i64 = 100 << q;
+    const small: i64 = 2553;
+    const limit: i64 = 10 << q;
+    const step: f32 = 60.0 / 23500.0;
+    const current: f32 = 10.0;
+    const negative: f32 = -2.5;
+    const counts: i64 = 2048;
+    const scale = struct {
+        fn word(x: i64) u32 {
+            return @truncate(@as(u64, @bitCast(x)));
+        }
+        fn mpy(x: i64, y: i64) u32 {
+            return word((x * y) >> q);
+        }
+        fn rmpy(x: i64, y: i64) u32 {
+            return word((x * y + (1 << (q - 1))) >> q);
+        }
+        fn fromDouble(x: f32) i64 {
+            return @intFromFloat(@as(f64, x) * 16777216.0);
+        }
+        fn fromFloat(x: f32) i64 {
+            return @intFromFloat(x * 16777216.0);
+        }
+        fn clamp(x: i64, hi: i64) i64 {
+            return @max(-hi, @min(hi, x));
+        }
+        fn float(x: i64) u32 {
+            return @bitCast(@as(f32, @floatFromInt(x)) / 16777216.0);
+        }
+    };
+    var out: [iq_math_values]u32 = undefined;
+    out[0] = scale.mpy(a, b);
+    out[1] = scale.mpy(a, small);
+    out[2] = scale.mpy(b, small);
+    out[3] = scale.mpy(big, a);
+    out[4] = scale.rmpy(b, small);
+    out[5] = scale.rmpy(b, a);
+    out[6] = scale.word(scale.fromDouble(step));
+    out[7] = scale.word(scale.fromFloat(step));
+    out[8] = scale.word(scale.fromDouble(negative));
+    out[9] = scale.word(scale.fromDouble(step * 0.01));
+    out[10] = scale.float(a);
+    out[11] = scale.float(small);
+    out[12] = scale.word(scale.clamp(big, limit));
+    out[13] = scale.word(scale.clamp(-big, limit));
+    out[14] = scale.word(scale.clamp(a, limit));
+    out[15] = scale.word(small * counts);
+    out[16] = scale.word(@divTrunc(a << q, b));
+    out[17] = scale.word(@divTrunc(small << q, a));
+    out[18] = scale.word(-b);
+    out[19] = @bitCast(@abs(negative));
+    out[20] = @bitCast(@abs(current));
+    out[21] = scale.word(@as(i64, @intFromFloat(0.0012207 * 16777216.0)) * counts);
+    out[22] = scale.mpy(@as(i64, @intFromFloat(0.0049 * 16777216.0)) * counts, @intFromFloat(4.8 * 16777216.0));
+    const step_iq = scale.fromDouble(step);
+    var ref_iq: i64 = 0;
+    var ref_float: f32 = 0;
+    var ref_conv: f32 = 0;
+    for (0..23500) |k| {
+        ref_iq = scale.clamp(ref_iq + step_iq, limit);
+        ref_float += step;
+        ref_conv = @as(f32, @floatFromInt(scale.clamp(scale.fromDouble(ref_conv + step), limit))) / 16777216.0;
+        if (k == 23) out[23] = scale.word(ref_iq);
+    }
+    out[24] = scale.word(ref_iq);
+    out[25] = @bitCast(ref_float);
+    out[26] = @bitCast(ref_conv);
+    out[27] = scale.word(scale.fromDouble(current));
+    out[28] = if (scale.fromDouble(current) < limit) 1 else 0;
+    return out;
+}
+
+test "iq_math results match the host computations" {
+    const device = &@import("device/root.zig").f280049;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var elf = try elf_mod.Elf.parse(arena, @embedFile("iq_math_f28004x_elf"));
+    var mem = try Memory.init(arena, device.regions);
+    var periph: peripherals.Peripherals = .{};
+    try periph.attach(&mem, arena, &device.peripherals);
+
+    var cpu = Cpu.init(&mem, try loader.load(&mem, &elf));
+    var time: @import("timebase.zig").TimeBase = .init(&cpu.cycles, periph.clocks.sysclkHz());
+    periph.clocks.time_base = &time;
+    periph.clocks.xtal_hz = @import("board/root.zig").presetByName(device.default_preset).?.xtal_hz;
+    const results: Address = @intCast(elf.findSymbol("iq_results").?.value);
+    cpu.extensions = device.cpu_extensions;
+    while (try mem.read32(results + 2 * iq_math_values) != 1) {
+        try t.expect(cpu.cycles < 50_000_000);
+        try t.expectEqual(.none, try cpu.step());
+    }
+    var failures: usize = 0;
+    for (iqMathExpected(), 0..) |want, k| {
+        const actual = try mem.read32(results + 2 * @as(Address, @intCast(k)));
+        // `_IQdiv` is a table-driven Newton-Raphson division that rounds: it may be one
+        // least significant bit above the truncated quotient.
+        const tolerance: u32 = if (k == 16 or k == 17) 1 else 0;
+        if (@abs(@as(i64, actual) - @as(i64, want)) > tolerance) {
+            std.debug.print("iq_math slot {d}: 0x{x:0>8}, expected 0x{x:0>8}\n", .{ k, actual, want });
+            failures += 1;
+        }
+    }
+    try t.expectEqual(0, failures);
+}
+
 /// Words of the `float_math` results block (layout in its `main.c`):
 /// `value[14]`, `forms[121]` (written by `forms.asm`), `dvalue[34]`,
 /// `dword[4]`, checksum, done.
