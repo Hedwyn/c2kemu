@@ -94,7 +94,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M15 Firmware bring-up robustness]] #M15
-- [ ] [[M15.7 FMU packing options]] #M15
 - [ ] [[M15.8 I2C read NACK timing]] #M15
 - [ ] [[M15.9 Lockstep analog sampling instants]] #M15
 - [ ] [[M15.10 Reference limit and ramp conformance]] #M15
@@ -138,6 +137,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.7 FMU packing options]] #M15
 - [x] [[M15.6 ePWM sync slave event trigger]] #M15
 - [x] [[M15.5 TI OTP and factory trims]] #M15
 - [x] [[M15.4 Fault post-mortem]] #M15

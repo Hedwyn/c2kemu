@@ -19,14 +19,27 @@ zig build fmu -Doptimize=ReleaseFast \
 ```
 
 The archive is `zig-out/fmu/c2k_fmu.fmu` (`-Dfmu_name` changes the model
-identifier and file name). `-Dplugin` and `-Doptimize` apply to the emulator
-inside it. The packer starts that emulator once to read the
+identifier and file name). The emulator inside the archive is the one of the
+build: `-Dplugin` (the plugins a `[[participant]]` model of the board file
+needs) and `-Doptimize` apply to it. `-Dfmu_emulator_args` adds emulator
+arguments, one per occurrence, after the board file:
+
+```
+zig build fmu -Dfmu_firmware=app.out -Dfmu_board=board.toml \
+    -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
+    -Dfmu_emulator_args=--boot -Dfmu_emulator_args=app
+```
+
+The packer starts that emulator once to read the
 [`[lockstep]`](board-file.md#lockstep) bindings, so the target must be the
 machine building. The archive holds `binaries/<platform>/` with the library
 and the `c2kemu` executable, `resources/` with the firmware, the board file and
 `c2k_fmu.args`, the emulator command line (one argument per line,
-`{resources}` stands for the resource directory; add arguments with the packer's
-`--emulator-arg`).
+`{resources}` stands for the resource directory; the packer's `--emulator-arg`
+adds arguments, as `-Dfmu_emulator_args` does). When the emulator exits before it
+listens (unknown participant model because its plugin is not in `-Dplugin`,
+rejected option, board error), the packer prints its command line, exit status
+and the last lines of its output, and fails.
 
 Each instance starts its own emulator process, which listens on a Unix socket
 in `/tmp`, so instances share nothing. The emulator is looked up next to the

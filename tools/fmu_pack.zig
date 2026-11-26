@@ -82,7 +82,11 @@ pub fn main(init: std.process.Init) !void {
     const firmware_bytes = try Io.Dir.cwd().readFileAlloc(io, firmware.?, arena, .limited(256 << 20));
     const board_bytes = try Io.Dir.cwd().readFileAlloc(io, board.?, arena, .limited(1 << 20));
 
-    const bindings = try probeBindings(io, arena, emulators.items[0].path, firmware.?, board.?, extra_args.items);
+    var failure: []const u8 = "";
+    const bindings = probeBindings(io, arena, emulators.items[0].path, firmware.?, board.?, extra_args.items, &failure) catch |err| {
+        std.debug.print("fmu_pack: {s}", .{failure});
+        return err;
+    };
 
     var files: std.ArrayList(File) = .empty;
     try files.append(arena, .{ .path = "modelDescription.xml", .data = try modelDescription(arena, identifier, bindings, firmware_bytes, board_bytes) });
@@ -104,10 +108,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try files.append(arena, .{ .path = "resources/firmware.out", .data = firmware_bytes });
     try files.append(arena, .{ .path = "resources/board.toml", .data = board_bytes });
-    var args_text: std.ArrayList(u8) = .empty;
-    try args_text.appendSlice(arena, "{resources}/firmware.out\n--board\n{resources}/board.toml\n");
-    for (extra_args.items) |argument| try args_text.print(arena, "{s}\n", .{argument});
-    try files.append(arena, .{ .path = "resources/c2k_fmu.args", .data = args_text.items });
+    try files.append(arena, .{ .path = "resources/c2k_fmu.args", .data = try argumentsText(arena, extra_args.items) });
 
     try writeZip(io, arena, output.?, files.items);
 }
@@ -129,18 +130,41 @@ const Bindings = struct {
 };
 
 /// Runs the emulator with the board file and reads the bindings it offers.
-fn probeBindings(io: Io, arena: std.mem.Allocator, emulator: []const u8, firmware: []const u8, board: []const u8, extra: []const []const u8) !Bindings {
+/// An emulator that exits before it listens (unknown participant model, rejected
+/// option, board error) is reported with its exit status and the end of its
+/// output, which `failure` receives.
+fn probeBindings(io: Io, arena: std.mem.Allocator, emulator: []const u8, firmware: []const u8, board: []const u8, extra: []const []const u8, failure: *[]const u8) !Bindings {
     const socket_path = try std.fmt.allocPrint(arena, "/tmp/c2k-fmu-pack-{d}.sock", .{std.os.linux.getpid()});
+    const log_path = try std.fmt.allocPrint(arena, "/tmp/c2k-fmu-pack-{d}.log", .{std.os.linux.getpid()});
+    defer Io.Dir.cwd().deleteFile(io, log_path) catch {};
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ emulator, firmware, "--board", board });
     try argv.appendSlice(arena, extra);
     try argv.appendSlice(arena, &.{ "--lockstep", try std.fmt.allocPrint(arena, "unix:{s}", .{socket_path}), "--lockstep_timeout", "0s" });
-    var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit });
+    const log_file = try Io.Dir.cwd().createFile(io, log_path, .{});
+    var child = std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .{ .file = log_file }, .stderr = .{ .file = log_file } }) catch |err| {
+        log_file.close(io);
+        failure.* = try std.fmt.allocPrint(arena, "cannot start {s} ({t})\n", .{ emulator, err });
+        return err;
+    };
+    log_file.close(io);
     var waited_ms: u64 = 0;
     const stream = while (true) {
         if (lockstep.transport.connect(io, .{ .unix = socket_path })) |stream| break stream else |_| {
+            var status: i32 = 0;
+            if (std.os.linux.wait4(child.id.?, &status, std.os.linux.W.NOHANG, null) == child.id.?) {
+                // Reaped here: nothing is left for `wait` or `kill`.
+                child.id = null;
+                failure.* = try std.fmt.allocPrint(arena, "the emulator exited before listening ({s}); its command line was:\n  {s}\n{s}", .{
+                    try describeStatus(arena, @bitCast(status)),
+                    try std.mem.join(arena, " ", argv.items),
+                    try outputTail(io, arena, log_path),
+                });
+                return error.EmulatorExited;
+            }
             if (waited_ms > 20_000) {
                 child.kill(io);
+                failure.* = try std.fmt.allocPrint(arena, "the emulator does not listen after 20 s\n{s}", .{try outputTail(io, arena, log_path)});
                 return error.NoEmulator;
             }
             try io.sleep(.fromMilliseconds(10), .awake);
@@ -154,6 +178,36 @@ fn probeBindings(io: Io, arena: std.mem.Allocator, emulator: []const u8, firmwar
     client.bye();
     _ = child.wait(io) catch {};
     return .{ .inputs = client.inputs, .outputs = client.outputs };
+}
+
+/// Exit code or terminating signal of a child, from its wait status.
+fn describeStatus(arena: std.mem.Allocator, status: u32) ![]const u8 {
+    if (std.os.linux.W.IFEXITED(status)) return std.fmt.allocPrint(arena, "exit status {d}", .{std.os.linux.W.EXITSTATUS(status)});
+    if (std.os.linux.W.IFSIGNALED(status)) return std.fmt.allocPrint(arena, "signal {d}", .{std.os.linux.W.TERMSIG(status)});
+    return std.fmt.allocPrint(arena, "wait status {d}", .{status});
+}
+
+/// Last lines of the file, each indented, or nothing when it is empty.
+fn outputTail(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch return "";
+    var lines: std.ArrayList([]const u8) = .empty;
+    var iterator = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    while (iterator.next()) |line| try lines.append(arena, line);
+    var tail: std.ArrayList(u8) = .empty;
+    for (lines.items[lines.items.len -| output_tail_lines ..]) |line| {
+        if (line.len > 0) try tail.print(arena, "  | {s}\n", .{line});
+    }
+    return tail.items;
+}
+
+const output_tail_lines = 8;
+
+/// Text of `c2k_fmu.args`: the emulator command line, one argument per line.
+fn argumentsText(arena: std.mem.Allocator, extra: []const []const u8) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "{resources}/firmware.out\n--board\n{resources}/board.toml\n");
+    for (extra) |argument| try text.print(arena, "{s}\n", .{argument});
+    return text.items;
 }
 
 fn modelDescription(arena: std.mem.Allocator, identifier: []const u8, bindings: Bindings, firmware: []const u8, board: []const u8) ![]const u8 {
@@ -242,4 +296,19 @@ fn putInts(list: *std.ArrayList(u8), arena: std.mem.Allocator, fields: anytype) 
         std.mem.writeInt(@TypeOf(field), &bytes, field, .little);
         try list.appendSlice(arena, &bytes);
     }
+}
+
+test "argumentsText appends the extra arguments after the board" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const text = try argumentsText(arena_state.allocator(), &.{ "--boot", "app" });
+    try std.testing.expectEqualStrings("{resources}/firmware.out\n--board\n{resources}/board.toml\n--boot\napp\n", text);
+}
+
+test "probe of an emulator that exits names the status" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var failure: []const u8 = "";
+    try std.testing.expectError(error.EmulatorExited, probeBindings(std.testing.io, arena_state.allocator(), "/bin/false", "fw.out", "board.toml", &.{}, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure, "exit status 1") != null);
 }

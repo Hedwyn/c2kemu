@@ -32,6 +32,14 @@ and frames: [Lockstep session](../reference/lockstep.md).
    disconnect of the emulator: report them to the simulator as the end of the
    simulation or an error. Send `bye` when the simulation ends before the device.
 
+## Packing the device as an FMU
+
+For a simulator that imports FMI 3 co-simulation FMUs, `zig build fmu` packs the
+firmware, the board file and the emulator. Emulator options the firmware needs
+(`--boot`, `--load`) go through `-Dfmu_emulator_args`, one argument per
+occurrence, and the plugins of the board's participants through `-Dplugin`; both
+apply to the emulator inside the FMU. See [FMI co-simulation](../reference/fmi.md#building-the-fmu).
+
 ## What the simulator must accept
 
 * **One step of latency.** The device reacts to the inputs of a step during that

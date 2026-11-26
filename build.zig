@@ -441,36 +441,42 @@ pub fn build(b: *std.Build) void {
     const fmu_firmware = b.option(std.Build.LazyPath, "fmu_firmware", "FMU: firmware image of the device");
     const fmu_board = b.option(std.Build.LazyPath, "fmu_board", "FMU: board file with the [lockstep] bindings");
     const fmu_id = b.option([]const u8, "fmu_name", "FMU: model identifier, name of the library in the archive (default c2k_fmu)") orelse "c2k_fmu";
+    const fmu_emulator_args = b.option(
+        []const []const u8,
+        "fmu_emulator_args",
+        "FMU: extra emulator argument, one per occurrence (e.g. -Dfmu_emulator_args=--boot -Dfmu_emulator_args=app)",
+    ) orelse &.{};
     const fmu_step = b.step("fmu", "Build the FMI 3 co-simulation FMU for the target (-Dfmu_firmware, -Dfmu_board; the packer runs on the build machine)");
+    const fmu_pack = b.addExecutable(.{
+        .name = "fmu_pack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fmu_pack.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "c2kemu", .module = mod }},
+        }),
+    });
+    const fmu_platform = fmuPlatform(b, target.result);
     if (fmu_firmware != null and fmu_board != null) {
-        const pack = b.addExecutable(.{
-            .name = "fmu_pack",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/fmu_pack.zig"),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "c2kemu", .module = mod }},
-            }),
-        });
-        const platform = fmuPlatform(b, target.result);
-        const run_pack = b.addRunArtifact(pack);
-        run_pack.addArg("--output");
-        const fmu_file = run_pack.addOutputFileArg(b.fmt("{s}.fmu", .{fmu_id}));
-        run_pack.addArgs(&.{ "--model-identifier", fmu_id });
-        run_pack.addArg("--library");
-        run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), fmu_library.getEmittedBin());
-        run_pack.addArg("--emulator");
-        run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), exe.getEmittedBin());
-        run_pack.addArg("--firmware");
-        run_pack.addFileArg(fmu_firmware.?);
-        run_pack.addArg("--board");
-        run_pack.addFileArg(fmu_board.?);
+        // The emulator inside the FMU is `exe`: it carries the `-Dplugin` list.
+        const fmu_file = addFmuPack(b, fmu_pack, fmu_library, exe, fmu_platform, fmu_id, fmu_firmware.?, fmu_board.?, fmu_emulator_args);
         fmu_step.dependOn(&b.addInstallFile(fmu_file, b.fmt("fmu/{s}.fmu", .{fmu_id})).step);
     }
+    // `control_loop` needs its EEPROM plugin in the emulator and `--boot app`:
+    // packs through the build, the probe runs that emulator with both.
+    const fmu_options_pack = addFmuPack(b, fmu_pack, fmu_library, buck_exe, fmu_platform, "c2k_fmu_options", b.path("examples/control_loop/f28004x/control_loop.out"), b.path("examples/control_loop/board_fmu.toml"), &.{ "--boot", "app" });
+    const fmu_pack_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/fmu_pack.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c2kemu", .module = mod }},
+    }) }));
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lockstep_tests.step);
     test_step.dependOn(&run_fmu_tests.step);
+    test_step.dependOn(&fmu_pack_tests.step);
+    test_step.dependOn(&b.addInstallFile(fmu_options_pack, "fmu/c2k_fmu_options.fmu").step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);
@@ -571,4 +577,33 @@ fn fmuPlatform(b: *std.Build, target: std.Target) []const u8 {
         else => @panic("no FMI 3 platform name for this operating system"),
     };
     return b.fmt("{s}-{s}", .{ arch, os });
+}
+
+/// Runs the packer: the FMU archive of the library, the emulator, the firmware
+/// and the board file, whose emulator command line gets `emulator_args` last.
+fn addFmuPack(
+    b: *std.Build,
+    pack: *std.Build.Step.Compile,
+    library: *std.Build.Step.Compile,
+    emulator: *std.Build.Step.Compile,
+    platform: []const u8,
+    identifier: []const u8,
+    firmware: std.Build.LazyPath,
+    board: std.Build.LazyPath,
+    emulator_args: []const []const u8,
+) std.Build.LazyPath {
+    const run_pack = b.addRunArtifact(pack);
+    run_pack.addArg("--output");
+    const fmu_file = run_pack.addOutputFileArg(b.fmt("{s}.fmu", .{identifier}));
+    run_pack.addArgs(&.{ "--model-identifier", identifier });
+    run_pack.addArg("--library");
+    run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), library.getEmittedBin());
+    run_pack.addArg("--emulator");
+    run_pack.addPrefixedFileArg(b.fmt("{s}=", .{platform}), emulator.getEmittedBin());
+    run_pack.addArg("--firmware");
+    run_pack.addFileArg(firmware);
+    run_pack.addArg("--board");
+    run_pack.addFileArg(board);
+    for (emulator_args) |argument| run_pack.addArgs(&.{ "--emulator-arg", argument });
+    return fmu_file;
 }
