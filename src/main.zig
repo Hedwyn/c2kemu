@@ -291,6 +291,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena, &device.peripherals);
     periph.clocks.xtal_hz = emu.board.presetByName(device.default_preset).?.xtal_hz;
+    if (device.ti_otp) |layout| try emu.ti_otp.program(&mem, layout, (if (board) |b| b.otp else emu.ti_otp.Overrides{}).apply(.factory(layout)));
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
         periph.analog_inputs = b.analog;
@@ -556,9 +557,16 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             if (hook_table.hooks.items.len != 0) try out.print("flash API model: {d} functions hooked (hook.*)\n", .{hook_table.hooks.items.len});
         },
     };
-    try hook_table.add(arena, .{ .name = "Device_cal", .address = device.device_cal, .handler = emu.hooks.return_at_once });
+    var device_cal: emu.ti_otp.DeviceCal = .{ .layout = undefined, .adc_bases = &.{} };
+    const device_cal_handler: emu.hooks.Handler = if (device.ti_otp) |layout| blk: {
+        device_cal = .{ .layout = layout, .adc_bases = try arena.alloc(emu.memory.Address, device.peripherals.adc.modules.len) };
+        for (@constCast(device_cal.adc_bases), device.peripherals.adc.modules) |*base, module| base.* = module.base;
+        break :blk device_cal.handler();
+    } else emu.hooks.return_at_once;
+    try hook_table.add(arena, .{ .name = "Device_cal", .address = device.device_cal, .handler = device_cal_handler });
     try hook_table.connect(arena, &bus);
     cpu.attachHooks(&hook_table);
+    cpu.ti_otp_region = emu.ti_otp.region(device.regions);
     const run_state: emu.probes.RunState = try .connect(arena, &bus);
     const markers: emu.probes.Markers = try .connect(arena, &bus, marks);
     if (board) |b| for (b.i2c_buses) |*i2c_bus| {
@@ -722,7 +730,9 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         } else {
             if (hook_table.failure) |hook_failure| try out.print("hook {s} failed: {t}\n", .{ hook_failure.hook, hook_failure.err });
             if (cpu.vector_fault) |fault| try out.print("{f}\n", .{fault});
-            if (err == error.UnmappedAddress) {
+            if (err == error.TiOtpRoutineNotModelled) {
+                try out.print("fault: TI-OTP routine not modelled at 0x{x:0>6}\n", .{cpu.pc});
+            } else if (err == error.UnmappedAddress) {
                 try out.print("fault: {t} (access at 0x{x:0>6})\n", .{ err, mem.fault_address });
             } else try out.print("fault: {t}\n", .{err});
             try emu.debug_postmortem.write(out, &cpu, .{

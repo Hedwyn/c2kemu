@@ -97,6 +97,10 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("adc_isr_elf", .{
         .root_source_file = b.path("examples/adc_isr/adc_isr.out"),
     });
+    // F28004x build (`make -C examples/adc_isr DEVICE=f28004x`).
+    test_mod.addAnonymousImport("adc_isr_f28004x_elf", .{
+        .root_source_file = b.path("examples/adc_isr/f28004x/adc_isr.out"),
+    });
     // F28004x build (`make -C examples/cmpss_trip DEVICE=f28004x`).
     test_mod.addAnonymousImport("cmpss_trip_f28004x_elf", .{
         .root_source_file = b.path("examples/cmpss_trip/f28004x/cmpss_trip.out"),

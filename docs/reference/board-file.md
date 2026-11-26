@@ -140,6 +140,20 @@ optional.
 The part number (`PARTIDH`) and flash size follow the device. `DC21` (CLB
 presence, F28004x) reads 0; the F28P65x `MCUCNFx` registers are plain storage.
 
+## `[otp]`
+
+Words of the TI OTP that drivers copy into the ADC trim registers (F28004x;
+the F28P65x has no modelled trims). Defaults are representative values, not
+those of a given silicon; every key is optional. `Device_cal` and the
+driver's `ADC_setVREF` / `ADC_setINLTrim` then load them, and firmware reads
+them back in `ADCOFFTRIM`, `ADCINLTRIM2` and `ADCINLTRIM3`.
+
+| Key | Type | Description |
+|---|---|---|
+| `key` | integer | trimmed-device key (default `0x7700`); any other value makes the driver and `Device_cal` skip the INL trims |
+| `adca_offset`, `adcb_offset`, `adcc_offset` | integer | offset trim word of the module: upper byte for the internal 3.3 V reference, lower byte for the other references |
+| `adca_inl2`, `adca_inl3` (also `adcb_*`, `adcc_*`) | integer | 32-bit values the INL trims put in `INLTRIM2` / `INLTRIM3` |
+
 ## `[clock]`
 
 | Key | Type | Default | Description |

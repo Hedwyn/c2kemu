@@ -26,6 +26,7 @@ const cmpss = @import("../cmpss.zig");
 const dac = @import("../dac.zig");
 const decode = @import("../decode.zig");
 const devid = @import("../devid.zig");
+const ti_otp = @import("../ti_otp.zig");
 
 const Address = memory.Address;
 
@@ -333,9 +334,11 @@ pub const Device = struct {
     /// Where the boot ROM branches to in "boot to flash" mode.
     flash_entry: Address,
     /// Entry point of `Device_cal`, TI's analog trim routine in OTP or boot ROM
-    /// (no ELF symbol: driverlib calls it by address). Trims are not modelled:
-    /// calls return at once.
+    /// (no ELF symbol: driverlib calls it by address). Calls return at once,
+    /// unless `ti_otp` models the trims.
     device_cal: Address,
+    /// Trims held by the TI OTP, null when not modelled.
+    ti_otp: ?ti_otp.Layout = null,
     peripherals: PeripheralSet,
     /// Board preset (`board.presets`) applied when no board file is given.
     default_preset: []const u8,

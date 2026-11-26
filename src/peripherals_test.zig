@@ -22,6 +22,8 @@ const Peripherals = @import("peripherals.zig").Peripherals;
 const Cpu = @import("cpu.zig").Cpu;
 const TimeBase = @import("timebase.zig").TimeBase;
 const Rig = @import("test_rig.zig").Rig;
+const ti_otp = @import("ti_otp.zig");
+const hooks = @import("hooks.zig");
 
 const test_device = &device.f28p65x;
 
@@ -533,6 +535,41 @@ test "adc_isr: ePWM-triggered ADC interrupt at the PWM cadence, offset calibrati
     const entry_delay = toggles[0] - soca[0];
     try t.expect(entry_delay > 0 and entry_delay < 400);
     for (toggles, soca[0..toggles.len]) |toggle, edge| try t.expectEqual(entry_delay, toggle - edge - 0);
+}
+
+test "adc_isr (F28004x): driver ADC set-up runs past the TI OTP trims, Device_cal hooked, trims observable" {
+    const layout = device.f280049.ti_otp.?;
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, @embedFile("adc_isr_f28004x_elf"), .{ .target = &device.f280049, .arena = true });
+    defer rig.deinit();
+    const trims: ti_otp.Trims = (ti_otp.Overrides{ .offset = .{ 0x2A15, null, null } }).apply(.factory(layout));
+    try ti_otp.program(&rig.mem, layout, trims);
+    rig.periph.analog_inputs = .{ .entries = &.{
+        .{ .pin = "A0", .source = .{ .constant = 2_475_000 } },
+        .{ .pin = "A1", .source = .{ .constant = 825_000 } },
+    } };
+    rig.wireCpu();
+    rig.cpu.ti_otp_region = ti_otp.region(device.f280049.regions);
+    var device_cal: ti_otp.DeviceCal = .{ .layout = layout, .adc_bases = &.{ 0x7400, 0x7480, 0x7500 } };
+    for (device_cal.adc_bases, device.f280049.peripherals.adc.modules) |base, module| try t.expectEqual(module.base, base);
+    var table: hooks.Table = .{};
+    try table.add(rig.gpa, .{ .name = "Device_cal", .address = device.f280049.device_cal, .handler = device_cal.handler() });
+    rig.cpu.attachHooks(&table);
+    rig.startTime();
+    try rig.periph.connect(rig.gpa, &rig.bus);
+    try rig.cpu.connect(rig.gpa, &rig.bus);
+    try rig.bus.begin(rig.gpa);
+    // Calibration is over once the first conversion interrupt came.
+    while (try rig.mem.read32(rig.symbol("adc_count")) == 0) {
+        try t.expectEqual(.none, try rig.cpu.run(rig.cpu.cycles + 100_000));
+        try t.expect(rig.cpu.cycles < 50_000_000);
+    }
+    // Device_cal ran once; ADCA holds the 3.3 V offset trim (upper byte) and
+    // the INL trims of the OTP.
+    try t.expectEqual(1, table.hooks.items[0].calls);
+    try t.expectEqual(0x2A, try rig.mem.read16(rig.symbol("adc_offset_trim")));
+    try t.expectEqual(trims.adc[0].inl2, try rig.mem.read32(rig.symbol("adc_inl_trim2")));
+    try t.expectEqual(trims.adc[0].inl3, try rig.mem.read32(rig.symbol("adc_inl_trim3")));
 }
 
 test "watchdog_isr: watchdog timeouts interrupt through PIE 1.8, no reset" {

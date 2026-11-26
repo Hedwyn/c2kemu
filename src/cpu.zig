@@ -76,6 +76,9 @@ pub const Error = error{
     InterruptVectorUnavailable,
     /// Interrupt vector null or outside executable memory. See `Cpu.vector_fault`.
     InvalidInterruptVector,
+    /// Execution reached TI OTP code that is not hooked, see `Cpu.ti_otp_region`.
+    /// The address is the PC.
+    TiOtpRoutineNotModelled,
     /// Illegal-instruction trap (ITRAP0, ITRAP1) without a usable vector 19.
     /// See `Cpu.vector_fault`.
     IllegalInstruction,
@@ -335,6 +338,9 @@ pub const Cpu = struct {
     reset_controller: ?*reset_mod.Controller = null,
     /// Functions run by handlers instead of their code, see `attachHooks`.
     hooks: ?*hooks_mod.Table = null,
+    /// TI OTP region whose code is not emulated: executing an address of it
+    /// that is not hooked fails with `error.TiOtpRoutineNotModelled`.
+    ti_otp_region: ?memory.Region = null,
     /// Debugger breakpoints, see `setBreakpoints`.
     breakpoints: ?*const points.Breakpoints = null,
     /// Stop before executing a zero word (an ITRAP0 no program means to run:
@@ -470,6 +476,7 @@ pub const Cpu = struct {
             .entry = self.entry,
             .reset_controller = self.reset_controller,
             .hooks = self.hooks,
+            .ti_otp_region = self.ti_otp_region,
             .breakpoints = self.breakpoints,
             .history = self.history,
             .null_exec = self.null_exec,
@@ -1185,6 +1192,7 @@ pub const Cpu = struct {
         if (self.null_exec and words & 0xFFFF == 0 and pc != self.bypass_pc) return .{ .op = .breakpoint };
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
+        if (self.ti_otp_region) |otp| if (otp.contains(pc)) return error.TiOtpRoutineNotModelled;
         const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return .{ .op = .itrap0 };
         if (instr.op.extension()) |ext| {
             if (!self.extensions.contains(ext)) return .{ .op = .itrap0, .size = instr.size };

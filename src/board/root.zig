@@ -41,6 +41,12 @@
 //! revision = 2                     # REVID
 //! uid = 0x1234_5678                # unique ID
 //!
+//! [otp]                            # TI OTP trim words (defaults: representative trims, F28004x)
+//! key = 0x7700                     # trimmed-device key (anything else: INL trims not loaded)
+//! adca_offset = 0x1C0E             # ADC offset trim word, upper byte: internal 3.3 V reference
+//! adca_inl2 = 0x0003_0001          # values loaded into INLTRIM2 / INLTRIM3 (also adcb_*, adcc_*)
+//! adca_inl3 = 0x0002_0004
+//!
 //! [analog]                         # voltages on the analog pins, in millivolts
 //! seed = 1                         # noise generator seed (default 0)
 //! A0 = 1650                        # constant
@@ -86,6 +92,7 @@ const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
 const pin_tap = @import("../pin_tap.zig");
 const devid = @import("../devid.zig");
+const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
 const can_scripted = @import("../vbus/can/scripted.zig");
 const can_bus = @import("../vbus/can/bus.zig");
@@ -159,6 +166,7 @@ pub const Board = struct {
     i2c_buses: []i2c.Bus,
     /// Overrides of the device identification registers.
     identity: devid.Overrides = .{},
+    otp: ti_otp.Overrides = .{},
     /// Voltages on the analog pins.
     analog: analog_mod.Analog = .{},
     /// Sources of the levels of GPIO pins, with their next edges.
@@ -265,6 +273,30 @@ pub const Board = struct {
         try fields.finish();
     }
 
+    fn addOtp(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "otp" };
+        if (self.device.ti_otp == null) return diag.fail(table.line, "otp: the device has no modelled TI OTP trims", .{});
+        if (try fields.integer("key")) |number| {
+            self.otp.key = std.math.cast(u16, number) orelse
+                return diag.fail(table.find("key").?.line, "otp.key: out of range (0 to 65535)", .{});
+        }
+        inline for (.{ "adca", "adcb", "adcc" }, 0..) |prefix, module| {
+            if (try fields.integer(prefix ++ "_offset")) |number| {
+                self.otp.offset[module] = std.math.cast(u16, number) orelse
+                    return diag.fail(table.find(prefix ++ "_offset").?.line, "otp." ++ prefix ++ "_offset: out of range (0 to 65535)", .{});
+            }
+            if (try fields.integer(prefix ++ "_inl2")) |number| {
+                self.otp.inl2[module] = std.math.cast(u32, number) orelse
+                    return diag.fail(table.find(prefix ++ "_inl2").?.line, "otp." ++ prefix ++ "_inl2: out of range (0 to 4294967295)", .{});
+            }
+            if (try fields.integer(prefix ++ "_inl3")) |number| {
+                self.otp.inl3[module] = std.math.cast(u32, number) orelse
+                    return diag.fail(table.find(prefix ++ "_inl3").?.line, "otp." ++ prefix ++ "_inl3: out of range (0 to 4294967295)", .{});
+            }
+        }
+        try fields.finish();
+    }
+
     fn build(self: *Board, source: []const u8, registry: models.Registry, diag: *Diagnostic) !void {
         const arena = self.arena.allocator();
         const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "board" };
@@ -292,6 +324,7 @@ pub const Board = struct {
         self.xtal_hz = xtal_hz orelse return diag.fail(0, "no crystal frequency: set clock.xtal_hz or a preset", .{});
 
         if (try root.subTable("identity")) |table| try self.addIdentity(table, diag);
+        if (try root.subTable("otp")) |table| try self.addOtp(table, diag);
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
         if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
@@ -1430,6 +1463,18 @@ test "rejected pin taps" {
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio'\nmodel = 'high'\n", 3, "participant.bus: 'gpio' needs role 'tap'; an input is on one pin (gpio.GPIO<n>)");
     try expectRejected(head ++ "[[participant]]\nbus = 'gpio.GPIO1'\nmodel = 'high'\npins = ['GPIO1']\n", 5, "participant.pins: only for taps");
     try expectRejected(head ++ "[[participant]]\nbus = 'i2c.I2CA'\nmodel = 'counter'\nrole = 'tap'\npins = ['GPIO1']\n", 6, "participant.pins: only for taps on pins and analog outputs");
+}
+
+test "otp overrides" {
+    var diag: toml.Diagnostic = .{};
+    const board = try Board.load(testing.allocator, "preset = 'LAUNCHXL-F280049C'\n[otp]\nkey = 0\nadcb_offset = 0x1234\nadcc_inl3 = 0xAABBCCDD\n", .{ .native = models.native, .plugins = &.{} }, &diag);
+    defer board.destroy();
+    try testing.expectEqual(0, board.otp.key.?);
+    try testing.expectEqual(0x1234, board.otp.offset[1].?);
+    try testing.expectEqual(null, board.otp.offset[0]);
+    try testing.expectEqual(0xAABBCCDD, board.otp.inl3[2].?);
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[otp]\nadca_offset = 70000\n", 3, "otp.adca_offset: out of range (0 to 65535)");
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[otp]\nfoo = 1\n", 3, "otp: unknown key 'foo'");
 }
 
 test "identity overrides" {

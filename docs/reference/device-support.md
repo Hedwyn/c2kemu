@@ -44,7 +44,9 @@ illegal instructions, as on the device. Not supported:
 | Flash, OTP, ROM | read-only for the CPU; flash programmed through the Flash API model (F28P65x v3, F28004x F021) |
 | Access protection (EALLOW, DCSM) | not modelled |
 | Boot ROM | not emulated: execution starts at 0x80000, at the image's entry point or at a given address |
-| `Device_cal` (analog trims, TI OTP or boot ROM) | returns at once, nothing trimmed |
+| TI OTP contents | F28004x: factory-like words (not those of a given silicon) at the addresses TI's driver reads: trimmed-device key (0x70280), ADC offset trims (0x70194, and 0x70594 as read by older driver releases), ADC INL trims (0x701BF); overridable with the board file [`[otp]`](board-file.md#otp). F28P65x: erased |
+| `Device_cal` (analog trims, TI OTP or boot ROM) | hooked entry (0x70282 on F28004x): loads the ADC offset trims (internal 3.3 V reference) and INL trims into the `OFFTRIM`, `INLTRIM2`, `INLTRIM3` registers of ADCA-C, as the routine does; the other trims it sets (oscillators, ...) are not modelled. F28P65x (boot ROM): returns at once |
+| Other TI OTP / boot ROM routines | not emulated: execution reaching an unhooked address of the TI OTP stops with "TI-OTP routine not modelled at <address>" |
 
 ## Peripherals
 

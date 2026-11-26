@@ -35,6 +35,13 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
         .flash_entry = 0x080000,
         // In TI OTP.
         .device_cal = 0x070282,
+        .ti_otp = .{
+            .key_address = 0x070280,
+            .key = 0x7700,
+            .offset_address = 0x070194,
+            .legacy_offset_address = 0x070594,
+            .inl_address = 0x0701BF,
+        },
         // TMU type 0 only, no fast integer division.
         .cpu_extensions = .empty,
         .peripherals = .{

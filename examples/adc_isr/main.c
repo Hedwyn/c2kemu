@@ -29,6 +29,11 @@ volatile uint16_t adc_result;
 // ADCINT2 flag never set within the timeout).
 volatile uint16_t calibration_offset;
 volatile uint16_t calibration_status = 1U;
+// Trim registers of ADCA after the driver set-up (F28004x: loaded from the TI
+// OTP by `ADC_setVREF`, then `Device_cal` and `ADC_setINLTrim`).
+volatile uint16_t adc_offset_trim;
+volatile uint32_t adc_inl_trim2;
+volatile uint32_t adc_inl_trim3;
 
 static __interrupt void adcIsr(void)
 {
@@ -51,6 +56,14 @@ static void initAdc(void)
     ADC_setInterruptPulseMode(ADCA_BASE, ADC_PULSE_END_OF_CONV);
     // Loads the offset trims from TI OTP into the converter.
     ADC_setVREF(ADCA_BASE, ADC_REFERENCE_INTERNAL, ADC_REFERENCE_3_3V);
+#ifdef _LAUNCHXL_F280049C
+    // TI OTP routine loading the analog trims, and the INL trims of ADCA.
+    SysCtl_deviceCal();
+    ADC_setINLTrim(ADCA_BASE);
+#endif
+    adc_offset_trim = HWREGH(ADCA_BASE + ADC_O_OFFTRIM);
+    adc_inl_trim2 = HWREG(ADCA_BASE + ADC_O_INLTRIM2);
+    adc_inl_trim3 = HWREG(ADCA_BASE + ADC_O_INLTRIM3);
     ADC_enableConverter(ADCA_BASE);
     // Power-up time of the converter.
     SysCtl_delay(BOARD_DELAY_COUNTS_PER_MS);
