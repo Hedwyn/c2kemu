@@ -138,6 +138,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.6 ePWM sync slave event trigger]] #M15
 - [x] [[M15.5 TI OTP and factory trims]] #M15
 - [x] [[M15.4 Fault post-mortem]] #M15
 - [x] [[M15.1 I2C repeat mode conformance]] #M15

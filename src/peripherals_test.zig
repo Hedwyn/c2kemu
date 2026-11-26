@@ -478,6 +478,15 @@ test "epwm_soc: SOCA pulses every second period, phase shifts and dead band appe
     // ePWM2's, which leads by its phase shift.
     for (rise_a1[1..], rise_a2[1..]) |rise1, rise2| try t.expectEqual(110, rise1 - rise2);
     for (rise_a1[1..], rise_a1[0 .. rise_a1.len - 1]) |rise, previous| try t.expectEqual(2000, rise - previous);
+    // ADCA (triggered by ePWM2) and ADCB (ePWM3) interrupt at the SOCA rate:
+    // one conversion per 4000 cycles.
+    const before_a = try rig.mem.read32(rig.symbol("adca_count"));
+    const before_b = try rig.mem.read32(rig.symbol("adcb_count"));
+    try t.expectEqual(.none, try cpu.run(cpu.cycles + 40_000));
+    const adca = try rig.mem.read32(rig.symbol("adca_count")) - before_a;
+    const adcb = try rig.mem.read32(rig.symbol("adcb_count")) - before_b;
+    try t.expect(adca >= 9 and adca <= 10);
+    try t.expect(adcb >= 9 and adcb <= 10);
 }
 
 test "adc_isr: ePWM-triggered ADC interrupt at the PWM cadence, offset calibration passes" {

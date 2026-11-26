@@ -9,8 +9,9 @@ Three ePWM modules, synchronised, counting up-down with TBPRD = 1000.
 | ePWM3 | 200 | EPWM3A on GPIO4 | same |
 
 Each module raises its ADC start-of-conversion A pulse (SOCA) when the counter
-reaches the period, prescaled by 2: every second period. The main loop waits in
-`IDLE`.
+reaches the period, prescaled by 2: every second period. ADCA converts on the SOCA of ePWM2 and ADCB on the one of ePWM3;
+each end of conversion interrupts, and the ISRs count them in `adca_count` and
+`adcb_count`. The main loop waits in `IDLE`.
 
 Built for the F28P65x (default) and the F28004x (`make DEVICE=f28004x`). The
 synchronisation setup differs: SYNCOUT selection and SYNCIN source on the

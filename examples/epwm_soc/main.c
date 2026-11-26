@@ -9,6 +9,8 @@
 //    phase shift of 100 and 200 TBCLK.
 //  - Every module raises its ADC start-of-conversion A (SOCA) pulse every
 //    second period (counter at period, prescaled by 2).
+//  - ADCA converts on the SOCA of ePWM2 and ADCB on the SOCA of ePWM3; each
+//    end of conversion interrupts and the ISR counts it.
 // Outputs: EPWM1A/B on GPIO0/1, EPWM2A on GPIO2, EPWM3A on GPIO4.
 //
 // @date: 17.11.2026
@@ -20,6 +22,42 @@
 #define PWM_PERIOD      1000U
 #define PWM_COMPARE_A   500U
 #define PWM_DEAD_BAND   10U
+#define ACQUISITION_WINDOW 14U
+
+// Conversions handled by the ISRs of ADCA (ePWM2 trigger) and ADCB (ePWM3).
+volatile uint32_t adca_count;
+volatile uint32_t adcb_count;
+
+static __interrupt void adcaIsr(void)
+{
+    adca_count++;
+    ADC_clearInterruptStatus(ADCA_BASE, ADC_INT_NUMBER1);
+    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
+}
+
+static __interrupt void adcbIsr(void)
+{
+    adcb_count++;
+    ADC_clearInterruptStatus(ADCB_BASE, ADC_INT_NUMBER1);
+    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
+}
+
+static void initAdc(uint32_t base, ADC_Trigger trigger)
+{
+    ADC_setPrescaler(base, ADC_CLK_DIV_4_0);
+#ifndef _LAUNCHXL_F280049C
+    ADC_setMode(base, ADC_RESOLUTION_12BIT, ADC_MODE_SINGLE_ENDED);
+#endif
+    ADC_setInterruptPulseMode(base, ADC_PULSE_END_OF_CONV);
+    ADC_setVREF(base, ADC_REFERENCE_INTERNAL, ADC_REFERENCE_3_3V);
+    ADC_enableConverter(base);
+    SysCtl_delay(BOARD_DELAY_COUNTS_PER_MS);
+    ADC_setupSOC(base, ADC_SOC_NUMBER0, trigger, ADC_CH_ADCIN0,
+                 ACQUISITION_WINDOW);
+    ADC_setInterruptSource(base, ADC_INT_NUMBER1, ADC_SOC_NUMBER0);
+    ADC_enableInterrupt(base, ADC_INT_NUMBER1);
+    ADC_clearInterruptStatus(base, ADC_INT_NUMBER1);
+}
 
 static void initModule(uint32_t base, uint16_t phase)
 {
@@ -77,6 +115,20 @@ void main(void)
 {
     Board_init();
 
+    Interrupt_initModule();
+    Interrupt_initVectorTable();
+    Interrupt_register(INT_ADCA1, &adcaIsr);
+    Interrupt_register(INT_ADCB1, &adcbIsr);
+    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_ADCA);
+    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_ADCB);
+    initAdc(ADCA_BASE, ADC_TRIGGER_EPWM2_SOCA);
+    initAdc(ADCB_BASE, ADC_TRIGGER_EPWM3_SOCA);
+#ifdef _LAUNCHXL_F280049C
+    SysCtl_deviceCal();
+#endif
+    Interrupt_enable(INT_ADCA1);
+    Interrupt_enable(INT_ADCB1);
+
     SysCtl_disablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
     SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_EPWM1);
     SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_EPWM2);
@@ -98,6 +150,8 @@ void main(void)
     EPWM_setTimeBaseCounterMode(EPWM2_BASE, EPWM_COUNTER_MODE_UP_DOWN);
     EPWM_setTimeBaseCounterMode(EPWM3_BASE, EPWM_COUNTER_MODE_UP_DOWN);
     SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
+
+    EINT;
 
     for(;;)
     {
