@@ -304,6 +304,8 @@ pub const Control = struct {
             },
             // Only set when the CLI asks for it, which a debugger does not.
             .null_exec => return .pause,
+            // The run loop looks at `Memory.run_stop` itself.
+            .run_stop => return null,
             .exception => {
                 self.clearTemporary();
                 const exception = cpu.mem.caught.?;

@@ -129,6 +129,13 @@ pub const Sink = struct {
         self.mem.notePush(self.index);
     }
 
+    /// Asks the run to return to its host after the current instruction, which
+    /// must happen by `deadline` (a cycle count of `elapsed`) to be useful.
+    pub fn requestStop(self: Sink, deadline: u64) void {
+        self.mem.run_stop = true;
+        self.mem.run_stop_deadline = deadline;
+    }
+
     /// CPU cycles accounted for so far: the time the device pushed into is
     /// being advanced to.
     pub fn elapsed(self: Sink) u64 {
@@ -370,6 +377,12 @@ pub const Memory = struct {
     /// Set when the CPU must stop for the debugger after the current
     /// instruction (see `Cpu.finishSlow`); cleared by the debugger.
     debug_halt: points.Halt = .none,
+    /// Set by a device that needs the run to return to its host after the
+    /// current instruction (`Sink.requestStop`); cleared by the host.
+    run_stop: bool = false,
+    /// `elapsed` the stop must not be later than for the host to act in time
+    /// (the sampling instant of an ADC conversion).
+    run_stop_deadline: u64 = 0,
     /// The access that set `debug_halt` to `.watchpoint`.
     watch_hit: ?points.Hit = null,
     /// Where the PC of the executing instruction is kept (`Cpu.trackWriter`),

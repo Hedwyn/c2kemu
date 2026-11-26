@@ -6,6 +6,9 @@
 //!   load or not;
 //! * with a step of one SYSCLK cycle, the master's plant gives the same trace
 //!   as the same plant as a plugin (`plant.zig`);
+//! * with `sample_stops`, so does a master with steps of several microseconds:
+//!   the device returns before each conversion and gets the plant value of the
+//!   sampling instant;
 //! * faults (disconnect, silent master, bad time stamp, unknown binding,
 //!   malformed frame) end the run with a message, without hanging.
 //!
@@ -75,6 +78,16 @@ const lockstep_board =
     \\outputs = ["gpio.GPIO0"]
 ;
 
+const stops_board =
+    \\preset = "LAUNCHXL-F280049C"
+    \\[gpio]
+    \\GPIO8 = 1
+    \\[lockstep]
+    \\inputs = ["analog.A2"]
+    \\outputs = ["gpio.GPIO0"]
+    \\sample_stops = ["analog.A2"]
+;
+
 const plugin_board =
     \\preset = "LAUNCHXL-F280049C"
     \\[analog]
@@ -124,6 +137,8 @@ const Plan = struct {
     clamp: bool = false,
     /// Ends the run at the first edge of the pin.
     stop_at_first_edge: bool = false,
+    /// The board file has `sample_stops`: a grant may end before its time.
+    sample_stops: bool = false,
 };
 
 const Trace = struct {
@@ -132,9 +147,12 @@ const Trace = struct {
     reached_ps: u64 = 0,
     grants: u64 = 0,
     stop_reason: ?u8 = null,
+    /// Text output of the emulator.
+    report: []u8 = &.{},
 
     fn deinit(self: *Trace) void {
         self.events.deinit(testing.allocator);
+        testing.allocator.free(self.report);
     }
 };
 
@@ -157,7 +175,7 @@ fn master(client: *lockstep.client.Client, plan: Plan) !Trace {
         const outcome = try client.advance(to_ps, changes.items);
         trace.grants += 1;
         // The first cycle boundary at or after the grant, never before.
-        if (outcome.end_reason == null) try testing.expect(outcome.reached_ps >= to_ps);
+        if (outcome.end_reason == null and !plan.sample_stops) try testing.expect(outcome.reached_ps >= to_ps);
         changes.clearRetainingCapacity();
         for (outcome.events) |event| {
             if (event.output != pwm) continue;
@@ -182,13 +200,18 @@ fn master(client: *lockstep.client.Client, plan: Plan) !Trace {
 
 /// Runs `plan` on a fresh emulator writing `vcd_name`; returns the trace.
 fn lockstepRun(io: Io, name: []const u8, plan: Plan, vcd_name: []const u8) !Trace {
+    return lockstepRunOn(io, name, "lockstep.toml", plan, vcd_name);
+}
+
+/// As `lockstepRun`, with the board file `board_name`.
+fn lockstepRunOn(io: Io, name: []const u8, board_name: []const u8, plan: Plan, vcd_name: []const u8) !Trace {
     var socket_buffer: [128]u8 = undefined;
     const socket = path(&socket_buffer, name);
     var vcd_buffer: [128]u8 = undefined;
     var spec_buffer: [160]u8 = undefined;
     const spec = try std.fmt.bufPrint(&spec_buffer, "unix:{s}", .{socket});
     var board_buffer: [128]u8 = undefined;
-    var emulator: Emulator = try .spawn(io, &.{ firmware, "--board", path(&board_buffer, "lockstep.toml"), "--lockstep", spec, "--vcd", path(&vcd_buffer, vcd_name), "--vcd_signals", "gpio.*" });
+    var emulator: Emulator = try .spawn(io, &.{ firmware, "--board", path(&board_buffer, board_name), "--lockstep", spec, "--vcd", path(&vcd_buffer, vcd_name), "--vcd_signals", "gpio.*" });
     var client = try connect(io, socket);
     var trace = master(&client, plan) catch |err| {
         closeLink(&client);
@@ -198,8 +221,7 @@ fn lockstepRun(io: Io, name: []const u8, plan: Plan, vcd_name: []const u8) !Trac
     };
     errdefer trace.deinit();
     closeLink(&client);
-    const text = try emulator.finish(io);
-    testing.allocator.free(text);
+    trace.report = try emulator.finish(io);
     return trace;
 }
 
@@ -347,6 +369,57 @@ test "lockstep: a master stepping one SYSCLK cycle gives the trace of the same p
     // The plant matters: without it the PWM goes elsewhere.
     try testing.expect(without_feedback.lines.items.len != from_master.lines.items.len or
         !std.mem.eql(u8, std.mem.sliceAsBytes(without_feedback.times.items), std.mem.sliceAsBytes(from_master.times.items)));
+}
+
+test "lockstep: with sample stops, a master with coarse steps gives the trace of the same plant as a plugin" {
+    const io = testing.io;
+    try prepare(io);
+    try write(io, "lockstep.toml", lockstep_board);
+    try write(io, "stops.toml", stops_board);
+    try write(io, "plugin.toml", plugin_board);
+    const first_edge_ps = try firstEdge(io);
+
+    // Steps of 9 us: the PWM period is 20 us, so a conversion starts at a
+    // different point of the step every time.
+    const plan: Plan = .{
+        .coarse_step_ps = 9_000_000,
+        .coarse_until_ps = std.math.maxInt(u64),
+        .fine_step_ps = 0,
+        .end_ps = first_edge_ps + 3_000_000_000,
+        .clamp = true,
+        .sample_stops = true,
+    };
+    var stopped = try lockstepRunOn(io, "stopped.sock", "stops.toml", plan, "stopped.vcd");
+    defer stopped.deinit();
+    // The device returned before conversions, none of them too late.
+    try expectText(stopped.report, "returns before a sample");
+    try testing.expect(std.mem.indexOf(u8, stopped.report, "too late") == null);
+
+    // The same master without the stops: the conversions read values up to a
+    // step old.
+    var plain_plan = plan;
+    plain_plan.sample_stops = false;
+    var plain = try lockstepRunOn(io, "unstopped.sock", "lockstep.toml", plain_plan, "unstopped.vcd");
+    defer plain.deinit();
+
+    var board_buffer: [128]u8 = undefined;
+    var vcd_buffer: [128]u8 = undefined;
+    var limit_buffer: [64]u8 = undefined;
+    const limit = try std.fmt.bufPrint(&limit_buffer, "{d}.{d:0>6}us", .{ stopped.reached_ps / 1_000_000, stopped.reached_ps % 1_000_000 });
+    var emulator: Emulator = try .spawn(io, &.{ firmware, "--board", path(&board_buffer, "plugin.toml"), "--max_time", limit, "--vcd", path(&vcd_buffer, "plugin_stopped.vcd"), "--vcd_signals", "gpio.*" });
+    testing.allocator.free(try emulator.finish(io));
+
+    var from_stops: Changes = try .load(io, "stopped.vcd", stopped.reached_ps);
+    defer from_stops.deinit();
+    var from_plugin: Changes = try .load(io, "plugin_stopped.vcd", stopped.reached_ps);
+    defer from_plugin.deinit();
+    var without_stops: Changes = try .load(io, "unstopped.vcd", stopped.reached_ps);
+    defer without_stops.deinit();
+
+    try testing.expect(from_stops.lines.items.len > 20);
+    try from_stops.expectEqual(&from_plugin);
+    try testing.expect(without_stops.lines.items.len != from_plugin.lines.items.len or
+        !std.mem.eql(u8, std.mem.sliceAsBytes(without_stops.times.items), std.mem.sliceAsBytes(from_plugin.times.items)));
 }
 
 /// Starts the emulator on `board` with `extra` options and hands the connected

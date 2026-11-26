@@ -1375,6 +1375,18 @@ pub const Cpu = struct {
     fn finishSlow(self: *Cpu) Error!bool {
         @branchHint(.unlikely);
         if (self.mem.debug_halt != .none) return self.finishHalted();
+        if (!self.mem.run_stop) return self.finishDevices();
+        // A device asked the run to return to its host: after what the
+        // instruction left to do (repeat block, interrupt entry).
+        if (try self.finishDevices()) return true;
+        self.mem.debug_halt = .run_stop;
+        self.attention = true;
+        return true;
+    }
+
+    /// `finishSlow` without a stop pending.
+    fn finishDevices(self: *Cpu) Error!bool {
+        @branchHint(.unlikely);
         self.loopRepeatBlock();
         _ = self.mem.takeDeviceActivity();
         if (self.pie) |pie| self.ifr |= pie.takeRequests();

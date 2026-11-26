@@ -123,6 +123,11 @@ pub const Session = struct {
     granted: bool = false,
     /// Grants received.
     grants: u64 = 0,
+    /// Exchanges the run asked for before the end of the grant (a conversion
+    /// of a bound analog input was about to start), and those that came after
+    /// the sampling instant.
+    sample_stops: u64 = 0,
+    late_sample_stops: u64 = 0,
     failure: ?Failure = null,
     /// A change of an output could not be stored.
     overflow: bool = false,

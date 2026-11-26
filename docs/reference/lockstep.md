@@ -21,7 +21,9 @@ under an FMI master, see [FMI co-simulation](fmi.md).
 **`advance(to_ps)`** runs the device to the first SYSCLK cycle boundary at or
 after `to_ps` and returns the time actually reached, in picoseconds. Time never
 goes backwards: there is no rollback and no state restore, so a master that
-must reject and retry a step is not supported.
+must reject and retry a step is not supported. With `sample_stops` (see
+[Analog input latency](#analog-input-latency)) the reply may come before
+`to_ps`: the master then sends the next `advance` from the time reached.
 
 **Inputs** are changes given with an `advance`, each with a time stamp, applied
 from that stamp on:
@@ -47,13 +49,50 @@ stamps, at the earliest `t_k`, the time reached by grant *k−1*. The master see
 the device's reaction after grant *k*, so a loop closed through the master has
 one step of latency; the step size is the master's choice and is the modelling
 error of the co-simulation (an ADC sample taken inside a step sees the value
-the master held for it, a PWM edge reaches the plant at the end of its step).
+the master held for it, unless `sample_stops` applies; a PWM edge reaches the
+plant at the end of its step).
 Two ways to reduce it:
 
 * shorter steps (a step of one SYSCLK cycle reproduces a plugin plant exactly,
   provided the plant has a transport delay longer than the step plus the
   longest instruction: the master stamps its answer in the future);
-* a slope on analog inputs, so that a sample inside the step sees the trend.
+* a slope on analog inputs, so that a sample inside the step sees the trend;
+* `sample_stops`, which makes the device return before each conversion so that
+  the master supplies the value of the sampling instant (next section).
+
+## Analog input latency
+
+An ADC conversion started inside a grant samples the value the master supplied
+with the grant: the plant state at the previous exchange, plus the slope when
+there is one. On a switching stage that error grows with the step: a sample
+taken 5 µs into a step, at a current ramping 1 A/µs, reads 5 A of ripple that
+is not there. Binding the trigger (`epwm1.SOCA`) as an output does not help:
+the master learns of the trigger after the grant, when the sample is taken.
+
+`sample_stops` in [`[lockstep]`](board-file.md#lockstep) lists analog inputs
+(`sample_stops = ["analog.A2"]`) for which the device returns to the master
+when a conversion of that pin is granted the sample-and-hold unit: the
+`reached` reply comes with `reached_ps` before `to_ps`, and the master's next
+`advance` carries the voltage of the pin stamped at the time reached, which is
+the value the conversion reads at the end of its acquisition window. The
+master sends the same or a later `to_ps` and the device runs on; a master that
+loops on `reached_ps < target` needs no other change. Without the option the
+reply always reaches `to_ps`.
+
+* The value applies if it is stamped at or before the end of the acquisition
+  window (`ACQPS` + 1 SYSCLK cycles after the stop). The device stops at the
+  first instruction boundary at or after the start of the window, so a window
+  shorter than the instruction in progress (a repeated instruction, an
+  interrupt entry) is missed: the end of the run reports the number of returns
+  that came too late.
+* Every conversion of the pin stops the device, from any SOC, trigger or ADC
+  sharing the pin (`A2` and `B6` are one pin). The cost is one round trip per
+  conversion, on top of the grants.
+* A comparator or the ADC of another pin sees the values held between exchanges
+  as before.
+* An FMI master gets the stop as an early return (see [FMI](fmi.md)): without
+  early return the device is granted the rest of the step and the conversion
+  reads the value held.
 
 **Quantisation.** The device runs in SYSCLK cycles and instructions of several
 cycles: the time reached may exceed the grant by the end of the instruction in

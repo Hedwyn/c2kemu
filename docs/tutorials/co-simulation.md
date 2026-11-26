@@ -33,7 +33,9 @@ the plant computes at the end of a step is what the ADC sees during the next.
 The **step** is the modelling error of the co-simulation, and has two bounds:
 
 * the ADC samples the voltage the master set, so a step that is long against
-  the current ripple makes the sampled current a staircase;
+  the current ripple makes the sampled current a staircase (`sample_stops` in
+  the board file removes this error, see the
+  [lockstep reference](../reference/lockstep.md#analog-input-latency));
 * a device reacting once per control period cannot be driven with a step longer
   than that period.
 
@@ -118,6 +120,13 @@ Three details of the contract appear in these lines:
   the end of the grant: an ADC sample or a comparator check inside the step sees
   the trend instead of a held value.
 
+With `sample_stops = ["analog.A2"]` in the board file the device returns before
+each conversion and the grant may end early; the loop above handles it as it
+is, and the sense stamped at the time reached is the value of the sampling
+instant. `--samples` prints the difference between what the device sampled and
+the plant (the board file must also bind `epwm1.SOCA` as an output);
+`--no-slope` sends the sense as a plain value.
+
 Output of the run (a line per 5 ms: mean total current, mean output voltage):
 
 ```
@@ -195,10 +204,17 @@ the mean sense is 6.30 A and the output voltage 6.35 V with a 10 µs step (5.8 A
 at 40 ms with 1 µs or without early return: still settling). The in-process
 plant with the same load (`r_mohm = 1000`, `dcr_mohm = 10`) and the Python
 master (10 µs step) regulate 8 A, the setpoint. The FMU loop therefore does not
-match the other two yet: the current settles 20 % lower, the same for steps from
-0.5 to 40 µs, so it is not the step latency. The cause is not found; the
-Modelica plant (diode and switch models) and the exchange order of
-`fmu_closed_loop.py` are the first suspects.
+match the other two: the current settles 20 % lower, the same for steps from
+0.5 to 40 µs and with `sample_stops` (the device then reads the plant at the
+sampling instants), so it is not the step latency nor the sampling instants.
+The cause is the plant FMU: driven with the same gate edges open loop (20 ms,
+duty 0.33, 120 degrees apart), `BuckPlant.fmu` reaches 3.95 V where the Python
+plant reaches 7.89 V (the ideal buck gives 7.92 V). With that half gain the
+duty needed for 8 A exceeds what the firmware can reach (integrator limited to
+0.5), and the loop settles at 6.3 A; the Python master with a 12 V input
+(`--vin 12`) settles there too. Why the Modelica model delivers half the
+voltage is not found (switch and diode models, or the solver at the short steps
+the edges cut).
 
 The script is the one to read to plug another FMI master: the sequence is
 `doStep` of the device with early return allowed, handle the event (read the

@@ -224,6 +224,9 @@ pub const Adc = struct {
     rr_pointer: u5 = 31,
     /// CPU timers some SOC takes its trigger from (bit n for timer n).
     timers_wanted: u3 = 0,
+    /// SOCs whose channel stops the run where its conversion begins
+    /// (`stoppingSocs`), kept up to date with the registers.
+    stopping: u16 = 0,
     /// Instant being processed by `advanceTo`.
     horizon: u64 = 0,
 
@@ -274,6 +277,7 @@ pub const Adc = struct {
         }
         if (self.regs.get("CTL1") & ctl1_adcpwdnz == 0) self.abort();
         self.timers_wanted = self.wantedTimers();
+        self.stopping = self.stoppingSocs();
         self.refresh();
     }
 
@@ -296,23 +300,40 @@ pub const Adc = struct {
     /// be arbitrated, a lower bound of their pulse: the arbitration, then
     /// the shortest acquisition.
     pub fn cyclesUntilObservable(self: *const Adc) u64 {
-        if (!self.pulsesObserved()) return never;
         var at: u64 = never;
-        var socs = self.pulse_due;
-        while (socs != 0) : (socs &= socs - 1) at = @min(at, self.pulse_at[@ctz(socs)]);
-        if (self.pending != 0) {
-            var first_ready: u64 = never;
-            var shortest: u64 = never;
-            socs = self.pending;
-            while (socs != 0) : (socs &= socs - 1) {
-                const n = @ctz(socs);
-                first_ready = @min(first_ready, self.ready_at[n]);
-                shortest = @min(shortest, self.acquisitionCycles(n));
+        if (self.pulsesObserved()) {
+            var socs = self.pulse_due;
+            while (socs != 0) : (socs &= socs - 1) at = @min(at, self.pulse_at[@ctz(socs)]);
+            if (self.pending != 0) {
+                var first_ready: u64 = never;
+                var shortest: u64 = never;
+                socs = self.pending;
+                while (socs != 0) : (socs &= socs - 1) {
+                    const n = @ctz(socs);
+                    first_ready = @min(first_ready, self.ready_at[n]);
+                    shortest = @min(shortest, self.acquisitionCycles(n));
+                }
+                at = @min(at, @max(first_ready, self.sample_free_at) +| shortest);
             }
-            at = @min(at, @max(first_ready, self.sample_free_at) +| shortest);
+        }
+        // Where a conversion of a stopping pin may begin: the arbitration of
+        // a pending SOC (a lower bound, another SOC may win it).
+        var stoppers = self.pending & self.stopping;
+        while (stoppers != 0) : (stoppers &= stoppers - 1) {
+            at = @min(at, @max(self.ready_at[@ctz(stoppers)], self.sample_free_at));
         }
         if (at == never) return never;
         return @max(at, self.now + 1) - self.now;
+    }
+
+    /// SOCs whose channel is a pin that stops the run (`analog.Entry.sample_stop`).
+    fn stoppingSocs(self: *const Adc) u16 {
+        const inputs = self.analog orelse return 0;
+        var set: u16 = 0;
+        for (0..soc_count) |n| {
+            if (inputs.stopsSampling(self.index, self.channel(n))) set |= @as(u16, 1) << @intCast(n);
+        }
+        return set;
     }
 
     /// Whether some ADCINT is enabled.
@@ -537,6 +558,9 @@ pub const Adc = struct {
         const bit = @as(u16, 1) << @intCast(n);
         self.pending &= ~bit;
         const sample_end = t + self.acquisitionCycles(n);
+        // The master of a lockstep run refreshes the pin before the sample is
+        // taken: the run returns to it by then.
+        if (self.stopping & bit != 0) if (self.sink) |target| target.requestStop(sample_end);
         const convert_start = @max(sample_end, self.convert_free_at);
         const convert_end = convert_start + self.conversionCycles();
         self.sample_free_at = sample_end;
@@ -786,6 +810,35 @@ test "plugin input is queried at the end of the sample window, not at the trigge
     const expected_uv: i128 = analog.evaluate(.{ .ramp = .{ .from_uv = 0, .to_uv = 3_300_000, .period_ps = 1_000_000_000 } }, sample_ps);
     const code = @divFloor(expected_uv * 4095 * 2 + analog.full_scale_uv, 2 * analog.full_scale_uv);
     try testing.expectEqual(code, f.adc.results[0]);
+}
+
+test "a stopping pin asks the run to return when its conversion begins, others do not" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    var mem = try memory.Memory.init(testing.allocator, &.{});
+    defer mem.deinit(testing.allocator);
+    f.adc.sink = .{ .mem = &mem, .index = 0 };
+    f.inputs = .{ .entries = &.{
+        .{ .pin = "A3", .source = .{ .constant = 825_000 }, .sample_stop = true },
+        .{ .pin = "A4", .source = .{ .constant = 825_000 } },
+    } };
+    f.setUp();
+    f.setSoc(0, 3, 14, 0);
+    f.setSoc(1, 4, 14, 0);
+    // Nothing observable for a pin that does not stop (no ADCINT enabled).
+    f.poke("SOCFRC1", 2);
+    try testing.expectEqual(never, f.adc.cyclesUntilObservable());
+    f.adc.tick(100);
+    try testing.expect(!mem.run_stop);
+    // The stopping pin is observable from the trigger on: the arbitration.
+    f.poke("SOCFRC1", 1);
+    try testing.expectEqual(trigger_latency, f.adc.cyclesUntilObservable());
+    f.adc.tick(trigger_latency - 1);
+    try testing.expect(!mem.run_stop);
+    f.adc.tick(1);
+    try testing.expect(mem.run_stop);
+    // The master has until the end of the sample window (S+H of 15 cycles).
+    try testing.expectEqual(f.adc.now + 15, mem.run_stop_deadline);
 }
 
 test "unconnected input converts to mid-scale" {

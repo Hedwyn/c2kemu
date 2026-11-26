@@ -110,6 +110,7 @@ an analog pin at mid-scale).
 [lockstep]
 inputs = ["analog.A2", "gpio.GPIO8"]
 outputs = ["gpio.GPIO0", "epwm1.A", "dac.DACA"]
+sample_stops = ["analog.A2"]
 can = ["MCANA"]
 ```
 
@@ -117,6 +118,7 @@ can = ["MCANA"]
 |---|---|---|
 | `inputs` | array of strings | pins the master stimulates: `analog.<pin>` (ADC channel name, as in `[analog]`) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]` or `[gpio]`, nor a participant |
 | `outputs` | array of strings | traced signals the master receives, named as in [Traced signals](signals.md) (`gpio.GPIO12`, `epwm1.A`, `dac.DACA`). A name that is not a signal of the device stops the run at startup |
+| `sample_stops` | array of strings | analog inputs (listed in `inputs`) the device returns to the master for before each conversion of the pin, so that the master supplies the voltage of the sampling instant. A grant may then end before its time. See [Analog input latency](lockstep.md#analog-input-latency) |
 | `can` | array of strings | CAN modules (`"MCANA"`, `"CANA"`) whose bus the master is a node of: it sends frames from time stamps it chooses and receives the frames the device and the scripted nodes send, for masters that model the rest of the network. See [CAN buses](lockstep.md#can-buses) |
 
 The master addresses inputs, outputs and CAN buses by their index in these

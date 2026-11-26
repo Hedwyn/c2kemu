@@ -10,6 +10,13 @@ the new current sense from the end of the step, with the slope of the current
 
     python3 examples/lockstep/master.py /tmp/c2k.sock --stop-ms 60
 
+With `sample_stops = ["analog.A2"]` in the board file the device returns before
+each conversion of the current sense, and the plant value at the sampling
+instant reaches it (docs/reference/lockstep.md, "Analog input latency"). The
+loop handles it without change: a grant may end before its time, the next one
+starts from the time reached. `--samples` measures what the device sampled
+against the plant (the board file must bind `epwm1.SOCA` as an output).
+
 Standard library only. Frames are described in docs/reference/lockstep.md.
 
 @date: 23.11.2026
@@ -76,7 +83,7 @@ def read_bindings(payload):
 def advance(link, to_ps, changes):
     """Grants time up to `to_ps`; `changes` are (input, stamp_ps, microvolts, slope).
 
-    Returns (reached_ps, events, end_reason), events being (output, ps, value)."""
+    Returns (reached_ps, events, end_reason, can_frames), events being (output, ps, value)."""
     payload = struct.pack("<QI", to_ps, len(changes))
     for index, stamp_ps, value, slope in changes:
         payload += struct.pack("<HBQqq", index, 0 if slope is None else 1, stamp_ps, value, slope or 0)
@@ -93,7 +100,20 @@ def advance(link, to_ps, changes):
         raise RuntimeError(f"unexpected frame {frame_type}")
     reached_ps, count = struct.unpack_from("<QI", payload)
     events = [struct.unpack_from("<HQQ", payload, 12 + 18 * i) for i in range(count)]
-    return reached_ps, events, end_reason
+    return reached_ps, events, end_reason, can_frames(payload, 12 + 18 * count)
+
+
+def can_frames(payload, offset):
+    """CAN frames of a reply, from the offset of their count: (bus, ps, id, data)."""
+    frames = []
+    count, = struct.unpack_from("<I", payload, offset)
+    offset += 4
+    for _ in range(count):
+        bus, ps, identifier, _flags, _dlc, size = struct.unpack_from("<HQIBBB", payload, offset)
+        offset += 17
+        frames.append((bus, ps, identifier, payload[offset:offset + size]))
+        offset += size
+    return frames
 
 
 class Buck:
@@ -145,6 +165,43 @@ class Buck:
         return rate
 
 
+class Samples:
+    """What the device sampled, against the plant at the sampling instant.
+
+    The device holds the last value the master stamped at or before the instant
+    (zero-order, with the slope up to the end of its grant), which is what the
+    conversion reads."""
+
+    def __init__(self, gain):
+        self.gain = gain
+        self.held = []      # (stamp_ps, microvolts, slope uV/s, end_ps)
+        self.instants = []  # instants the plant was not read at yet (edges before them unknown)
+        self.waiting = []   # (instant_ps, plant current in A), not compared to the device yet
+        self.errors = []    # held minus plant, in A
+
+    def sent(self, stamp_ps, microvolts, slope, end_ps):
+        self.held.append((stamp_ps, microvolts, slope or 0, end_ps))
+
+    def seen_at(self, instant_ps):
+        stamp_ps, microvolts, slope, end_ps = [h for h in self.held if h[0] <= instant_ps][-1]
+        return (microvolts + slope * (min(instant_ps, end_ps) - stamp_ps) / PS) * 1e-6
+
+    def resolve(self, reached_ps):
+        """Values stamped from now on are at `reached_ps` or later."""
+        for instant_ps, current in [w for w in self.waiting if w[0] <= reached_ps]:
+            self.errors.append((self.seen_at(instant_ps) - self.sense_offset) / self.gain - current)
+        self.waiting = [w for w in self.waiting if w[0] > reached_ps]
+        del self.held[:max(0, len([h for h in self.held if h[0] <= reached_ps]) - 1)]
+
+    def report(self, label):
+        if not self.errors:
+            return
+        mean = sum(self.errors) / len(self.errors)
+        rms = (sum(e * e for e in self.errors) / len(self.errors)) ** 0.5
+        print(f"{label}: {len(self.errors)} samples, device minus plant: "
+              f"mean {mean:+.3f} A, rms {rms:.3f} A, worst {max(self.errors, key=abs):+.3f} A")
+
+
 def load_change(text):
     at_ms, _, mohm = text.partition(":")
     return float(at_ms), float(mohm)
@@ -180,6 +237,13 @@ def main():
     parser.add_argument("--sense-offset", type=float, default=1.70, help="sense volts at zero current")
     parser.add_argument("--sense-gain", type=float, default=0.1, help="sense volts per amp")
     parser.add_argument("--window-ms", type=float, default=5.0, help="length of a line of the report")
+    parser.add_argument("--no-slope", action="store_true", help="send the sense as a plain value, with no slope")
+    parser.add_argument("--samples", action="store_true",
+                        help="report the sense the device sampled against the plant (binds epwm1.SOCA)")
+    parser.add_argument("--sample-delay-ns", type=float, default=170.0,
+                        help="trigger latency and acquisition window after SOCA (2 + 15 cycles of 10 ns)")
+    parser.add_argument("--telemetry", action="store_true",
+                        help="print the filtered current of the CAN telemetry frames (CANA bound in the board file)")
     parser.add_argument("--connect-wait", type=float, default=30.0, help="seconds to wait for the socket")
     args = parser.parse_args()
 
@@ -191,7 +255,12 @@ def main():
     inputs, outputs = read_bindings(payload)
     sense = inputs.index("analog.A2")
     gates = [outputs.index(f"gpio.GPIO{pin}") for pin in (0, 2, 4)]
+    soc = outputs.index("epwm1.SOCA") if args.samples else None
+    samples = Samples(args.sense_gain)
+    samples.sense_offset = args.sense_offset
+    samples.delay_ps = round(args.sample_delay_ns * 1e3)
     plant = Buck(args)
+    telemetry = []
 
     step_ps = round(args.step_us * 1e6)
     stop_ps = round(args.stop_ms * 1e9)
@@ -205,17 +274,30 @@ def main():
         # The sense the device reads from here on: the plant state at the end of
         # the previous step, with its slope, in microvolts.
         volts = args.sense_offset + args.sense_gain * plant.total()
-        slope = args.sense_gain * plant.slope_a_per_s() * 1e6
-        change = (sense, reached_ps, round(volts * 1e6), round(slope))
+        slope = None if args.no_slope else args.sense_gain * plant.slope_a_per_s() * 1e6
+        change = (sense, reached_ps, round(volts * 1e6), None if slope is None else round(slope))
         to_ps = reached_ps + step_ps
-        new_reached, events, end_reason = advance(link, to_ps, [change])
+        new_reached, events, end_reason, frames = advance(link, to_ps, [change])
+        samples.sent(reached_ps, round(volts * 1e6), None if slope is None else round(slope), to_ps)
+        samples.resolve(reached_ps)
+        for _bus, _ps, identifier, data in frames:
+            if identifier == 0x200 and len(data) >= 2:
+                telemetry.append((reached_ps, struct.unpack_from("<h", data)[0] * 0.01))
 
         # The plant sees every edge at its own time, then runs to the time reached.
-        for output, ps, value in sorted(events, key=lambda event: event[1]):
-            if output in gates:
-                plant.run_to(ps / PS)
+        # The instants the device sampled (after a SOCA) are read off the plant in
+        # the same order, once the edges before them are known.
+        samples.instants += [ps + samples.delay_ps for output, ps, _ in events if output == soc]
+        timeline = [(ps, 0, output, value) for output, ps, value in events if output in gates]
+        timeline += [(instant, 1, None, None) for instant in samples.instants if instant <= new_reached]
+        samples.instants = [instant for instant in samples.instants if instant > new_reached]
+        for ps, kind, output, value in sorted(timeline):
+            plant.run_to(ps / PS)
+            if kind == 0:
                 plant.gate[gates.index(output)] = bool(value)
                 last_edge_ps = ps
+            else:
+                samples.waiting.append((ps, plant.total()))
         plant.run_to(new_reached / PS)
         previous, reached_ps = reached_ps, new_reached
 
@@ -231,6 +313,10 @@ def main():
 
     if last_edge_ps is not None:
         print(f"last gate edge at {last_edge_ps / 1e9:.4f} ms")
+    samples.report("sense sampled by the device")
+    tail = [current for at_ps, current in telemetry if at_ps >= reached_ps - round(20e9)]
+    if tail:
+        print(f"telemetry, last 20 ms: {sum(tail) / len(tail):.2f} A filtered current of the device")
     link.send(BYE)
 
 

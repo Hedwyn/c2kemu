@@ -69,14 +69,21 @@ nearest picosecond, so the end of a step and the start of the next one are the
 same instant. Clock intervals use the resolution of 10<sup>-12</sup> s declared
 in the model description.
 
-The device cannot be rewound, so a grant always runs to the end of the step;
-what the FMU hands out of it depends on the master:
+The device cannot be rewound, so a grant runs to the end of the step, or to
+the instant the device asks for the master (a board with `sample_stops`, see
+[Analog input latency](lockstep.md#analog-input-latency)); what the FMU hands
+out of it depends on the master:
 
 | Master | Result |
 |---|---|
 | event mode and early return allowed | `doStep` returns at the first edge (`lastSuccessfulTime` = its exact time, `eventHandlingNeeded`); the output clock ticks; the next step continues from the edge without running the device again until the grant is used up |
 | event mode, no early return | edges of the step tick their clock at the step end, the time of an edge is lost |
 | no event mode | no clocks; `Boolean` outputs hold the level at the step end |
+
+With `sample_stops`, a master that allows early return gets `doStep` back at the
+instant the conversion begins (`lastSuccessfulTime` = that instant, no event),
+sets the input and steps on from there; one that does not allow it gets the rest
+of the step run with the input held.
 
 An input changed while the FMU hands out earlier edges reaches the device only
 once it runs again, stamped no earlier than the time the device has reached. A

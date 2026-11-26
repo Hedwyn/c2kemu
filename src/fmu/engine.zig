@@ -3,9 +3,11 @@
 //! into what the master sees (pin levels, output clock ticks, early return at
 //! the time of an edge).
 //!
-//! The device cannot be rewound, so a grant always runs the device to the end
-//! of the step; edges inside the step are queued and handed out at their exact
-//! time when the master allows an early return, otherwise at the step end.
+//! The device cannot be rewound, so a grant runs the device to the end of the
+//! step, or to the instant it asks for the master (a conversion of a bound
+//! analog input is about to start); edges inside the step are queued and
+//! handed out at their exact time when the master allows an early return,
+//! otherwise at the step end.
 //! Inputs set by the master reach the device at the first grant that runs it,
 //! stamped no earlier than the time the device has reached.
 //!
@@ -76,6 +78,12 @@ pub const Engine = struct {
     queue_start: usize = 0,
     changes: std.ArrayList(protocol.InputChange) = .empty,
     ended: bool = false,
+    /// The device returned before the end of its grant, to be given an input
+    /// at `reached_ps` (a conversion of a bound analog input is about to
+    /// start; `sample_stops` of the board) and runs on once the master has
+    /// been there. Edges the device drove before that instant are handed out
+    /// first, so the master may be behind the device meanwhile.
+    waiting: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -148,8 +156,17 @@ pub const Engine = struct {
     pub fn step(self: *Engine, device: anytype, start_ps: u64, end_ps: u64) !StepResult {
         self.clearTicks();
         self.time_ps = start_ps;
-        if (self.reached_ps < end_ps and !self.ended) try self.grant(device, start_ps, end_ps);
-        const stop_ps = self.stopTime(end_ps);
+        while (self.reached_ps < end_ps and !self.ended) {
+            // The device is stopped for an input: the master gets there first.
+            if (self.waiting and self.early_return) break;
+            const before_ps = self.reached_ps;
+            try self.grant(device, start_ps, end_ps);
+            if (self.reached_ps <= before_ps) break;
+        }
+        var stop_ps = self.stopTime(end_ps);
+        if (self.waiting and self.early_return and self.reached_ps < stop_ps) stop_ps = self.reached_ps;
+        // The master has been given the instant the device waits at.
+        if (self.waiting and stop_ps >= self.reached_ps) self.waiting = false;
         const ticked = self.deliver(stop_ps, true);
         self.time_ps = stop_ps;
         return .{
@@ -179,9 +196,11 @@ pub const Engine = struct {
             if (!dirty) continue;
             try self.changes.append(self.gpa, .{ .input = @intCast(index), .stamp_ps = stamp_ps, .value = value });
         }
-        const outcome = try device.advance(@max(to_ps, stamp_ps), self.changes.items);
+        const until_ps = @max(to_ps, stamp_ps);
+        const outcome = try device.advance(until_ps, self.changes.items);
         @memset(self.input_dirty, false);
         self.reached_ps = outcome.reached_ps;
+        self.waiting = outcome.reached_ps < until_ps and outcome.end_reason == null;
         try self.queue.appendSlice(self.gpa, outcome.events);
         if (outcome.end_reason != null) self.ended = true;
     }
@@ -228,6 +247,11 @@ const Fake = struct {
     last_to_ps: u64 = 0,
     last_changes: usize = 0,
     last_stamp_ps: u64 = 0,
+    /// The next advance that runs past it returns there instead (once).
+    stop_ps: ?u64 = null,
+    /// What the device drove up to the stop.
+    stop_events: []const protocol.OutputEvent = &.{},
+    grants: u32 = 0,
 
     const Outcome = struct { reached_ps: u64, events: []const protocol.OutputEvent, end_reason: ?u8 };
 
@@ -235,6 +259,11 @@ const Fake = struct {
         self.last_to_ps = to_ps;
         self.last_changes = changes.len;
         if (changes.len != 0) self.last_stamp_ps = changes[0].stamp_ps;
+        self.grants += 1;
+        if (self.stop_ps) |stop| if (to_ps > stop) {
+            self.stop_ps = null;
+            return .{ .reached_ps = stop, .events = self.stop_events, .end_reason = null };
+        };
         return .{ .reached_ps = self.reached_ps, .events = self.events, .end_reason = null };
     }
 };
@@ -319,4 +348,62 @@ test "inputs are stamped no earlier than the device time" {
     // Master time 1000, device already at 1010.
     try std.testing.expectEqual(@as(u64, 1010), device.last_stamp_ps);
     try std.testing.expectEqual(@as(usize, 1), device.last_changes);
+}
+
+test "the device returning before the step end is an early return when the master allows it" {
+    const kinds = [_]OutputKind{.wire};
+    var engine = try Engine.init(std.testing.allocator, &kinds, 1, false, true);
+    defer engine.deinit();
+    var device: Fake = .{ .reached_ps = 0, .events = &.{} };
+    try engine.start(&device, 0);
+    device = .{ .reached_ps = 1010, .events = &.{}, .stop_ps = 400 };
+    const result = try engine.step(&device, 0, 1000);
+    try std.testing.expect(result.early_return);
+    try std.testing.expectEqual(@as(u64, 400), result.last_successful_ps);
+    // The master sets the input at 400: the device gets it stamped there and runs on.
+    engine.setInput(0, 7);
+    device.reached_ps = 1400;
+    const next = try engine.step(&device, 400, 1400);
+    try std.testing.expectEqual(@as(u64, 400), device.last_stamp_ps);
+    try std.testing.expect(!next.early_return);
+    try std.testing.expectEqual(@as(u32, 2), device.grants);
+}
+
+test "without early return the device is granted the rest of the step" {
+    const kinds = [_]OutputKind{.wire};
+    var engine = try Engine.init(std.testing.allocator, &kinds, 1, false, false);
+    defer engine.deinit();
+    var device: Fake = .{ .reached_ps = 0, .events = &.{} };
+    try engine.start(&device, 0);
+    device = .{ .reached_ps = 1010, .events = &.{}, .stop_ps = 400 };
+    const result = try engine.step(&device, 0, 1000);
+    try std.testing.expect(!result.early_return);
+    try std.testing.expectEqual(@as(u64, 1000), result.last_successful_ps);
+    try std.testing.expectEqual(@as(u32, 2), device.grants);
+}
+
+test "an edge before the instant the device waits at is handed out first, the device stays stopped" {
+    const kinds = [_]OutputKind{.wire};
+    var engine = try Engine.init(std.testing.allocator, &kinds, 1, true, true);
+    defer engine.deinit();
+    var device: Fake = .{ .reached_ps = 0, .events = &.{} };
+    try engine.start(&device, 0);
+    const edge = [_]protocol.OutputEvent{.{ .output = 0, .ps = 300, .value = 1 }};
+    device = .{ .reached_ps = 1010, .events = &.{}, .stop_ps = 400, .stop_events = &edge };
+    // The device is at 400, the master gets the edge at 300.
+    var result = try engine.step(&device, 0, 1000);
+    try std.testing.expect(result.early_return and result.event_handling_needed);
+    try std.testing.expectEqual(@as(u64, 300), result.last_successful_ps);
+    try std.testing.expectEqual(@as(u32, 1), device.grants);
+    // Then the instant it waits at, without running it: that is where the input applies.
+    engine.setInput(0, 7);
+    result = try engine.step(&device, 300, 1000);
+    try std.testing.expect(result.early_return and !result.event_handling_needed);
+    try std.testing.expectEqual(@as(u64, 400), result.last_successful_ps);
+    try std.testing.expectEqual(@as(u32, 1), device.grants);
+    engine.setInput(0, 8);
+    device.reached_ps = 1000;
+    _ = try engine.step(&device, 400, 1000);
+    try std.testing.expectEqual(@as(u32, 2), device.grants);
+    try std.testing.expectEqual(@as(u64, 400), device.last_stamp_ps);
 }

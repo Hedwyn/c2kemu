@@ -68,6 +68,7 @@
 //! inputs = ["analog.A2", "gpio.GPIO8"]   # pins it stimulates (one source per pin)
 //! outputs = ["epwm1.A", "gpio.GPIO12"]   # traced signals it receives
 //! can = ["MCANA"]                        # CAN buses it sends frames on and receives from
+//! sample_stops = ["analog.A2"]           # analog inputs the run returns for before each conversion
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -475,6 +476,8 @@ pub const Board = struct {
         const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "lockstep" };
         var slots: std.ArrayList(lockstep.session.InputSlot) = .empty;
         var added: std.ArrayList(analog_mod.Entry) = .empty;
+        // Binding name of each of `added`.
+        var added_names: std.ArrayList([]const u8) = .empty;
         if (table.get("inputs")) |entry| {
             for (try self.nameList(entry, "lockstep.inputs", diag)) |name| {
                 for (slots.items) |other| {
@@ -504,10 +507,19 @@ pub const Board = struct {
                     const pin_z = try arena.allocSentinel(u8, pin.len, 0);
                     @memcpy(pin_z, pin);
                     try added.append(arena, .{ .pin = pin, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
+                    try added_names.append(arena, name);
                     try slots.append(arena, .{ .name = name, .driver = .{ .analog = input } });
                 } else {
                     return diag.fail(entry.line, "lockstep.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
                 }
+            }
+        }
+        if (table.get("sample_stops")) |entry| {
+            for (try self.nameList(entry, "lockstep.sample_stops", diag)) |name| {
+                const index = for (added_names.items, 0..) |other, i| {
+                    if (std.mem.eql(u8, other, name)) break i;
+                } else return diag.fail(entry.line, "lockstep.sample_stops: '{s}' is not an analog input of the master (list it in inputs)", .{name});
+                added.items[index].sample_stop = true;
             }
         }
         var outputs: []const []const u8 = &.{};
@@ -1416,6 +1428,21 @@ test "lockstep section: inputs become stimuli of their pins, outputs are names" 
     try testing.expectEqualStrings("gpio.GPIO0", board.lockstep.outputs[1]);
 }
 
+test "lockstep section: sample_stops marks the pin of an analog input" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[lockstep]
+        \\inputs = ["analog.A2", "analog.A3"]
+        \\sample_stops = ["analog.A2"]
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expect(board.analog.stopsSampling(0, 2));
+    try testing.expect(!board.analog.stopsSampling(0, 3));
+    // The pin is shared with ADCB: A2/B6.
+    try testing.expect(board.analog.stopsSampling(1, 6));
+}
+
 test "lockstep section: rejected entries" {
     const head = "preset = 'LAUNCHXL-F280049C'\n";
     try expectRejected(head ++ "[gpio]\nGPIO8 = 1\n[lockstep]\ninputs = ['gpio.GPIO8']\n", 5, "lockstep.inputs: GPIO8 already has a source");
@@ -1424,6 +1451,8 @@ test "lockstep section: rejected entries" {
     try expectRejected(head ++ "[lockstep]\ninputs = ['dac.DACA']\n", 3, "lockstep.inputs: 'dac.DACA' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)");
     try expectRejected(head ++ "[lockstep]\ninputs = ['analog.Q9']\n", 3, "analog.Q9: not an analog pin (ADC channel names such as A0 to A15, ADCs: ADCA, ADCB, ADCC)");
     try expectRejected(head ++ "[lockstep]\noutputs = ['epwm1']\n", 3, "lockstep.outputs: 'epwm1' is not a traced signal (<scope>.<name>, e.g. epwm1.A)");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['analog.A2']\nsample_stops = ['analog.A3']\n", 4, "lockstep.sample_stops: 'analog.A3' is not an analog input of the master (list it in inputs)");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['gpio.GPIO8']\nsample_stops = ['gpio.GPIO8']\n", 4, "lockstep.sample_stops: 'gpio.GPIO8' is not an analog input of the master (list it in inputs)");
     try expectRejected(head ++ "[lockstep]\noutputs = 3\n", 3, "lockstep.outputs: expected an array of names");
     try expectRejected(head ++ "[lockstep]\noutput = []\n", 3, "lockstep: unknown key 'output'");
 }

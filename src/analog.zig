@@ -81,6 +81,10 @@ pub const Entry = struct {
     source: Source,
     /// Peak of the uniform noise added to every sample.
     noise_uv: u32 = 0,
+    /// The ADC asks the run to stop where a conversion of this pin begins
+    /// (`Memory.run_stop`), so that a lockstep master can refresh the voltage
+    /// before the sample is taken.
+    sample_stop: bool = false,
 };
 
 pub const Analog = struct {
@@ -93,6 +97,15 @@ pub const Analog = struct {
         var token: [4]u8 = undefined;
         const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return idle_uv;
         return self.pinMicrovolts(name, time_ps);
+    }
+
+    /// Whether conversions of channel `channel` of ADC `adc` stop the run
+    /// (`Entry.sample_stop`).
+    pub fn stopsSampling(self: *const Analog, adc: u8, channel: u8) bool {
+        var token: [4]u8 = undefined;
+        const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return false;
+        const entry = self.find(name) orelse return false;
+        return entry.sample_stop;
     }
 
     /// Voltage on the pin that carries channel `name` (`B6`) at time `time_ps`.

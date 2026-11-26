@@ -31,6 +31,9 @@ pub const Halt = enum(u8) {
     /// The CPU is about to execute a zero word (`Cpu.null_exec`): PC points
     /// to it.
     null_exec,
+    /// A device asked the run to stop (`Memory.run_stop`): not a debugger
+    /// stop, the run loop of the host handles it.
+    run_stop,
 };
 
 /// Device events the debugger may stop on instead of letting the program

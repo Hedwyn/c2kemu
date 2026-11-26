@@ -800,7 +800,14 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         if (bridge.lag_log.err) |err| return err;
         try bridge.writeReport(out);
     }
-    if (lockstep_active) try out.print("lockstep: {d} grants\n", .{lockstep_session.grants});
+    if (lockstep_active) {
+        try out.print("lockstep: {d} grants\n", .{lockstep_session.grants});
+        if (lockstep_session.sample_stops != 0) {
+            try out.print("lockstep: {d} returns before a sample", .{lockstep_session.sample_stops});
+            if (lockstep_session.late_sample_stops != 0) try out.print(" ({d} too late for the value to apply)", .{lockstep_session.late_sample_stops});
+            try out.print("\n", .{});
+        }
+    }
     if (run.pacer) |p| {
         try out.print("real time ({t}, slices of ", .{real_time_mode});
         try emu.timebase.formatSeconds(run.paced_slice_ps, out);
@@ -1007,8 +1014,16 @@ const Run = struct {
                 if (!try self.debugStop(control, stop)) break .interrupted;
             };
             if (self.lockstep) |session| {
-                // The grant is used up: report to the master, get the next one.
-                while (self.time.nowPs() >= session.grant_end_ps) {
+                // The grant is used up, or a device asks for the master before
+                // a sample is taken (`Memory.run_stop`): report to the master,
+                // get the next grant.
+                while (self.time.nowPs() >= session.grant_end_ps or self.mem.run_stop) {
+                    if (self.mem.run_stop) {
+                        self.mem.run_stop = false;
+                        session.sample_stops += 1;
+                        // Past the sampling instant, the master's value comes too late.
+                        if (self.mem.elapsed > self.mem.run_stop_deadline) session.late_sample_stops += 1;
+                    }
                     session.exchange(self.time.nowPs()) catch |err| switch (err) {
                         error.Disconnected => break :run .master_disconnect,
                         error.GrantTimeout => break :run .grant_timeout,
@@ -1065,6 +1080,11 @@ const Run = struct {
             if (self.taps) |taps| taps.flush();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
+            // A device asked for the master: handled at the top of the loop.
+            if (event == .debug_halt and self.mem.debug_halt == .run_stop) {
+                self.mem.debug_halt = .none;
+                continue;
+            }
             if (event == .debug_halt) break switch (self.mem.debug_halt) {
                 .null_exec => .null_execution,
                 .watchpoint => .watch_write,
