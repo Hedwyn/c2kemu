@@ -10,6 +10,10 @@ exact time. Then the gate levels and the plant's current sense are exchanged.
     python tools/fmu_closed_loop.py zig-out/fmu/c2k_fmu.fmu BuckPlant.fmu \
         [--step 10e-6] [--stop 40e-3] [--csv out.csv]
 
+With `--sync` the plant is BuckPlantSync.fmu (high and low gates, per-phase currents) and
+the device FMU is built with examples/control_loop/board_fmu_sync.toml; `--param NAME=VALUE`
+sets a plant parameter (`L`, `R`, `C`, `Vin`, `Rdcr`...) before it starts.
+
 @date: 23.11.2026
 @author: Baptiste Pestourie
 """
@@ -21,6 +25,8 @@ from fmpy.fmi2 import FMU2Slave
 from fmpy.fmi3 import FMU3Slave
 
 GATES = {"gpio.GPIO0": "gate1", "gpio.GPIO2": "gate2", "gpio.GPIO4": "gate3"}
+LOW_GATES = {"gpio.GPIO1": "gateLow1", "gpio.GPIO3": "gateLow2", "gpio.GPIO5": "gateLow3"}
+CURRENTS = ("il1", "il2", "il3")
 
 
 def load(path, name):
@@ -44,6 +50,10 @@ def main():
     parser.add_argument("--stop", type=float, default=40e-3)
     parser.add_argument("--no-early-return", action="store_true")
     parser.add_argument("--csv")
+    parser.add_argument("--sync", action="store_true", help="synchronous plant: drive the low gates too")
+    parser.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                        help="plant parameter, before it starts (repeatable)")
+    parser.add_argument("--window", type=float, default=20e-3, help="averaging window at the end of the run")
     args = parser.parse_args()
 
     _, device, dref = load(args.device, "device")
@@ -63,11 +73,16 @@ def main():
     else:
         plant.instantiate()
         plant.setupExperiment(startTime=0.0)
+        for assignment in args.param:
+            name, _, value = assignment.partition("=")
+            plant.setReal([pref[name]], [float(value)])
         plant.enterInitializationMode()
         plant.exitInitializationMode()
 
-    gate_in = [pref[g] for g in GATES.values()]
-    gate_out = [dref[g] for g in GATES]
+    gates = {**GATES, **LOW_GATES} if args.sync else GATES
+    gate_in = [pref[g] for g in gates.values()]
+    gate_out = [dref[g] for g in gates]
+    current_refs = [pref[name] for name in CURRENTS] if args.sync else []
     sense = pref["sense"]
     set_bool = plant.setBoolean
     rows, steps, time, edges = [], 0, 0.0, 0
@@ -89,7 +104,8 @@ def main():
         steps += 1
         if steps % 20 == 0:
             vout = pref["vout"]
-            rows.append((time, volts, (plant.getFloat64([vout]) if plant_is_fmi3 else plant.getReal([vout]))[0]))
+            rows.append((time, volts, (plant.getFloat64([vout]) if plant_is_fmi3 else plant.getReal([vout]))[0],
+                         *(plant.getReal(current_refs) if current_refs else ())))
         if terminate:
             break
     device.terminate()
@@ -97,16 +113,19 @@ def main():
     plant.terminate()
     plant.freeInstance()
 
-    tail = [r for r in rows if r[0] > args.stop - 20e-3]
+    tail = [r for r in rows if r[0] > args.stop - args.window]
     mean_sense = sum(r[1] for r in tail) / len(tail)
     mean_vout = sum(r[2] for r in tail) / len(tail)
-    print(f"{steps} steps, {edges} event steps; last 20 ms: sense {mean_sense:.4f} V "
+    print(f"{steps} steps, {edges} event steps; last {args.window * 1e3:g} ms: sense {mean_sense:.4f} V "
           f"({(mean_sense - 1.70) / 0.1:.2f} A), vout {mean_vout:.3f} V")
+    if args.sync:
+        means = [sum(r[3 + k] for r in tail) / len(tail) for k in range(3)]
+        print("phase currents (mean of the samples): " + ", ".join(f"{m:.3f} A" for m in means))
     if args.csv:
         with open(args.csv, "w") as out:
-            out.write("time,sense,vout\n")
+            out.write("time,sense,vout" + (",il1,il2,il3" if args.sync else "") + "\n")
             for r in rows:
-                out.write("%.9f,%.6f,%.6f\n" % r)
+                out.write(",".join("%.9g" % x for x in r) + "\n")
 
 
 if __name__ == "__main__":

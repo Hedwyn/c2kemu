@@ -1,0 +1,23 @@
+# LaunchPad driven by a co-simulation master with a synchronous stage: the master
+# supplies the current sense and receives both gates of the three phases, after
+# the dead band (GPIO0/GPIO2/GPIO4 high side, GPIO1/GPIO3/GPIO5 low side), and
+# the start-of-conversion pulse. The device returns to the master before each
+# conversion of the sense, which then carries the value of the sampling instant.
+# The interlock is released (active low, pulled up). The EEPROM on I2CA has no
+# backing file (defaults); `file` in `params` gives it a settings image, see
+# docs/how-to/synchronous-plant.md.
+preset = "LAUNCHXL-F280049C"
+
+[gpio]
+GPIO8 = 1
+
+[lockstep]
+inputs = ["analog.A2"]
+outputs = ["gpio.GPIO0", "gpio.GPIO1", "gpio.GPIO2", "gpio.GPIO3", "gpio.GPIO4", "gpio.GPIO5", "epwm1.SOCA"]
+sample_stops = ["analog.A2"]
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256" }

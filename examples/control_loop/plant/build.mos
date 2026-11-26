@@ -2,13 +2,16 @@
 // @date: 23.11.2026
 // @author: Baptiste Pestourie
 //
-// Builds BuckPlant.fmu (FMI 2.0 co-simulation) with OpenModelica 1.26.
+// Builds BuckPlant.fmu and BuckPlantSync.fmu (FMI 2.0 co-simulation) with OpenModelica 1.26.
 // See docs/reference/fmi.md for the command.
 installPackage(Modelica, "4.1.0+maint.om", exactMatch=true);
 loadModel(Modelica);
 loadFile("/repo/examples/control_loop/plant/BuckPlant.mo");
+loadFile("/repo/examples/control_loop/plant/BuckPlantSync.mo");
 print(getErrorString());
 // The default fixed-step Euler solver is unstable on the switching circuit.
 setCommandLineOptions("--fmiFlags=s:cvode");
 buildModelFMU(BuckPlant, version="2.0", fmuType="cs", platforms={"static"});
+print(getErrorString());
+buildModelFMU(BuckPlantSync, version="2.0", fmuType="cs", platforms={"static"});
 print(getErrorString());

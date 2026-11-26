@@ -37,6 +37,7 @@ nav = [
     { "Choose a real-time profile" = "how-to/real-time.md" },
     { "Connect to a host CAN interface" = "how-to/host-can.md" },
     { "Connect another simulator" = "how-to/co-simulation.md" },
+    { "Run a synchronous bridge plant" = "how-to/synchronous-plant.md" },
     { "Export and view waveforms" = "how-to/waveforms.md" },
     { "Boot from flash and program it" = "how-to/flash.md" },
     { "Compile flags" = "how-to/compile-flags.md" },

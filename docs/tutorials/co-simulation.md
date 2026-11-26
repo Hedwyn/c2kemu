@@ -200,21 +200,17 @@ python tools/fmu_closed_loop.py zig-out/fmu/c2k_fmu.fmu build/BuckPlant.fmu \
 
 The run takes 2.5 s. The plant of `BuckPlant.mo` has a 1 Ω load, so the
 reference current is regulated into 1 Ω rather than 1.2 Ω. Over the last 20 ms
-the mean sense is 6.30 A and the output voltage 6.35 V with a 10 µs step (5.8 A
-at 40 ms with 1 µs or without early return: still settling). The in-process
-plant with the same load (`r_mohm = 1000`, `dcr_mohm = 10`) and the Python
-master (10 µs step) regulate 8 A, the setpoint. The FMU loop therefore does not
-match the other two: the current settles 20 % lower, the same for steps from
-0.5 to 40 µs and with `sample_stops` (the device then reads the plant at the
-sampling instants), so it is not the step latency nor the sampling instants.
-The cause is the plant FMU: driven with the same gate edges open loop (20 ms,
-duty 0.33, 120 degrees apart), `BuckPlant.fmu` reaches 3.95 V where the Python
-plant reaches 7.89 V (the ideal buck gives 7.92 V). With that half gain the
-duty needed for 8 A exceeds what the firmware can reach (integrator limited to
-0.5), and the loop settles at 6.3 A; the Python master with a 12 V input
-(`--vin 12`) settles there too. Why the Modelica model delivers half the
-voltage is not found (switch and diode models, or the solver at the short steps
-the edges cut).
+the mean sense is 8.01 A and the output voltage 8.01 V with a 10 µs step: the
+setpoint, as with the in-process plant (`r_mohm = 1000`, `dcr_mohm = 10`) and the
+Python master. Driven open loop with the same gate edges (duty 0.33, 120
+degrees apart), the plant gives 7.48 V: the ideal buck gives 8 V and the
+freewheel diode takes 0.76 V for two thirds of the period.
+
+Two parameters of the Modelica diode do not mean what they seem to, and both
+cost the plant voltage in an earlier version: `R` is a resistor in parallel with
+the junction (a few mΩ there short-circuits the switch), and the exponential
+is continued linearly above `Maxexp * Vt` (a 1.2 Ω resistance above 0.6 V with
+the default 15). `BuckPlant.mo` leaves `R` at its default and sets `Maxexp = 30`.
 
 The script is the one to read to plug another FMI master: the sequence is
 `doStep` of the device with early return allowed, handle the event (read the

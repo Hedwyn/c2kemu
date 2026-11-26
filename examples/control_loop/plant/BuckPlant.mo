@@ -25,9 +25,13 @@ protected
   Analog.Ideal.IdealClosingSwitch switch1(Ron = 5e-3, Goff = 1e-6);
   Analog.Ideal.IdealClosingSwitch switch2(Ron = 5e-3, Goff = 1e-6);
   Analog.Ideal.IdealClosingSwitch switch3(Ron = 5e-3, Goff = 1e-6);
-  Analog.Semiconductors.Diode diode1(Ids = 1e-8, Vt = 0.04, R = 5e-3);
-  Analog.Semiconductors.Diode diode2(Ids = 1e-8, Vt = 0.04, R = 5e-3);
-  Analog.Semiconductors.Diode diode3(Ids = 1e-8, Vt = 0.04, R = 5e-3);
+  // Diode parameters that are not what they look like: R is a resistor in parallel with
+  // the junction (left at its 1e8 ohm default: a few mohm there short-circuits the
+  // switch), and the exponential is continued linearly beyond v = Maxexp * Vt (default
+  // 15, 0.6 V: a 1.2 ohm diode above that), hence Maxexp = 30.
+  Analog.Semiconductors.Diode diode1(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
+  Analog.Semiconductors.Diode diode2(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
+  Analog.Semiconductors.Diode diode3(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
   Analog.Basic.Inductor inductor1(L = L, i(start = 0, fixed = true));
   Analog.Basic.Inductor inductor2(L = L, i(start = 0, fixed = true));
   Analog.Basic.Inductor inductor3(L = L, i(start = 0, fixed = true));

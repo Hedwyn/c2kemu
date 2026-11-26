@@ -96,7 +96,7 @@ Step size: it is the modelling error of the co-simulation. The CPU time is
 mostly the socket round trip of each grant, so choose the largest step the
 plant accuracy allows: for `control_loop` against a buck stage, steps from
 0.5 µs to 40 µs give the same mean sense current over two periods of the
-100 Hz reference within 1 % (6.29 A at 40 µs, 6.34 A at 0.5 µs), with ten times
+100 Hz reference within 1 % (7.97 A at 40 µs, 8.02 A at 0.5 µs), with ten times
 fewer grants at 40 µs (the PWM edges end steps early anyway).
 
 Not supported (answered with `fmi3Error`): model exchange, scheduled execution,
