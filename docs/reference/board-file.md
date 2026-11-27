@@ -48,9 +48,42 @@ Presets:
 | `LAUNCHXL-F28P65X` | `F28P65x` | 25 MHz |
 | `LAUNCHXL-F280049C` | `F280049` | 20 MHz |
 
+## `[analog_scale]`
+
+Conditioning between a quantity and its ADC pin: a bus voltage behind a divider,
+a current behind a sense amplifier with a mid-point offset. A pin with a scale
+takes the stimuli of [`[analog]`](#analog) and the [lockstep](lockstep.md) /
+[FMI](fmi.md) input in the unit of the quantity, and the pin sees
+
+```
+pin_V = offset + quantity * gain        (held to 0 V to 3.3 V)
+```
+
+```toml
+[analog_scale]
+C0 = { unit = "V", full_scale = 893.0, offset = 0.04 }   # divider: 893 V reads 3.3 V
+B3 = { unit = "A", gain = 0.0222, offset = 1.78 }        # sense amplifier: 0 A reads 1.78 V
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `<pin>` | inline table | | ADC channel name, as in `[analog]`; one scale per pin (channels sharing a pin count as one) |
+| `unit` | string | required | `"V"` or `"A"` |
+| `gain` | number | | pin volts per unit of the quantity (may be negative) |
+| `full_scale` | number | | in place of `gain`: the quantity that puts the pin at 3.3 V, so `gain = (3.3 - offset) / full_scale` |
+| `offset` | number | `0` | pin volts for a null quantity, 0 to 3.3 |
+
+A pin without a scale keeps the millivolt form of `[analog]`; the two forms
+cannot be mixed on one pin. A pin with a scale and no stimulus still idles at
+mid-scale (1.65 V at the pin).
+
 ## `[analog]`
 
-Voltages on the analog pins, in millivolts; the ADC full scale is 3.3 V. A pin
+Voltages on the analog pins, in millivolts; the ADC full scale is 3.3 V. On a pin with an
+[`[analog_scale]`](#analog_scale) the values are in the unit of the quantity and the keys
+are `value`, `from` / `to` and `table` values (integers or floats), in place of
+`mv`, `from_mv` / `to_mv` and the millivolt table values; `noise_mv` stays at the pin and a plugin
+returns micro-units of the quantity. A pin
 not listed sits at mid-scale (1650 mV). Keys are ADC channel names (`A0` to
 `A15`, `B..`, `C..`, for the ADCs of the device); channels sharing a pin (F28004x
 `A2`/`B6`, ...) take the stimulus given to any of them, which can be given once only.

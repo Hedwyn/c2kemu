@@ -2,9 +2,9 @@
 //!
 //! Board files are hand-written TOML. This reader covers what they need: tables
 //! (`[a.b]`), arrays of tables (`[[a]]`), dotted keys, basic and literal
-//! strings, integers (decimal, hex, octal, binary, `_` separators), booleans,
-//! arrays and inline tables. Multi-line strings, floats and dates are rejected
-//! as unsupported.
+//! strings, integers (decimal, hex, octal, binary, `_` separators), floats
+//! (decimal point and/or exponent), booleans, arrays and inline tables.
+//! Multi-line strings, `inf`/`nan` and dates are rejected as unsupported.
 //!
 //! Every entry keeps its line and whether it was read (`Table.get`): what a
 //! consumer never read is an unknown key, reported by `Fields.finish`. Errors
@@ -46,6 +46,7 @@ pub const Diagnostic = struct {
 pub const Value = union(enum) {
     string: []const u8,
     integer: i64,
+    float: f64,
     boolean: bool,
     array: *Array,
     table: *Table,
@@ -54,6 +55,7 @@ pub const Value = union(enum) {
         return switch (self) {
             .string => "a string",
             .integer => "an integer",
+            .float => "a float",
             .boolean => "a boolean",
             .array => "an array",
             .table => "a table",
@@ -137,6 +139,16 @@ pub const Fields = struct {
         return switch (entry.value) {
             .integer => |number| number,
             else => self.mismatch(entry, "an integer"),
+        };
+    }
+
+    /// An integer or a float, as a float.
+    pub fn real(self: Fields, key: []const u8) error{InvalidInput}!?f64 {
+        const entry = self.table.get(key) orelse return null;
+        return switch (entry.value) {
+            .integer => |count| @floatFromInt(count),
+            .float => |amount| amount,
+            else => self.mismatch(entry, "a number"),
         };
     }
 
@@ -329,7 +341,7 @@ const Parser = struct {
         };
     }
 
-    /// Integer or boolean.
+    /// Integer, float or boolean.
     fn scalar(self: *Parser) Error!Value {
         const start = self.pos;
         while (self.peek()) |c| : (self.pos += 1) {
@@ -341,10 +353,19 @@ const Parser = struct {
         if (std.mem.eql(u8, token, "false")) return .{ .boolean = false };
         const unsigned = if (token[0] == '+' or token[0] == '-') token[1..] else token;
         const prefixed = unsigned.len > 2 and unsigned[0] == '0' and std.ascii.isAlphabetic(unsigned[1]);
-        const unsupported = std.mem.indexOfAny(u8, token, ".:") != null or
-            std.mem.endsWith(u8, unsigned, "inf") or std.mem.endsWith(u8, unsigned, "nan") or
-            (!prefixed and std.mem.indexOfAny(u8, unsigned, "eE") != null);
-        if (unsupported) return self.fail("'{s}': floats and dates are not supported", .{token});
+        const unsupported = std.mem.indexOfScalar(u8, token, ':') != null or
+            std.mem.endsWith(u8, unsigned, "inf") or std.mem.endsWith(u8, unsigned, "nan");
+        if (unsupported) return self.fail("'{s}': dates, inf and nan are not supported", .{token});
+        const fractional = std.mem.indexOfScalar(u8, token, '.') != null;
+        if (fractional or (!prefixed and std.mem.indexOfAny(u8, unsigned, "eE") != null)) {
+            if (fractional) {
+                const dot = std.mem.indexOfScalar(u8, token, '.').?;
+                if (dot == 0 or dot + 1 == token.len or !std.ascii.isDigit(token[dot - 1]) or !std.ascii.isDigit(token[dot + 1]))
+                    return self.fail("invalid value '{s}'", .{token});
+            }
+            const amount = std.fmt.parseFloat(f64, token) catch return self.fail("invalid value '{s}'", .{token});
+            return .{ .float = amount };
+        }
         if (!prefixed and unsigned.len > 1 and unsigned[0] == '0') return self.fail("'{s}': leading zeros are not allowed", .{token});
         if (prefixed and unsigned.ptr != token.ptr) return self.fail("'{s}': sign not allowed with a base prefix", .{token});
         const number = std.fmt.parseInt(i64, token, 0) catch return self.fail("invalid value '{s}'", .{token});
@@ -569,6 +590,15 @@ test "tables, arrays of tables, dotted keys, values" {
     try testing.expectEqual(null, root.firstUnused());
 }
 
+test "floats" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const root = try parseTest(arena_state.allocator(), "a = 0.0222\nb = -1e3\nc = 3\n");
+    try testing.expectEqual(0.0222, root.get("a").?.value.float);
+    try testing.expectEqual(-1000.0, root.get("b").?.value.float);
+    try testing.expectEqual(3, root.get("c").?.value.integer);
+}
+
 test "implicit tables get defined later, once" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -582,8 +612,10 @@ test "implicit tables get defined later, once" {
 test "errors" {
     try expectFailure("a = 1\na = 2\n", 2, "'a' is already defined at line 1");
     try expectFailure("[t]\n[t]\n", 2, "'t' is already defined at line 1");
-    try expectFailure("x = 1.5\n", 1, "'1.5': floats and dates are not supported");
-    try expectFailure("x = 1e3\n", 1, "'1e3': floats and dates are not supported");
+    try expectFailure("x = 1.\n", 1, "invalid value '1.'");
+    try expectFailure("x = .5\n", 1, "invalid value '.5'");
+    try expectFailure("x = inf\n", 1, "'inf': dates, inf and nan are not supported");
+    try expectFailure("x = 12:30\n", 1, "'12:30': dates, inf and nan are not supported");
     try expectFailure("x = 012\n", 1, "'012': leading zeros are not allowed");
     try expectFailure("x = 0xZZ\n", 1, "invalid value '0xZZ'");
     try expectFailure("x = \"\"\"a\"\"\"\n", 1, "multi-line strings are not supported");

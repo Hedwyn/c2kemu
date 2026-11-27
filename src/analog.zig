@@ -11,6 +11,12 @@
 //! groups, and a stimulus on any member applies to all of them. Voltages are
 //! in microvolts; the ADC full scale is 3.3 V.
 //!
+//! A pin can carry a `Scale` (board file `[analog_scale]`): the circuit between
+//! the quantity of interest (a bus voltage behind a divider, a current behind
+//! a sense amplifier) and the pin. The values of its stimulus are then micro-
+//! units of that quantity, and the pin voltage follows from the scale, clamped
+//! to the ADC span.
+//!
 //! @date: 17.11.2026
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: LGPL-3.0-only
@@ -23,6 +29,31 @@ pub const full_scale_uv: i64 = 3_300_000;
 /// Voltage of a pin nothing is connected to.
 pub const idle_uv: i64 = full_scale_uv / 2;
 
+/// Conditioning between a quantity and its pin: `pin_V = offset + quantity * gain`.
+pub const Scale = struct {
+    /// Unit of the quantity (`V`, `A`).
+    unit: []const u8,
+    /// Volts at the pin per unit of the quantity.
+    gain: f64,
+    /// Volts at the pin for a null quantity.
+    offset: f64 = 0,
+
+    /// Pin voltage in microvolts for `micro_units` of the quantity, held to
+    /// the ADC span.
+    pub fn pinMicrovolts(self: Scale, micro_units: i64) i64 {
+        const volts_uv = self.offset * 1e6 + @as(f64, @floatFromInt(micro_units)) * self.gain;
+        const clamped = std.math.clamp(volts_uv, 0, @as(f64, @floatFromInt(full_scale_uv)));
+        return @intFromFloat(@round(clamped));
+    }
+
+    /// Micro-units of the quantity that put the pin at `pin_uv`.
+    pub fn microUnits(self: Scale, pin_uv: i64) i64 {
+        return @intFromFloat(@round((@as(f64, @floatFromInt(pin_uv)) - self.offset * 1e6) / self.gain));
+    }
+};
+
+/// Time stamp and value of a table point: microvolts of the pin, or micro-units
+/// of the quantity on a scaled pin.
 pub const Point = struct { time_ps: u64, uv: i64 };
 
 /// How the noise-free voltage of a stimulus evolves from a time on.
@@ -78,13 +109,32 @@ pub const Source = union(enum) {
 pub const Entry = struct {
     /// Pin group (`A2/B6`) or single channel (`A5`) the stimulus applies to.
     pin: []const u8,
+    /// Values of the source are microvolts at the pin, or micro-units of the
+    /// quantity when the pin has a scale.
     source: Source,
+    scale: ?Scale = null,
     /// Peak of the uniform noise added to every sample.
     noise_uv: u32 = 0,
     /// The ADC asks the run to stop where a conversion of this pin begins
     /// (`Memory.run_stop`), so that a lockstep master can refresh the voltage
     /// before the sample is taken.
     sample_stop: bool = false,
+
+    /// Voltage of the pin at `time_ps`, noise excluded, in microvolts.
+    pub fn pinMicrovolts(self: Entry, time_ps: u64) i64 {
+        const raw = evaluate(self.source, time_ps);
+        return if (self.scale) |scale| scale.pinMicrovolts(raw) else raw;
+    }
+
+    /// Slope of the pin voltage (see `trend`), in microvolts per picosecond.
+    /// A scaled pin holds its clamp value outside the ADC span; the slope
+    /// then still follows the quantity, which only makes a caller look at
+    /// the pin more often.
+    pub fn pinTrend(self: Entry, time_ps: u64) Trend {
+        const raw = trend(self.source, time_ps);
+        const scale = self.scale orelse return raw;
+        return .{ .slope = raw.slope * scale.gain, .until_ps = raw.until_ps };
+    }
 };
 
 pub const Analog = struct {
@@ -111,7 +161,7 @@ pub const Analog = struct {
     /// Voltage on the pin that carries channel `name` (`B6`) at time `time_ps`.
     pub fn pinMicrovolts(self: *const Analog, name: []const u8, time_ps: u64) i64 {
         const entry = self.find(name) orelse return idle_uv;
-        var uv = evaluate(entry.source, time_ps);
+        var uv = entry.pinMicrovolts(time_ps);
         if (entry.noise_uv != 0) uv += self.noise(entry.pin, time_ps, entry.noise_uv);
         return uv;
     }

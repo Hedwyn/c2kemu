@@ -429,7 +429,7 @@ pub const Cmpss = struct {
             const inputs = self.analogInputs() orelse continue;
             const entry = inputs.find(name) orelse continue;
             if (entry.noise_uv != 0) noisy = true;
-            const trend = analog.trend(entry.source, ps);
+            const trend = entry.pinTrend(ps);
             closing += side.sign * trend.slope * ps_cycle;
             if (trend.until_ps) |until| {
                 const span: f64 = @floatFromInt(until - ps);

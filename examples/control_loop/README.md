@@ -46,9 +46,10 @@ zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
     -Dplugin=plugins/test/button.c
 ```
 
-`board.toml` scripts the plant, which is not modelled: the current sense (A2)
-sits at 1.70 V (zero current plus 50 mV of offset) during start-up, settles at
-2.5 V (8 A) from 40 ms and rises past the 3.1 V trip level at 90.75 ms. The
+`board.toml` scripts the plant, which is not modelled: the current sense (A2,
+0.1 V/A around a 1.70 V zero level, declared in `[analog_scale]`) reads 0 A
+during start-up, 8 A (2.5 V) from 40 ms and rises past the 14 A (3.1 V) trip
+level at 90.75 ms. The
 interlock is released and the EEPROM is backed by `eeprom.bin` in the working
 directory (delete it to start from a blank part).
 

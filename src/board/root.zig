@@ -47,7 +47,11 @@
 //! adca_inl2 = 0x0003_0001          # values loaded into INLTRIM2 / INLTRIM3 (also adcb_*, adcc_*)
 //! adca_inl3 = 0x0002_0004
 //!
-//! [analog]                         # voltages on the analog pins, in millivolts
+//! [analog_scale]                   # optional conditioning: pin V = offset + quantity * gain
+//! C0 = { unit = "V", full_scale = 893.0, offset = 0.04 }
+//! B3 = { unit = "A", gain = 0.0222, offset = 1.78 }
+//!
+//! [analog]                         # voltages on the analog pins, in millivolts (units of the quantity on scaled pins)
 //! seed = 1                         # noise generator seed (default 0)
 //! A0 = 1650                        # constant
 //! A1 = { from_mv = 0, to_mv = 3300, period = "10ms" }   # repeating ramp
@@ -154,6 +158,12 @@ pub const CanTap = struct {
 };
 
 /// Bit rate of a CAN bus, set by a `[[can]]` entry.
+/// Conditioning of one analog pin group.
+pub const ScaleEntry = struct {
+    pin: []const u8,
+    scale: analog_mod.Scale,
+};
+
 const CanRate = struct { bus: []const u8, rate: u32 };
 
 pub const Board = struct {
@@ -170,6 +180,8 @@ pub const Board = struct {
     otp: ti_otp.Overrides = .{},
     /// Voltages on the analog pins.
     analog: analog_mod.Analog = .{},
+    /// Conditioning of the pins that have one (`[analog_scale]`).
+    analog_scales: []const ScaleEntry = &.{},
     /// Sources of the levels of GPIO pins, with their next edges.
     gpio_inputs: std.ArrayList(gpio_input.Input) = .empty,
     /// Taps on pins and analog outputs; the run connects it to the trace bus.
@@ -326,6 +338,7 @@ pub const Board = struct {
 
         if (try root.subTable("identity")) |table| try self.addIdentity(table, diag);
         if (try root.subTable("otp")) |table| try self.addOtp(table, diag);
+        if (try root.subTable("analog_scale")) |table| try self.addAnalogScales(table, diag);
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
         if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
@@ -502,11 +515,13 @@ pub const Board = struct {
                     for (added.items) |other| {
                         if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "lockstep.inputs: pin {s} listed twice", .{pin});
                     }
+                    const scale = self.scaleOf(pin);
                     const input = try arena.create(lockstep.session.AnalogInput);
                     input.* = .{ .gpa = arena };
+                    if (scale) |known| input.idle = known.microUnits(analog_mod.idle_uv);
                     const pin_z = try arena.allocSentinel(u8, pin.len, 0);
                     @memcpy(pin_z, pin);
-                    try added.append(arena, .{ .pin = pin, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
+                    try added.append(arena, .{ .pin = pin, .scale = scale, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
                     try added_names.append(arena, name);
                     try slots.append(arena, .{ .name = name, .driver = .{ .analog = input } });
                 } else {
@@ -608,29 +623,60 @@ pub const Board = struct {
                 if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "analog.{s}: pin {s} already has a stimulus", .{ entry.key, pin });
             }
             const field_context = try std.fmt.allocPrint(arena, "analog.{s}", .{entry.key});
-            var parsed: analog_mod.Entry = .{ .pin = pin, .source = undefined };
+            const scale = self.scaleOf(pin);
+            var parsed: analog_mod.Entry = .{ .pin = pin, .source = undefined, .scale = scale };
             switch (entry.value) {
-                .integer => |mv| parsed.source = .{ .constant = try millivolts(mv, entry.line, diag) },
+                .integer => |number| parsed.source = .{ .constant = if (scale != null)
+                    try microUnits(@floatFromInt(number), entry.line, diag)
+                else
+                    try millivolts(number, entry.line, diag) },
+                .float => |number| {
+                    if (scale == null) return diag.fail(entry.line, "analog.{s}: expected integer millivolts (pin {s} has no [analog_scale]), got a float", .{ entry.key, pin });
+                    parsed.source = .{ .constant = try microUnits(number, entry.line, diag) };
+                },
                 .table => |sub| {
                     const sub_fields: toml.Fields = .{ .table = sub, .diag = diag, .context = field_context };
                     if (try sub_fields.integer("noise_mv")) |noise| {
                         parsed.noise_uv = std.math.cast(u32, noise * 1000) orelse
                             return diag.fail(sub.find("noise_mv").?.line, "{s}.noise_mv: out of range", .{field_context});
                     }
+                    const quantity_keys = [_][]const u8{ "value", "from", "to" };
+                    const pin_keys = [_][]const u8{ "mv", "from_mv", "to_mv" };
+                    for (if (scale != null) pin_keys else quantity_keys) |key| {
+                        if (sub.find(key)) |wrong| {
+                            if (scale) |known| return diag.fail(wrong.line, "{s}.{s}: pin {s} has a scale: give its values in {s} ('value', 'from', 'to', 'table')", .{ field_context, key, pin, known.unit });
+                            return diag.fail(wrong.line, "{s}.{s}: pin {s} has no [analog_scale]: give millivolts ('mv', 'from_mv', 'to_mv', 'table')", .{ field_context, key, pin });
+                        }
+                    }
                     if (sub.find("source") != null) {
                         parsed.source = try self.analogPlugin(arena, sub, pin, field_context, registry, diag);
                     } else if (sub.find("table") != null) {
-                        parsed.source = .{ .table = try analogTable(arena, sub, field_context, diag) };
+                        parsed.source = .{ .table = try analogTable(arena, sub, field_context, scale != null, diag) };
                     } else if (sub.find("period") != null) {
                         const period = try sub_fields.string("period") orelse unreachable;
-                        const from_mv = try sub_fields.integer("from_mv") orelse return diag.fail(sub.line, "{s}: missing 'from_mv'", .{field_context});
-                        const to_mv = try sub_fields.integer("to_mv") orelse return diag.fail(sub.line, "{s}: missing 'to_mv'", .{field_context});
-                        parsed.source = .{ .ramp = .{
-                            .from_uv = try millivolts(from_mv, sub.line, diag),
-                            .to_uv = try millivolts(to_mv, sub.line, diag),
-                            .period_ps = timebase.parseDuration(period) catch
-                                return diag.fail(sub.find("period").?.line, "{s}.period: invalid duration '{s}' (e.g. 10ms)", .{ field_context, period }),
-                        } };
+                        const period_ps = timebase.parseDuration(period) catch
+                            return diag.fail(sub.find("period").?.line, "{s}.period: invalid duration '{s}' (e.g. 10ms)", .{ field_context, period });
+                        if (scale != null) {
+                            const from = try sub_fields.real("from") orelse return diag.fail(sub.line, "{s}: missing 'from'", .{field_context});
+                            const to = try sub_fields.real("to") orelse return diag.fail(sub.line, "{s}: missing 'to'", .{field_context});
+                            parsed.source = .{ .ramp = .{
+                                .from_uv = try microUnits(from, sub.line, diag),
+                                .to_uv = try microUnits(to, sub.line, diag),
+                                .period_ps = period_ps,
+                            } };
+                        } else {
+                            const from_mv = try sub_fields.integer("from_mv") orelse return diag.fail(sub.line, "{s}: missing 'from_mv'", .{field_context});
+                            const to_mv = try sub_fields.integer("to_mv") orelse return diag.fail(sub.line, "{s}: missing 'to_mv'", .{field_context});
+                            parsed.source = .{ .ramp = .{
+                                .from_uv = try millivolts(from_mv, sub.line, diag),
+                                .to_uv = try millivolts(to_mv, sub.line, diag),
+                                .period_ps = period_ps,
+                            } };
+                        }
+                    } else if (scale) |known| {
+                        const value = try sub_fields.real("value") orelse
+                            return diag.fail(sub.line, "{s}: expected 'value' (in {s}), 'period' (ramp) or 'table'", .{ field_context, known.unit });
+                        parsed.source = .{ .constant = try microUnits(value, sub.line, diag) };
                     } else {
                         const mv = try sub_fields.integer("mv") orelse
                             return diag.fail(sub.line, "{s}: expected 'mv', 'period' (ramp) or 'table'", .{field_context});
@@ -694,12 +740,70 @@ pub const Board = struct {
         return std.ascii.allocUpperString(arena, key);
     }
 
+    /// Scale of the pin group `pin`, null when it has none.
+    fn scaleOf(self: *const Board, pin: []const u8) ?analog_mod.Scale {
+        for (self.analog_scales) |entry| {
+            if (std.mem.eql(u8, entry.pin, pin)) return entry.scale;
+        }
+        return null;
+    }
+
+    /// Reads the `[analog_scale]` section.
+    fn addAnalogScales(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        var scales: std.ArrayList(ScaleEntry) = .empty;
+        for (table.entries.items) |*entry| {
+            entry.used = true;
+            const pin = try self.analogPin(arena, entry.key, entry.line, diag);
+            for (scales.items) |other| {
+                if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "analog_scale.{s}: pin {s} already has a scale", .{ entry.key, pin });
+            }
+            const sub = switch (entry.value) {
+                .table => |sub| sub,
+                else => return diag.fail(entry.line, "analog_scale.{s}: expected a table, got {s}", .{ entry.key, entry.value.typeName() }),
+            };
+            const context = try std.fmt.allocPrint(arena, "analog_scale.{s}", .{entry.key});
+            try scales.append(arena, .{ .pin = pin, .scale = try parseScale(arena, sub, context, diag) });
+        }
+        self.analog_scales = scales.items;
+    }
+
+    /// `{ unit = "V", gain = 0.0022, offset = 0.04 }`, or `full_scale` (the
+    /// quantity that puts the pin at 3.3 V) in place of `gain`.
+    pub fn parseScale(arena: Allocator, sub: *toml.Table, context: []const u8, diag: *Diagnostic) !analog_mod.Scale {
+        const fields: toml.Fields = .{ .table = sub, .diag = diag, .context = context };
+        const unit = try fields.string("unit") orelse return diag.fail(sub.line, "{s}: missing 'unit' (e.g. \"V\", \"A\")", .{context});
+        if (!std.mem.eql(u8, unit, "V") and !std.mem.eql(u8, unit, "A"))
+            return diag.fail(sub.find("unit").?.line, "{s}.unit: '{s}' is not a unit (V or A)", .{ context, unit });
+        const offset = try fields.real("offset") orelse 0;
+        const gain = try fields.real("gain");
+        const full_scale = try fields.real("full_scale");
+        if (!std.math.isFinite(offset) or offset < 0 or offset >= 3.3)
+            return diag.fail(sub.line, "{s}.offset: {d} V is outside the pin span (0 V to 3.3 V)", .{ context, offset });
+        const resolved: f64 = if (gain != null and full_scale != null)
+            return diag.fail(sub.line, "{s}: give either 'gain' or 'full_scale', not both", .{context})
+        else if (gain) |value| value
+        else if (full_scale) |span| blk: {
+            if (!(span > 0) or !std.math.isFinite(span)) return diag.fail(sub.find("full_scale").?.line, "{s}.full_scale: must be positive", .{context});
+            break :blk (3.3 - offset) / span;
+        } else return diag.fail(sub.line, "{s}: missing 'gain' (pin volts per {s}) or 'full_scale'", .{ context, unit });
+        if (resolved == 0 or !std.math.isFinite(resolved)) return diag.fail(sub.line, "{s}.gain: must be non-zero", .{context});
+        try fields.finish();
+        return .{ .unit = try arena.dupe(u8, unit), .gain = resolved, .offset = offset };
+    }
+
+    /// Micro-units of a quantity given in units.
+    fn microUnits(value: f64, line: u32, diag: *Diagnostic) !i64 {
+        if (!std.math.isFinite(value) or @abs(value) > 1e9) return diag.fail(line, "analog: {d} out of range", .{value});
+        return @intFromFloat(@round(value * 1e6));
+    }
+
     fn millivolts(mv: i64, line: u32, diag: *Diagnostic) !i64 {
         if (mv < -10_000 or mv > 10_000) return diag.fail(line, "analog: {d} mV out of range", .{mv});
         return mv * 1000;
     }
 
-    fn analogTable(arena: Allocator, sub: *toml.Table, context: []const u8, diag: *Diagnostic) ![]const analog_mod.Point {
+    fn analogTable(arena: Allocator, sub: *toml.Table, context: []const u8, scaled: bool, diag: *Diagnostic) ![]const analog_mod.Point {
         const entry = sub.get("table").?;
         const rows = switch (entry.value) {
             .array => |array| array.items.items,
@@ -711,12 +815,16 @@ pub const Board = struct {
                 .array => |array| array.items.items,
                 else => return diag.fail(entry.line, "{s}.table: expected [time, mV] pairs", .{context}),
             };
-            if (pair.len != 2 or pair[0] != .string or pair[1] != .integer)
-                return diag.fail(entry.line, "{s}.table: expected [\"time\", mV] pairs", .{context});
+            const numeric = pair.len == 2 and (pair[1] == .integer or (scaled and pair[1] == .float));
+            if (pair.len != 2 or pair[0] != .string or !numeric)
+                return diag.fail(entry.line, "{s}.table: expected [\"time\", {s}] pairs", .{ context, if (scaled) "value" else "mV" });
             point.* = .{
                 .time_ps = timebase.parseDuration(pair[0].string) catch
                     return diag.fail(entry.line, "{s}.table: invalid time '{s}'", .{ context, pair[0].string }),
-                .uv = try millivolts(pair[1].integer, entry.line, diag),
+                .uv = if (!scaled)
+                    try millivolts(pair[1].integer, entry.line, diag)
+                else
+                    try microUnits(if (pair[1] == .integer) @floatFromInt(pair[1].integer) else pair[1].float, entry.line, diag),
             };
             if (i > 0 and point.time_ps < points[i - 1].time_ps) return diag.fail(entry.line, "{s}.table: times must not decrease", .{context});
         }
@@ -1326,6 +1434,66 @@ test "analog stimuli: constant, ramp, table, noise, pin groups" {
     try testing.expectEqual(500_000, inputs.microvolts(0, 3, 0));
     try testing.expectEqual(500_000, inputs.microvolts(2, 0, 500_000_000));
     try testing.expectEqual(analog_mod.idle_uv, inputs.microvolts(1, 5, 0));
+}
+
+test "scaled analog pins: divider, biased current, clamp" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog_scale]
+        \\C0 = { unit = "V", full_scale = 893.0, offset = 0.04 }
+        \\B3 = { unit = "A", gain = 0.0222, offset = 1.78 }
+        \\A0 = { unit = "V", gain = 0.00825 }
+        \\[analog]
+        \\C0 = 400
+        \\B3 = { table = [["0s", 0], ["1ms", 20.5]] }
+        \\A0 = { from = 0, to = 800, period = "10ms" }
+        \\A1 = { mv = 12 }
+    , test_registry, &diag);
+    defer board.destroy();
+    const inputs = board.analog;
+    // 400 V on a divider of 893 V full scale and 40 mV offset.
+    const divided: i64 = @intFromFloat(@round(40_000 + 400.0 * (3.3 - 0.04) / 893.0 * 1e6));
+    try testing.expectEqual(divided, inputs.microvolts(2, 0, 0));
+    // 0 A sits at the mid-point, 20.5 A above it.
+    try testing.expectEqual(1_780_000, inputs.pinMicrovolts("B3", 0));
+    try testing.expectEqual(1_780_000 + 455_100, inputs.pinMicrovolts("B3", 1_000_000_000));
+    // The ramp reaches 400 V at mid-period; the pin never leaves 0 V to 3.3 V.
+    try testing.expectEqual(3_300_000, inputs.pinMicrovolts("A0", 4_999_000_000 + 1_000_000));
+    try testing.expectEqual(1_000_000 * 12, inputs.pinMicrovolts("A1", 0) * 1000);
+}
+
+test "scaled analog pins: lockstep input idles at mid-scale and carries quantity units" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog_scale]
+        \\A2 = { unit = "A", gain = 0.1, offset = 1.7 }
+        \\[lockstep]
+        \\inputs = ["analog.A2"]
+    , test_registry, &diag);
+    defer board.destroy();
+    // No value yet: the pin idles at 1.65 V, that is -0.5 A.
+    try testing.expectEqual(analog_mod.idle_uv, board.analog.pinMicrovolts("A2", 0));
+    const input = board.lockstep.inputs[0].driver.analog;
+    try input.push(0, 3_000_000, 0, 1_000);
+    try testing.expectEqual(2_000_000, board.analog.pinMicrovolts("A2", 10));
+    try testing.expectEqual(-500_000, input.idle);
+}
+
+test "rejected analog scales and stimuli of scaled pins" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n[analog_scale]\n";
+    try expectRejected(head ++ "A0 = { gain = 1 }\n", 3, "analog_scale.A0: missing 'unit' (e.g. \"V\", \"A\")");
+    try expectRejected(head ++ "A0 = { unit = 'W', gain = 1 }\n", 3, "analog_scale.A0.unit: 'W' is not a unit (V or A)");
+    try expectRejected(head ++ "A0 = { unit = 'V' }\n", 3, "analog_scale.A0: missing 'gain' (pin volts per V) or 'full_scale'");
+    try expectRejected(head ++ "A0 = { unit = 'V', gain = 1, full_scale = 2 }\n", 3, "analog_scale.A0: give either 'gain' or 'full_scale', not both");
+    try expectRejected(head ++ "A0 = { unit = 'V', gain = 1, offset = 4 }\n", 3, "analog_scale.A0.offset: 4 V is outside the pin span (0 V to 3.3 V)");
+    try expectRejected(head ++ "A0 = 3\n", 3, "analog_scale.A0: expected a table, got an integer");
+    try expectRejected(head ++ "A2 = { unit = 'V', gain = 1 }\nB6 = { unit = 'V', gain = 1 }\n", 4, "analog_scale.B6: pin A2/B6 already has a scale");
+    const scaled = head ++ "A0 = { unit = 'V', gain = 1 }\n[analog]\n";
+    try expectRejected(scaled ++ "A0 = { mv = 5 }\n", 5, "analog.A0.mv: pin A0/B15/C15 has a scale: give its values in V ('value', 'from', 'to', 'table')");
+    try expectRejected(scaled ++ "A1 = { value = 5 }\n", 5, "analog.A1.value: pin A1/B7 has no [analog_scale]: give millivolts ('mv', 'from_mv', 'to_mv', 'table')");
+    try expectRejected(scaled ++ "A1 = 1.5\n", 5, "analog.A1: expected integer millivolts (pin A1/B7 has no [analog_scale]), got a float");
 }
 
 test "rejected analog stimuli" {

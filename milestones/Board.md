@@ -145,6 +145,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.16 Board-defined analog input scaling]] #M15
 - [x] [[M15.15 Driver read of unmapped OTP on one-bank parts]] #M15
 - [x] [[M15.14 Plant solver at high Vin over L]] #M15
 - [x] [[M15.13 Example plant solver robustness]] #M15

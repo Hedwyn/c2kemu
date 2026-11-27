@@ -28,7 +28,17 @@ const output_base: u32 = 1000;
 const clock_base: u32 = 2000;
 /// The independent variable, never read.
 const time_reference: u32 = 4000;
-const analog_start_volts = "1.65";
+/// Mid-scale of an ADC pin, the value an analog input starts at.
+const analog_start_volts = 1.65;
+
+/// Conditioning of an analog input (`[analog_scale]`): the FMU variable is in
+/// the unit of the quantity.
+const InputScale = struct {
+    pin: []const u8,
+    unit: []const u8,
+    /// Value of the quantity that puts the pin at mid-scale.
+    start: f64,
+};
 
 /// File of one platform.
 const Binary = struct {
@@ -89,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var files: std.ArrayList(File) = .empty;
-    try files.append(arena, .{ .path = "modelDescription.xml", .data = try modelDescription(arena, identifier, bindings, firmware_bytes, board_bytes) });
+    try files.append(arena, .{ .path = "modelDescription.xml", .data = try modelDescription(arena, identifier, bindings, try inputScales(arena, board_bytes), firmware_bytes, board_bytes) });
     for (libraries.items) |library| {
         const emulator = for (emulators.items) |candidate| {
             if (std.mem.eql(u8, candidate.platform, library.platform)) break candidate;
@@ -210,7 +220,43 @@ fn argumentsText(arena: std.mem.Allocator, extra: []const []const u8) ![]const u
     return text.items;
 }
 
-fn modelDescription(arena: std.mem.Allocator, identifier: []const u8, bindings: Bindings, firmware: []const u8, board: []const u8) ![]const u8 {
+/// Scales of the board file's `[analog_scale]` section, by pin name.
+fn inputScales(arena: std.mem.Allocator, board: []const u8) ![]const InputScale {
+    var diag: emu.board.Diagnostic = .{};
+    const root = emu.board.toml.parse(arena, board, &diag) catch |err| {
+        std.debug.print("fmu_pack: board file: {f}\n", .{diag});
+        return err;
+    };
+    const section = root.get("analog_scale") orelse return &.{};
+    const table = switch (section.value) {
+        .table => |table| table,
+        else => return &.{},
+    };
+    var scales: std.ArrayList(InputScale) = .empty;
+    for (table.entries.items) |entry| {
+        const sub = switch (entry.value) {
+            .table => |sub| sub,
+            else => continue,
+        };
+        const scale = emu.board.Board.parseScale(arena, sub, entry.key, &diag) catch |err| {
+            std.debug.print("fmu_pack: board file: {f}\n", .{diag});
+            return err;
+        };
+        try scales.append(arena, .{ .pin = entry.key, .unit = scale.unit, .start = (analog_start_volts - scale.offset) / scale.gain });
+    }
+    return scales.items;
+}
+
+/// Scale of the input `name` (`analog.A2`), null for a pin without one.
+fn scaleOf(scales: []const InputScale, name: []const u8) ?InputScale {
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return null;
+    for (scales) |scale| {
+        if (std.ascii.eqlIgnoreCase(scale.pin, name[dot + 1 ..])) return scale;
+    }
+    return null;
+}
+
+fn modelDescription(arena: std.mem.Allocator, identifier: []const u8, bindings: Bindings, scales: []const InputScale, firmware: []const u8, board: []const u8) ![]const u8 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(firmware);
     hasher.update(board);
@@ -223,6 +269,7 @@ fn modelDescription(arena: std.mem.Allocator, identifier: []const u8, bindings: 
         \\  <CoSimulation modelIdentifier="{[id]s}" needsExecutionTool="false" canBeInstantiatedOnlyOncePerProcess="false" canGetAndSetFMUState="false" canSerializeFMUState="false" canHandleVariableCommunicationStepSize="true" providesIntermediateUpdate="false" mightReturnEarlyFromDoStep="true" canReturnEarlyAfterIntermediateUpdate="false" hasEventMode="true"/>
         \\  <UnitDefinitions>
         \\    <Unit name="V"><BaseUnit kg="1" m="2" s="-3" A="-1"/></Unit>
+        \\    <Unit name="A"><BaseUnit A="1"/></Unit>
         \\    <Unit name="s"><BaseUnit s="1"/></Unit>
         \\  </UnitDefinitions>
         \\  <DefaultExperiment startTime="0"/>
@@ -233,7 +280,9 @@ fn modelDescription(arena: std.mem.Allocator, identifier: []const u8, bindings: 
 
     for (bindings.inputs, 0..) |binding, number| switch (binding.kind) {
         .gpio => try xml.print(arena, "    <Boolean name=\"{s}\" valueReference=\"{d}\" causality=\"input\" start=\"false\" description=\"Pin level\"/>\n", .{ binding.name, number }),
-        .analog => try xml.print(arena, "    <Float64 name=\"{s}\" valueReference=\"{d}\" causality=\"input\" start=\"{s}\" unit=\"V\" description=\"Pin voltage\"/>\n", .{ binding.name, number, analog_start_volts }),
+        .analog => if (scaleOf(scales, binding.name)) |scale| {
+            try xml.print(arena, "    <Float64 name=\"{s}\" valueReference=\"{d}\" causality=\"input\" start=\"{d}\" unit=\"{s}\" description=\"Quantity behind the pin, in {s}\"/>\n", .{ binding.name, number, scale.start, scale.unit, scale.unit });
+        } else try xml.print(arena, "    <Float64 name=\"{s}\" valueReference=\"{d}\" causality=\"input\" start=\"{d}\" unit=\"V\" description=\"Pin voltage\"/>\n", .{ binding.name, number, analog_start_volts }),
     };
     for (bindings.outputs, 0..) |binding, number| switch (binding.kind) {
         .wire => {

@@ -75,6 +75,9 @@ pub const AnalogInput = struct {
     points: std.ArrayList(Point) = .empty,
     /// End of the current grant: no change is queued before it from now on.
     horizon_ps: u64 = 0,
+    /// Value before the first change: mid-scale at the pin, so in micro-units
+    /// of the quantity when the pin has a scale.
+    idle: i64 = analog.idle_uv,
 
     pub const Point = struct {
         stamp_ps: u64,
@@ -116,7 +119,7 @@ pub const AnalogInput = struct {
 
     pub fn microvolts(self: *AnalogInput, now_ps: u64, pin: [*:0]const u8) i64 {
         _ = pin;
-        const index = self.indexAt(now_ps) orelse return analog.idle_uv;
+        const index = self.indexAt(now_ps) orelse return self.idle;
         return valueOf(self.points.items[index], now_ps);
     }
 
