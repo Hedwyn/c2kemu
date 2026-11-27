@@ -4,6 +4,8 @@
 within;
 model BuckPlantSync
   "Three-phase synchronous buck for control_loop: high and low gate inputs, per-phase currents"
+  // Supported range (open-loop PWM, no solver failure): Vin from 12 to 800 V, L from 22 to
+  // 600 uH, any load.
   import Modelica.Electrical.Analog;
 
   parameter Modelica.Units.SI.Voltage Vin = 24 "Input voltage";
@@ -37,26 +39,30 @@ protected
   Analog.Ideal.IdealClosingSwitch low2(Ron = Ron, Goff = 1e-6);
   Analog.Ideal.IdealClosingSwitch low3(Ron = Ron, Goff = 1e-6);
   // Body diodes: the low one carries a positive current in the dead time, the high one a
-  // negative current (the phase then pushes charge back into the input). Maxexp = 30 and
-  // the default R of the diode model are needed: Maxexp (default 15) is where the
-  // exponential becomes a linear continuation, a 1.2 ohm resistance above 0.6 V, and R is
-  // a resistor in parallel with the junction.
-  Analog.Semiconductors.Diode highDiode1(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode highDiode2(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode highDiode3(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode lowDiode1(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode lowDiode2(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode lowDiode3(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Basic.Inductor inductor1(L = L, i(start = 0, fixed = true));
-  Analog.Basic.Inductor inductor2(L = L, i(start = 0, fixed = true));
-  Analog.Basic.Inductor inductor3(L = L, i(start = 0, fixed = true));
+  // negative current (the phase then pushes charge back into the input). Piecewise linear
+  // (knee voltage, on resistance, off conductance): the exponential Semiconductors.Diode has
+  // a slope of millions of siemens in its linear continuation and makes CVODE fail its error
+  // test at the switching instants above a few tens of volts.
+  Analog.Ideal.IdealDiode highDiode1(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode highDiode2(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode highDiode3(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode lowDiode1(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode lowDiode2(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode lowDiode3(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  // CVODE scales its absolute tolerance by `nominal`: with the default 1, the current of a
+  // phase that starts at zero is held to a step far too fine for a stage above a few tens
+  // of volts, and the solver gives up right after a gate edge (`fmi2DoStep` status fatal).
+  // Nominal values: 10 A for the inductor currents, `Vin` for the capacitor voltage.
+  Analog.Basic.Inductor inductor1(L = L, i(start = 0, fixed = true, nominal = 10));
+  Analog.Basic.Inductor inductor2(L = L, i(start = 0, fixed = true, nominal = 10));
+  Analog.Basic.Inductor inductor3(L = L, i(start = 0, fixed = true, nominal = 10));
   Analog.Basic.Resistor dcr1(R = Rdcr);
   Analog.Basic.Resistor dcr2(R = Rdcr);
   Analog.Basic.Resistor dcr3(R = Rdcr);
   Analog.Sensors.CurrentSensor current1;
   Analog.Sensors.CurrentSensor current2;
   Analog.Sensors.CurrentSensor current3;
-  Analog.Basic.Capacitor capacitor(C = C, v(start = 0, fixed = true));
+  Analog.Basic.Capacitor capacitor(C = C, v(start = 0, fixed = true, nominal = Vin));
   Analog.Basic.Resistor load(R = R);
   Analog.Sensors.VoltageSensor voltage;
 equation

@@ -206,11 +206,13 @@ Python master. Driven open loop with the same gate edges (duty 0.33, 120
 degrees apart), the plant gives 7.48 V: the ideal buck gives 8 V and the
 freewheel diode takes 0.76 V for two thirds of the period.
 
-Two parameters of the Modelica diode do not mean what they seem to, and both
-cost the plant voltage in an earlier version: `R` is a resistor in parallel with
-the junction (a few mΩ there short-circuits the switch), and the exponential
-is continued linearly above `Maxexp * Vt` (a 1.2 Ω resistance above 0.6 V with
-the default 15). `BuckPlant.mo` leaves `R` at its default and sets `Maxexp = 30`.
+The freewheel diode is the piecewise linear `IdealDiode` (0.65 V knee, 20 mΩ),
+and the states carry `nominal` values (10 A, `Vin`): the exponential
+`Semiconductors.Diode` and the default `nominal = 1` each make the solver of the
+FMU fail at the first gate edges of a stage above a few tens of volts. The plant
+runs open loop without solver failure for `Vin` from 12 to 800 V and `L` from
+22 to 600 µH; `python3 -m unittest examples/lockstep/test_plant_sweep.py` checks
+it (FMPy and the FMUs of `build.mos` required).
 
 The script is the one to read to plug another FMI master: the sequence is
 `doStep` of the device with early return allowed, handle the event (read the

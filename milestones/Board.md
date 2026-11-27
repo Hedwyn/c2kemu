@@ -96,7 +96,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M15 Firmware bring-up robustness]] #M15
-- [ ] [[M15.13 Example plant solver robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
 - [ ] [[M14 Co-simulation]] #M14
@@ -135,6 +134,8 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.14 Plant solver at high Vin over L]] #M15
+- [x] [[M15.13 Example plant solver robustness]] #M15
 - [x] [[M15.12 F28004x one-bank OTP mapping]] #M15
 - [x] [[M15.11 Synchronous bridge plant example]] #M15
 - [x] [[M15.10 Reference limit and ramp conformance]] #M15

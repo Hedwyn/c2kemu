@@ -16,6 +16,7 @@ output voltage `Vin * D` of a stage that stays in continuous conduction.
 | `examples/control_loop/board_fmu_sync.toml` | board file binding the six gates, `epwm1.SOCA`, and `sample_stops = ["analog.A2"]` |
 | `examples/control_loop/settings_image.py` | EEPROM image with another current setpoint |
 | `examples/lockstep/test_sync_plant.py` | open-loop checks of both plants |
+| `examples/lockstep/test_plant_sweep.py` | open-loop sweep of the input voltage and inductance of both FMUs |
 
 ## Light load
 
@@ -102,3 +103,26 @@ output is still settling and the FMU run exchanges the sense at the ends of
 (each inductor), `senseOffset`, `senseGain`; the diodes are fixed (saturation
 current 1e-8 A, `Vt` 0.04 V, 0.76 V at 1 A). `master_sync.py` has the matching
 options (`--vin --l-uh --c-uf --r-mohm --ron-mohm --dcr-mohm --vf-mv`).
+
+## Supported range
+
+Both Modelica plants (`BuckPlant.mo`, `BuckPlantSync.mo`) run an open-loop PWM
+without solver failure for an input voltage from 12 to 800 V and an inductance
+from 22 to 600 µH, at any load tried (up to 10 A in each phase). The solver of the
+FMU scales its absolute tolerance by the `nominal` attribute of the states: the
+models set 10 A for the inductor currents and `Vin` for the output capacitor.
+Without it a phase that starts at zero current makes `fmi2DoStep` fail (status
+fatal) at the first gate edges of a stage above a few tens of volts.
+
+```
+python3 -m unittest examples/lockstep/test_plant_sweep.py
+```
+
+sweeps this range with FMPy and `build/BuckPlant.fmu`, `build/BuckPlantSync.fmu`
+(about 20 s), preceded by a few 40 ns pulses like the pin muxing of a device
+starting. The output is `Vin * D` within the losses of the stage: the dead-time
+drop and the resistive drops for the synchronous plant, the late high gate (the
+duty is shorter by the dead time) and the diode drop for the diode plant. The
+diode plant goes discontinuous when the ripple exceeds twice the phase current
+(`Vin / L` above 4 A/µs at 10 A) and gives more than `Vin * D`: only the absence
+of failure is checked there.

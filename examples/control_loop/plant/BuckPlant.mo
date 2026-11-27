@@ -4,6 +4,8 @@
 within;
 model BuckPlant
   "Three-phase interleaved buck stage for control_loop: gate inputs, current sense output"
+  // Supported range (open-loop PWM, no solver failure): Vin from 12 to 800 V, L from 22 to
+  // 600 uH, any load.
   import Modelica.Electrical.Analog;
 
   parameter Modelica.Units.SI.Voltage Vin = 24 "Input voltage";
@@ -25,16 +27,19 @@ protected
   Analog.Ideal.IdealClosingSwitch switch1(Ron = 5e-3, Goff = 1e-6);
   Analog.Ideal.IdealClosingSwitch switch2(Ron = 5e-3, Goff = 1e-6);
   Analog.Ideal.IdealClosingSwitch switch3(Ron = 5e-3, Goff = 1e-6);
-  // Diode parameters that are not what they look like: R is a resistor in parallel with
-  // the junction (left at its 1e8 ohm default: a few mohm there short-circuits the
-  // switch), and the exponential is continued linearly beyond v = Maxexp * Vt (default
-  // 15, 0.6 V: a 1.2 ohm diode above that), hence Maxexp = 30.
-  Analog.Semiconductors.Diode diode1(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode diode2(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Semiconductors.Diode diode3(Ids = 1e-8, Vt = 0.04, Maxexp = 30);
-  Analog.Basic.Inductor inductor1(L = L, i(start = 0, fixed = true));
-  Analog.Basic.Inductor inductor2(L = L, i(start = 0, fixed = true));
-  Analog.Basic.Inductor inductor3(L = L, i(start = 0, fixed = true));
+  // Piecewise linear diode (knee voltage, on resistance, off conductance). The exponential
+  // Semiconductors.Diode has a slope of millions of siemens in its linear continuation and
+  // makes CVODE fail its error test at the switching instants above a few tens of volts.
+  Analog.Ideal.IdealDiode diode1(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode diode2(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  Analog.Ideal.IdealDiode diode3(Ron = 20e-3, Goff = 1e-6, Vknee = 0.65);
+  // CVODE scales its absolute tolerance by `nominal`: with the default 1, the current of a
+  // phase that starts at zero is held to a step far too fine for a stage above a few tens
+  // of volts, and the solver gives up right after a gate edge (`fmi2DoStep` status fatal).
+  // Nominal values: 10 A for the inductor currents, `Vin` for the capacitor voltage.
+  Analog.Basic.Inductor inductor1(L = L, i(start = 0, fixed = true, nominal = 10));
+  Analog.Basic.Inductor inductor2(L = L, i(start = 0, fixed = true, nominal = 10));
+  Analog.Basic.Inductor inductor3(L = L, i(start = 0, fixed = true, nominal = 10));
   Analog.Sensors.CurrentSensor current1;
   Analog.Sensors.CurrentSensor current2;
   Analog.Sensors.CurrentSensor current3;
@@ -42,7 +47,7 @@ protected
   Analog.Basic.Resistor leak1(R = 1e4);
   Analog.Basic.Resistor leak2(R = 1e4);
   Analog.Basic.Resistor leak3(R = 1e4);
-  Analog.Basic.Capacitor capacitor(C = C, v(start = 0, fixed = true));
+  Analog.Basic.Capacitor capacitor(C = C, v(start = 0, fixed = true, nominal = Vin));
   Analog.Basic.Resistor load(R = R);
   Analog.Sensors.VoltageSensor voltage;
 equation
