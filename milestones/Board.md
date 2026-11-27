@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] UI follow-ups of [[M16 Debugger and co-simulation UI]]: write-watch streaming of firmware variables (watched page on the slow memory path, one stream record per write, no halt), XY plots, bus decode lanes (I2C, SPI, CAN), DBC decoding in the CAN log, per-line hit counts / cycle heat map in the source view, web build (zgui needs the emsdk sysroot headers, emulator link over WebSocket), time cursor driving reverse execution once it exists (not for FMU runs) #M16 #later
 - [ ] F28004x: older drivers read the ADC offset trims at 0x70594 on every part, outside the 0x400-word OTP of F280041 (unmapped read); check on hardware what the one-bank parts return there and model it #later
 - [ ] control_loop: the current loop (kp 0.02 / A, ki 0.0005 / A per period, tuned for 1.2 ohm and 470 uF) oscillates and trips the overcurrent comparator when the synchronous stage reverses with a small inductance or capacitor (22 to 47 uH at 1 to 3 ohm, 100 uF at 10 ohm; `docs/how-to/synchronous-plant.md`); check whether the sampling at the counter zero or the gains cause it #M11
 - [ ] [[M15.3 Application start state]]: out of scope for now (user responsibility), demo implementation on branch `feat/start-state` #M15
@@ -95,6 +96,16 @@ kanban-plugin: board
 - [ ] VCRC: check on hardware the bit order of the configurable instructions (`VCRCL` / `VCRCH`): modelled after C2000Ware's VCRC library and example (CRCMSGFLIP = 0: least significant bit first), the reverse of SPRUHS1's CRCMSGFLIP description; `VSWAPCRC`, VCRCSIZE reserved bits #later
 ## Todo
 
+- [ ] [[M16 Debugger and co-simulation UI]] #M16
+- [ ] [[M16.1 Watch protocol]] #M16
+- [ ] [[M16.2 Live variable sampling]] #M16
+- [ ] [[M16.3 UI skeleton]] #M16
+- [ ] [[M16.4 Plot panel]] #M16
+- [ ] [[M16.5 Watch panel and view rules]] #M16
+- [ ] [[M16.6 Source view]] #M16
+- [ ] [[M16.7 Debugger panels]] #M16
+- [ ] [[M16.8 Layout persistence and commands]] #M16
+- [ ] [[M16.9 Co-simulation panels]] #M16
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
@@ -134,6 +145,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.15 Driver read of unmapped OTP on one-bank parts]] #M15
 - [x] [[M15.14 Plant solver at high Vin over L]] #M15
 - [x] [[M15.13 Example plant solver robustness]] #M15
 - [x] [[M15.12 F28004x one-bank OTP mapping]] #M15

@@ -22,7 +22,8 @@ pub const f280041: Device = make("F280041", &map_one_bank, 1, 0xF7, 5, null);
 /// `part_no` (SPRS945 device identification table) and PARTIDL.FLASH_SIZE
 /// encoding `flash_size` (6: 256 KB, 5: 128 KB). `legacy_offset_address` is where the
 /// OTP holds the ADC offset trims read by older drivers, null if the OTP of the
-/// part (0x400 words with one bank) does not reach it.
+/// part (0x400 words with one bank) does not reach it; a driver reading there
+/// gets the erased words of the reserved upper half of the TI OTP frame.
 fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16, comptime part_no: u8, comptime flash_size: u8, comptime legacy_offset_address: ?memory.Address) Device {
     return .{
         .name = name,
@@ -141,9 +142,8 @@ const base_routes = [_]pie.Route{
     .{ .source = .{ .dcan1 = 1 }, .group = 9, .channel = 8 },
 };
 
-/// Memory map of the F28004x part with `flash` banks and `otp_words` of TI
-/// OTP and of DCSM user OTP (one block of each per flash bank), sorted by
-/// address.
+/// Memory map of the F28004x part with `flash` banks and `otp_words` of DCSM
+/// user OTP (one block per flash bank), sorted by address.
 ///
 /// RAM blocks follow the device linker command files. Peripheral frames are the
 /// union of the register blocks declared in C2000Ware's
@@ -178,8 +178,11 @@ fn map(comptime otp_words: u23, comptime flash: []const memory.Region) [flash.le
         // Device configuration, system control, DCC, ERAD, DCSM, memory
         // config, flash controller.
         r("PERIPH_5D000", 0x05D000, 0x3000, .peripheral),
-        // TI OTP, holds the device UID and Device_cal.
-        r("TI_OTP", 0x070000, otp_words, .otp),
+        // TI OTP frame, holds the device UID and Device_cal. The frame is two
+        // banks long on every part: the upper bank of a one-bank part is
+        // reserved and reads as erased words, since drivers read the ADC offset
+        // trims there unconditionally (see `make`).
+        r("TI_OTP", 0x070000, 0x800, .otp),
         // DCSM user OTP, zones 1 and 2.
         r("DCSM_OTP", 0x078000, otp_words, .otp),
     } ++ flash[0..flash.len].* ++ .{

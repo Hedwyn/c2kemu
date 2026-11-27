@@ -189,6 +189,18 @@ test "every device layout fits the OTP of its device" {
     }
 }
 
+test "legacy ADC trim read does not fault on any device" {
+    const device_table = @import("device/root.zig").all;
+    for (device_table) |device| {
+        if (device.ti_otp == null) continue;
+        var mem: memory.Memory = try .init(testing.allocator, device.regions);
+        defer mem.deinit(testing.allocator);
+        try program(&mem, device.ti_otp.?, .factory(device.ti_otp.?));
+        var addr: Address = 0x070594;
+        while (addr <= 0x0705A0) : (addr += 1) _ = try mem.read16(addr);
+    }
+}
+
 test "region finds the TI OTP" {
     const regions = [_]memory.Region{
         memory.mapRegion("RAMM0", 0, 0x400, .ram),
