@@ -15,13 +15,15 @@ const Device = device_mod.Device;
 const r = memory.mapRegion;
 const instance = device_mod.instance;
 
-pub const f280049: Device = make("F280049", &map_two_banks, 2, 0xFF, 6);
-pub const f280041: Device = make("F280041", &map_one_bank, 1, 0xF7, 5);
+pub const f280049: Device = make("F280049", &map_two_banks, 2, 0xFF, 6, 0x070594);
+pub const f280041: Device = make("F280041", &map_one_bank, 1, 0xF7, 5, null);
 
 /// Descriptor of the F28004x part with `bank_count` flash banks, PARTIDH.PARTNO
 /// `part_no` (SPRS945 device identification table) and PARTIDL.FLASH_SIZE
-/// encoding `flash_size` (6: 256 KB, 5: 128 KB).
-fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16, comptime part_no: u8, comptime flash_size: u8) Device {
+/// encoding `flash_size` (6: 256 KB, 5: 128 KB). `legacy_offset_address` is where the
+/// OTP holds the ADC offset trims read by older drivers, null if the OTP of the
+/// part (0x400 words with one bank) does not reach it.
+fn make(comptime name: []const u8, comptime regions: []const memory.Region, comptime bank_count: u16, comptime part_no: u8, comptime flash_size: u8, comptime legacy_offset_address: ?memory.Address) Device {
     return .{
         .name = name,
         .regions = regions,
@@ -39,7 +41,7 @@ fn make(comptime name: []const u8, comptime regions: []const memory.Region, comp
             .key_address = 0x070280,
             .key = 0x7700,
             .offset_address = 0x070194,
-            .legacy_offset_address = 0x070594,
+            .legacy_offset_address = legacy_offset_address,
             .inl_address = 0x0701BF,
         },
         // TMU type 0 only, no fast integer division.

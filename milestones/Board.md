@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] F28004x: older drivers read the ADC offset trims at 0x70594 on every part, outside the 0x400-word OTP of F280041 (unmapped read); check on hardware what the one-bank parts return there and model it #later
 - [ ] control_loop: the current loop (kp 0.02 / A, ki 0.0005 / A per period, tuned for 1.2 ohm and 470 uF) oscillates and trips the overcurrent comparator when the synchronous stage reverses with a small inductance or capacitor (22 to 47 uH at 1 to 3 ohm, 100 uF at 10 ohm; `docs/how-to/synchronous-plant.md`); check whether the sampling at the counter zero or the gains cause it #M11
 - [ ] [[M15.3 Application start state]]: out of scope for now (user responsibility), demo implementation on branch `feat/start-state` #M15
 - [ ] CAN on the emulated time base, follow-ups of [[M14.7 Scripted CAN traffic]]: FD data bit rate (`data_bit_rate`) in `[[can]]`, `fault` for CAN participants (`Bus.Fault`: absent, no_ack, tx_error), host bridge (`--can`) following the board bit rate, an example firmware reacting to the mode and setpoint frames visibly (a pin or the PWM, instead of the `dcan_echo` echo), an example CAN node plugin in Zig and C (only unit tests so far), run `examples/lockstep/master.py` against the version 2 protocol (updated, not run) #M14
@@ -95,6 +96,7 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M15 Firmware bring-up robustness]] #M15
+- [ ] [[M15.13 Example plant solver robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
 - [ ] [[M14 Co-simulation]] #M14
@@ -106,7 +108,7 @@ kanban-plugin: board
 - [x] [[M12.7 Windows docs and release]] #M12
 - [ ] [[M12 Windows support]] #M12
 - [ ] [[M11.4.4 Addressing modes and compatibility modes]] #M11
-- [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) and the TI OTP size per bank (0x400 assumed) #M9
+- [ ] F28004x: check against the TRM the reset values modelled without a reference (XTALCR, FBPRDY, FBAC, FRD_INTF_CTRL) #M9
 - [ ] [[M9.8 Production bootloader on F28004x]] #M9
 - [ ] [[M1.6 Hardware validation]] #M1
 - [ ] [[M6.4 Scenario runner]] #M6
@@ -133,6 +135,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M15.12 F28004x one-bank OTP mapping]] #M15
 - [x] [[M15.11 Synchronous bridge plant example]] #M15
 - [x] [[M15.10 Reference limit and ramp conformance]] #M15
 - [x] [[M15.9 Lockstep analog sampling instants]] #M15

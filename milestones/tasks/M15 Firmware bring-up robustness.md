@@ -24,6 +24,8 @@ co-simulation (M14) where wall-clock host buses are refused.
 * [[M15.9 Lockstep analog sampling instants]]: a bound analog input is sampled with the master's value at the conversion instant.
 * [[M15.10 Reference limit and ramp conformance]]: a regulator's current limit and reference ramp act as commanded in a co-simulation.
 * [[M15.11 Synchronous bridge plant example]]: a plant with complementary gates and dead time.
+* [[M15.12 F28004x one-bank OTP mapping]]: images start on F280041.
+* [[M15.13 Example plant solver robustness]]: the example plants run over the parameter range of a user's stage.
 
 Order: M15.1, M15.3 are independent; M15.4 first helps finding the next gap, so it can go first.
 

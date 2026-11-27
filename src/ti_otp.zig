@@ -32,9 +32,9 @@ pub const Layout = struct {
     /// Offset trim of ADCA, one word per module `stride` words apart: the
     /// trim for the internal 3.3 V reference in the upper byte, for the
     /// other references in the lower byte. Older driver releases read the
-    /// same words at `legacy_offset_address`.
+    /// same words at `legacy_offset_address`, on the parts whose OTP reaches it.
     offset_address: Address,
-    legacy_offset_address: Address,
+    legacy_offset_address: ?Address = null,
     /// INL trim of ADCA: four words copied to `INLTRIM2` and `INLTRIM3` (most
     /// significant word first), `stride` words apart for the next module.
     inl_address: Address,
@@ -94,7 +94,7 @@ pub fn program(mem: *memory.Memory, layout: Layout, trims: Trims) memory.Error!v
     for (trims.adc, 0..) |adc, module| {
         const step: Address = @intCast(module * layout.stride);
         try mem.program16(layout.offset_address + step, adc.offset);
-        try mem.program16(layout.legacy_offset_address + step, adc.offset);
+        if (layout.legacy_offset_address) |legacy| try mem.program16(legacy + step, adc.offset);
         const inl = layout.inl_address + step;
         try mem.program16(inl, @truncate(adc.inl2 >> 16));
         try mem.program16(inl + 1, @truncate(adc.inl2));
@@ -173,6 +173,20 @@ test "program: trims land at the driver's addresses, overrides apply" {
     try testing.expectEqual(0x0001, try mem.read16(0x701C0));
     try testing.expectEqual(0xAABB, try mem.read16(0x701BF + 12 + 2));
     try testing.expectEqual(0xCCDD, try mem.read16(0x701BF + 12 + 3));
+}
+
+test "every device layout fits the OTP of its device" {
+    const device_table = @import("device/root.zig").all;
+    for (device_table) |device| {
+        const layout = device.ti_otp orelse continue;
+        var mem: memory.Memory = try .init(testing.allocator, device.regions);
+        defer mem.deinit(testing.allocator);
+        program(&mem, layout, .factory(layout)) catch |err| {
+            std.debug.print("{s}: TI OTP layout faults at 0x{x:0>6} ({t})\n", .{ device.name, mem.fault_address, err });
+            return err;
+        };
+        try testing.expect(region(device.regions).?.contains(device.device_cal));
+    }
 }
 
 test "region finds the TI OTP" {

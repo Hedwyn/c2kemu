@@ -291,7 +291,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     var periph: emu.peripherals.Peripherals = .{};
     try periph.attach(&mem, arena, &device.peripherals);
     periph.clocks.xtal_hz = emu.board.presetByName(device.default_preset).?.xtal_hz;
-    if (device.ti_otp) |layout| try emu.ti_otp.program(&mem, layout, (if (board) |b| b.otp else emu.ti_otp.Overrides{}).apply(.factory(layout)));
+    if (device.ti_otp) |layout| emu.ti_otp.program(&mem, layout, (if (board) |b| b.otp else emu.ti_otp.Overrides{}).apply(.factory(layout))) catch |err|
+        return failure.fail("{s}: TI OTP layout does not fit the device memory map ({t}, access at 0x{x:0>6})", .{ device.name, err, mem.fault_address });
     if (board) |b| {
         periph.clocks.xtal_hz = b.xtal_hz;
         periph.analog_inputs = b.analog;
