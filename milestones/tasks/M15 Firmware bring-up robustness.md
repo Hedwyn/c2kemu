@@ -28,6 +28,7 @@ co-simulation (M14) where wall-clock host buses are refused.
 * [[M15.13 Example plant solver robustness]]: the example plants run over the parameter range of a user's stage.
 * [[M15.15 Driver read of unmapped OTP on one-bank parts]]: images with the legacy ADC trim read run on F280041.
 * [[M15.16 Board-defined analog input scaling]]: analog stimuli in the unit of the quantity, with the divider/sense scaling defined in the board file.
+* [[M15.17 Example plant initial state]]: plants start from a chosen output voltage or behind a stiff source.
 
 Order: M15.1, M15.3 are independent; M15.4 first helps finding the next gap, so it can go first.
 

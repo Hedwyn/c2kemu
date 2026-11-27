@@ -100,9 +100,23 @@ output is still settling and the FMU run exchanges the sense at the ends of
 ## Parameters
 
 `BuckPlantSync.mo`: `Vin`, `L`, `C`, `R` (load), `Ron` (each switch), `Rdcr`
-(each inductor), `senseOffset`, `senseGain`; the diodes are fixed (saturation
+(each inductor), `senseOffset`, `senseGain`, `Vout0` (initial output voltage,
+0 by default), `Vbat` and `Rbat` (a source behind a series resistance on the
+output, for a battery or bus; the default `Rbat` of 1e9 Ω is an open circuit,
+use a small positive value such as 1e-3 Ω for a stiff source; `BuckPlant.mo` has
+the same three); the diodes are fixed (saturation
 current 1e-8 A, `Vt` 0.04 V, 0.76 V at 1 A). `master_sync.py` has the matching
 options (`--vin --l-uh --c-uf --r-mohm --ron-mohm --dcr-mohm --vf-mv`).
+
+## Start-up inrush
+
+The output capacitor starts at `Vout0`, 0 V by default. A stage that regulates
+an output held by other equipment must start from that voltage (`--param
+Vout0=...`, or `Vbat` and `Rbat` for a source that keeps holding it): the first
+pulses into an empty 470 µF output from 800 V rise 20 A in 7 µs and reach 80 A
+per phase, and the outcome of the following seconds depends on rounding-level
+differences between runs. A precharge applied by the master does not hold, since
+the load discharges the capacitor before the firmware starts.
 
 ## Supported range
 

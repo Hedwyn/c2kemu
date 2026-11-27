@@ -14,6 +14,9 @@ model BuckPlant
   parameter Modelica.Units.SI.Resistance R = 1 "Load";
   parameter Modelica.Units.SI.Voltage senseOffset = 1.70 "Sense voltage at zero current";
   parameter Real senseGain(unit = "V/A") = 0.1 "Sense volts per amp of total output current";
+  parameter Modelica.Units.SI.Voltage Vout0 = 0 "Initial output voltage";
+  parameter Modelica.Units.SI.Voltage Vbat = 0 "Voltage of the source behind Rbat on the output";
+  parameter Modelica.Units.SI.Resistance Rbat = 1e9 "Series resistance of that source, 1e9 is an open circuit, must be above 0";
 
   Modelica.Blocks.Interfaces.BooleanInput gate1 "High-side gate of phase 1 (GPIO0)";
   Modelica.Blocks.Interfaces.BooleanInput gate2 "High-side gate of phase 2 (GPIO2)";
@@ -47,10 +50,17 @@ protected
   Analog.Basic.Resistor leak1(R = 1e4);
   Analog.Basic.Resistor leak2(R = 1e4);
   Analog.Basic.Resistor leak3(R = 1e4);
-  Analog.Basic.Capacitor capacitor(C = C, v(start = 0, fixed = true, nominal = Vin));
+  Analog.Basic.Capacitor capacitor(C = C, v(start = Vout0, fixed = true, nominal = Vin));
   Analog.Basic.Resistor load(R = R);
   Analog.Sensors.VoltageSensor voltage;
+  // Battery or bus held by other equipment. Always built in (a conditional component would
+  // fix Rbat at build time); the default Rbat makes it an open circuit.
+  Analog.Sources.ConstantVoltage battery(V = Vbat);
+  Analog.Basic.Resistor batteryResistor(R = Rbat);
 equation
+  connect(battery.p, batteryResistor.p);
+  connect(batteryResistor.n, capacitor.p);
+  connect(battery.n, ground.p);
   connect(supply.p, switch1.p);
   connect(supply.p, switch2.p);
   connect(supply.p, switch3.p);

@@ -127,6 +127,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M15.17 Example plant initial state]] #M15
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
 - [ ] [[M14.5 Plant plugin example and tutorial]] #M14
 - [ ] [[M14.4 FMI co-simulation adapter]] #M14
