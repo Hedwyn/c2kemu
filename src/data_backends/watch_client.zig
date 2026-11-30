@@ -96,6 +96,7 @@ const testing = std.testing;
 const trace = @import("../trace.zig");
 const vcd = @import("vcd.zig");
 const transport = @import("../lockstep/transport.zig");
+const live_watch = @import("../live_watch.zig");
 
 /// Value changes of a VCD dump after its initial values: time, signal id
 /// (single-character codes), level.
@@ -178,6 +179,59 @@ test "led_blink: the stream carries the VCD export's value changes at the same t
         }
     }
     try testing.expectEqual(expected.items.len, received);
+}
+
+test "timer_isr: a variable watch reaches the stream as raw words with the slice's time" {
+    var rig: @import("../test_rig.zig").Rig = undefined;
+    try rig.init(testing.allocator, @embedFile("timer_isr_elf"), .{ .arena = true });
+    defer rig.deinit();
+    rig.wireCpu();
+    rig.startTime();
+    const bus = &rig.bus;
+    try rig.periph.connect(rig.gpa, bus);
+    try rig.cpu.connect(rig.gpa, bus);
+    var sampler: live_watch.Sampler = try .connect(rig.gpa, bus, &rig.mem);
+    var hub: watch.Hub = undefined;
+    try hub.init(rig.gpa, testing.io, bus, false, false);
+    defer hub.deinit();
+    try bus.begin(rig.gpa);
+    try hub.begin();
+
+    const endpoint = try hub.open(.{ .tcp = 0 });
+    const stream = try transport.connect(testing.io, endpoint);
+    defer stream.close(testing.io);
+    var buffer: [4096]u8 = undefined;
+    var stream_reader = stream.reader(testing.io, &buffer);
+    var client: Client = .init(testing.allocator, &stream_reader.interface);
+    defer client.deinit();
+    _ = (try client.next()).hello;
+
+    const millis = rig.symbol("millis");
+    const slot = sampler.add(.{ .address = millis, .words = 2, .mode = .boundary }).?;
+    try testing.expectEqual(1, hub.subscribe(&.{"watch.0"}));
+    hub.flush(0, 0, rig.time.hz);
+
+    const slices = 5;
+    var expected: [slices]struct { value: u64, time_ps: u64 } = undefined;
+    for (&expected) |*slot_expected| {
+        try testing.expectEqual(.none, try rig.cpu.run(rig.cpu.cycles + 2_000_000));
+        sampler.sampleBoundary();
+        slot_expected.* = .{ .value = try rig.mem.read32(millis), .time_ps = rig.time.nowPs() };
+        hub.flush(rig.time.nowPs(), rig.cpu.cycles, rig.time.hz);
+    }
+    try testing.expect(expected[slices - 1].value > expected[0].value);
+
+    var received: usize = 0;
+    while (received < slices) {
+        const samples = (try client.next()).samples;
+        for (0..samples.count) |i| {
+            const sample = samples.at(i);
+            try testing.expectEqual(sampler.signalOf(slot), sample.signal);
+            try testing.expectEqual(expected[received].value, sample.value);
+            try testing.expectEqual(expected[received].time_ps, sample.time_ps);
+            received += 1;
+        }
+    }
 }
 
 test "a client that never reads does not block the run: batches are dropped and counted" {

@@ -39,6 +39,8 @@ pub const Signal = struct {
     /// Value at the start of the run.
     initial: u64 = 0,
     kind: Kind = .wire,
+    /// A `real` signal whose value is a two's complement `i64`.
+    signed: bool = false,
 
     pub const Kind = enum {
         /// Logic level, or bit vector when wider than 1.

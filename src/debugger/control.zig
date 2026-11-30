@@ -106,6 +106,12 @@ pub const Hook = struct {
     call: *const fn (ctx: *anyopaque, control: *Control) void,
 };
 
+/// Called with the address execution reached.
+pub const SampleHook = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, pc: Address) void,
+};
+
 /// Work run on the emulation thread for another thread (see `exclusive`).
 const Job = struct {
     ctx: *anyopaque,
@@ -145,6 +151,10 @@ pub const Control = struct {
     /// Told when the CPU stops (front end `stopped` event), with the mutex
     /// held.
     on_stop: ?Hook = null,
+    /// Called on the emulation thread when execution reaches an address set
+    /// with `setSampleBreakpoint`, before any user breakpoint logic: the CPU
+    /// state is that a log point at the address would see.
+    sampler: ?SampleHook = null,
 
     pub const State = enum {
         running,
@@ -186,6 +196,16 @@ pub const Control = struct {
 
     pub fn clearBreakpoint(self: *Control, pc: Address) void {
         if (self.breakpoints.remove(pc, .user)) self.cpu.mem.invalidateCode(pc);
+    }
+
+    /// Makes `sampler` run each time execution reaches `pc`, without
+    /// stopping. Not seen while single-stepping.
+    pub fn setSampleBreakpoint(self: *Control, pc: Address) !void {
+        if (try self.breakpoints.add(self.gpa, pc, .sample)) self.cpu.mem.invalidateCode(pc);
+    }
+
+    pub fn clearSampleBreakpoint(self: *Control, pc: Address) void {
+        if (self.breakpoints.remove(pc, .sample)) self.cpu.mem.invalidateCode(pc);
     }
 
     pub fn clearBreakpoints(self: *Control) void {
@@ -236,8 +256,15 @@ pub const Control = struct {
     pub fn runSlice(self: *Control, max_cycles: u64) RunError!?Stop {
         if (self.stepper != null and !self.stepper_running) return self.continueStepping(max_cycles, false);
         const cpu = self.cpu;
-        const event = try cpu.run(max_cycles);
-        return self.stopOf(event);
+        while (true) {
+            const event = try cpu.run(max_cycles);
+            const at_breakpoint = event == .debug_halt and cpu.mem.debug_halt == .breakpoint;
+            const stop = try self.stopOf(event);
+            // A breakpoint that did not stop (sample point, log point, hit
+            // count): the slice goes on rather than going through the run
+            // loop's work between slices at each hit.
+            if (stop != null or !at_breakpoint or self.stepper != null or cpu.cycles >= max_cycles) return stop;
+        }
     }
 
     /// Steps under the stepper until it stops, another stop, `max_cycles`
@@ -314,6 +341,7 @@ pub const Control = struct {
             },
             .breakpoint => {
                 const owners = self.breakpoints.entries.get(cpu.pc).?;
+                if (owners.sample) if (self.sampler) |hook| hook.call(hook.ctx, cpu.pc);
                 if (owners.user and self.userBreakpointStops(cpu.pc)) {
                     self.clearTemporary();
                     return .{ .breakpoint = cpu.pc };
@@ -813,6 +841,50 @@ test "breakpoint filter: hits it rejects run on" {
     try testing.expectEqual(Stop{ .breakpoint = 0x8003 }, try runToStop(&b.control, 1_000));
     try testing.expectEqual(3, filter.hits);
     try testing.expectEqual(8, b.cpu.acc);
+}
+
+test "sample breakpoint: the sampler sees what a log point there sees, nothing stops" {
+    var b = try Bench.init(&loop_program);
+    defer b.deinit();
+    const Recorder = struct {
+        accs: std.ArrayList(u32) = .empty,
+        cpu: *Cpu,
+        fn sample(ctx: *anyopaque, pc: Address) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(pc == 0x8003);
+            self.accs.append(testing.allocator, self.cpu.acc) catch unreachable;
+        }
+        fn logPoint(ctx: *anyopaque, _: *Control, _: Address) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.accs.append(testing.allocator, self.cpu.acc) catch unreachable;
+            return false;
+        }
+    };
+    var sampled: Recorder = .{ .cpu = &b.cpu };
+    defer sampled.accs.deinit(testing.allocator);
+    var logged: Recorder = .{ .cpu = &b.cpu };
+    defer logged.accs.deinit(testing.allocator);
+    b.control.sampler = .{ .ctx = &sampled, .call = Recorder.sample };
+    try b.control.setSampleBreakpoint(0x8003);
+    try testing.expectEqual(Stop{ .software_breakpoint = 0x8006 }, try runToStop(&b.control, 1_000));
+    try testing.expect(sampled.accs.items.len > 3);
+
+    // Same run with a log point (a user breakpoint that never stops).
+    b.cpu.pc = 0x8000;
+    b.control.clearSampleBreakpoint(0x8003);
+    try testing.expect(!b.control.breakpoints.contains(0x8003));
+    b.control.breakpoint_filter = .{ .ctx = &logged, .stops = Recorder.logPoint };
+    try b.control.setBreakpoint(0x8003);
+    try testing.expectEqual(Stop{ .software_breakpoint = 0x8006 }, try runToStop(&b.control, 1_000));
+    try testing.expectEqualSlices(u32, logged.accs.items, sampled.accs.items);
+
+    // Both at once: the sampler first, the log point still sees every hit.
+    b.cpu.pc = 0x8000;
+    sampled.accs.clearRetainingCapacity();
+    logged.accs.clearRetainingCapacity();
+    try b.control.setSampleBreakpoint(0x8003);
+    try testing.expectEqual(Stop{ .software_breakpoint = 0x8006 }, try runToStop(&b.control, 1_000));
+    try testing.expectEqualSlices(u32, logged.accs.items, sampled.accs.items);
 }
 
 test "exception: illegal instruction stops in the trap handler, resume returns from it" {

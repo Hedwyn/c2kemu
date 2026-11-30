@@ -55,9 +55,12 @@ pub const Exceptions = std.EnumSet(Exception);
 pub const Breakpoints = struct {
     entries: std.AutoArrayHashMapUnmanaged(Address, Owners) = .empty,
 
-    pub const Owners = packed struct(u2) {
+    pub const Owners = packed struct(u3) {
         user: bool = false,
         temporary: bool = false,
+        /// A live watch samples variables when execution reaches the address
+        /// (`Control.sampler`); never stops the CPU.
+        sample: bool = false,
     };
 
     pub fn deinit(self: *Breakpoints, gpa: std.mem.Allocator) void {
@@ -68,7 +71,7 @@ pub const Breakpoints = struct {
         return self.entries.contains(pc);
     }
 
-    /// Adds `owner` (`.user` or `.temporary`) at `pc`. True when `pc` had no
+    /// Adds `owner` at `pc`. True when `pc` had no
     /// breakpoint before.
     pub fn add(self: *Breakpoints, gpa: std.mem.Allocator, pc: Address, owner: Owner) !bool {
         const slot = try self.entries.getOrPut(gpa, pc);
@@ -76,6 +79,7 @@ pub const Breakpoints = struct {
         switch (owner) {
             .user => slot.value_ptr.user = true,
             .temporary => slot.value_ptr.temporary = true,
+            .sample => slot.value_ptr.sample = true,
         }
         return !slot.found_existing;
     }
@@ -86,13 +90,14 @@ pub const Breakpoints = struct {
         switch (owner) {
             .user => owners.user = false,
             .temporary => owners.temporary = false,
+            .sample => owners.sample = false,
         }
-        if (owners.user or owners.temporary) return false;
+        if (owners.user or owners.temporary or owners.sample) return false;
         _ = self.entries.swapRemove(pc);
         return true;
     }
 
-    pub const Owner = enum { user, temporary };
+    pub const Owner = enum { user, temporary, sample };
 };
 
 /// Kind of a data access.

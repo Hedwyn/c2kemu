@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define C2K_PLUGIN_ABI_VERSION 4u
+#define C2K_PLUGIN_ABI_VERSION 5u
 
 /* Emulated time of a call. */
 typedef struct c2k_time {
@@ -78,6 +78,19 @@ typedef enum c2k_param_status {
     C2K_PARAM_INVALID = 2,
 } c2k_param_status;
 
+/* A named signal of the plugin on the trace bus, for waveform exports and front
+ * ends: a quantity of the model (a current, a temperature) that the device
+ * cannot show. Values are signed integers in the unit the name states
+ * (il1_mA). */
+typedef struct c2k_signal {
+    void *ctx;
+    /* value applies from now on. now is usually that of the callback the
+     * plugin is in; it may be earlier than other events already reported
+     * (consumers order them). Ignored while the run is not recording the
+     * signal. */
+    void (*publish)(void *ctx, c2k_time now, int64_t value);
+} c2k_signal;
+
 /* Emulator services available during create. Parameter getters leave *value
  * unchanged when the parameter is absent. */
 typedef struct c2k_host {
@@ -88,6 +101,10 @@ typedef struct c2k_host {
     c2k_param_status (*param_string)(void *ctx, const char *key, const char **value);
     /* Rejects the parameters with a message; create must then return NULL. */
     void (*reject)(void *ctx, const char *message);
+    /* Declares a signal shown as <plugin name>.<name>. Returns NULL when it
+     * cannot (out of memory). The signal lives as long as the board: valid
+     * beyond create, until destroy. */
+    const c2k_signal *(*register_signal)(void *ctx, const char *name);
 } c2k_host;
 
 typedef enum c2k_i2c_direction {

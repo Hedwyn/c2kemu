@@ -96,6 +96,7 @@ const i2c = @import("../vbus/i2c/bus.zig");
 const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
 const pin_tap = @import("../pin_tap.zig");
+const plugin_signals = @import("../plugin_signals.zig");
 const devid = @import("../devid.zig");
 const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
@@ -186,6 +187,8 @@ pub const Board = struct {
     gpio_inputs: std.ArrayList(gpio_input.Input) = .empty,
     /// Taps on pins and analog outputs; the run connects it to the trace bus.
     taps: pin_tap.Dispatcher = .{},
+    /// Signals published by plugins; the run connects it to the trace bus.
+    signals: plugin_signals.Registry = .{},
     /// What a lockstep master drives and watches (`[lockstep]`).
     lockstep: lockstep.Wiring = .{},
     /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
@@ -1058,6 +1061,7 @@ pub const Board = struct {
             .params = params,
             .cleanups = &self.cleanups,
             .taps = &self.taps,
+            .signals = &self.signals,
         }) catch |err| switch (err) {
             error.InvalidInput, error.OutOfMemory => |e| return e,
             else => return params.diag.fail(line, "{s}: {t}", .{ params.context, err }),

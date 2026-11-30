@@ -107,7 +107,7 @@ pub const Encoder = struct {
         const w = self.writer;
         const signal = self.signals[id];
         if (signal.kind == .real) {
-            try w.print("r{d} ", .{value});
+            if (signal.signed) try w.print("r{d} ", .{@as(i64, @bitCast(value))}) else try w.print("r{d} ", .{value});
         } else if (signal.width == 1) {
             try w.writeByte(if (value & 1 != 0) '1' else '0');
         } else {

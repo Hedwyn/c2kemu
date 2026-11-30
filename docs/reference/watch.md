@@ -22,6 +22,9 @@ Custom DAP requests, sent on the session once a run exists (after `launch` or
 | `c2k/watch/speed` | `factor` (optional): emulated time per wall-clock time, 0 for as fast as possible | `factor`, `adjustable` |
 | `c2k/watch/figures` | | see below |
 
+Variable watches (below) add `c2k/watch/variable` and
+`c2k/watch/removeVariable` to these.
+
 Signals are those of [Traced signals](signals.md); `id` is the number used in
 the stream. Subscriptions take effect before the next run slice, so signals
 subscribed while the run is held at entry see every change from the first
@@ -40,6 +43,40 @@ than real time), `lagPs` (paced runs: how far behind the wall clock),
 (`running`, `stopped`, `exited`, `ended`). Figures are refreshed once per run
 slice.
 
+## Variable watches
+
+Firmware variables are followed while the run goes on, as signals of the
+stream: a plot does not tell them from a pin. The signal list has 32 slots
+`watch.0` to `watch.31`; a watch takes a free one. Variables are read without
+a stopped CPU, so the expression must name fixed storage: a global variable,
+then members (`.name`) and constant indexes (`[3]`) of it (`mc.state`,
+`history[2]`, `settings.kp_e4`). Locals, registers, pointer chains,
+arithmetic, bit fields, structures and arrays as a whole are refused, as is
+anything wider than 4 words.
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/watch/variable` | `expression`; `mode`: `boundary` (default) or `trigger`; `at`: where `trigger` samples, an address, a symbol or `symbol+n`; `subscribe` (default true) | `slot`, `signal` (id in the stream), `address`, `words`, `kind`, `type` |
+| `c2k/watch/removeVariable` | `slot` | |
+
+The value of the signal is the raw words of the variable, word 0 in the low
+16 bits: the front end decodes it from `words` and `kind` (`signed`,
+`unsigned`, `boolean`, `float` (IEEE 754 single or double from the words),
+`pointer`, `enumeration`). Watches can be added and removed while the run goes
+on, and while it is stopped; they are taken between run slices.
+
+Every reading is a sample, changed or not:
+
+* `boundary`: read once at the end of each run slice (and at a stop). No cost
+  on the CPU; the period is the slice length (up to 1 M cycles), so it is
+  coarse and not uniform.
+* `trigger`: read each time execution reaches `at` (the end of a control
+  ISR: one sample per control period). The reading happens before the
+  instruction at `at` executes, with the memory a log point at that address
+  would read. The address is a debugger breakpoint that never stops (the CPU
+  runs the slice on): it costs nothing per instruction elsewhere, and the
+  samples are not taken while the debugger single-steps through `at`.
+
 ## Stream
 
 `open` listens; one client connects at a time (another may connect after the
@@ -57,9 +94,10 @@ follow), `type: u8`, payload; frames of an unknown type are skipped.
 * `end_ps` is the emulated time reached when the batch was cut: a batch without
   records is sent every 50 ms of wall time when nothing changes, to keep the
   time axis moving.
-* `time_ps` is the emulated time of the change in picoseconds, the same as in
-  the VCD export of the run: an event stamped before the previous one is
-  reported at the previous one's time.
+* `time_ps` is the emulated time of the change in picoseconds. Records of a
+  batch are in time order: an event reported late (a plugin signal, stamped
+  before the device events of the slice) is put at its place. A record
+  stamped before the end of the previous batch is reported at that time.
 * Batches are cut at the end of each run slice (1 M cycles at most) and when 900
   records are reached.
 
@@ -76,6 +114,31 @@ a subscription the stream adds one figures update per run slice and nothing per
 instruction. A client that does not read makes the emulator drop batches
 (counted) once the 2 MiB queue and the socket buffers are full; the run is not
 slowed.
+
+Variable watches, measured on the same run (120 ms, 4975 control periods,
+`current_a` read at the end of the ISR, host user cycles of the whole
+emulator with the client draining the stream):
+
+| Watches | Host cycles | Over the run without watches |
+|---|---|---|
+| none (debugger attached) | 262.5 M | |
+| `trigger`, 0 active (request not used) | 262.4 M | 0 % |
+| `trigger`, 1 | 292.0 M | +11 %, 5.9 k cycles per hit |
+| `trigger`, 16 | 298.6 M | +14 %, about 90 more cycles per extra value |
+
+The fixed cost is the breakpoint hit itself (leaving the decoded code, one
+instruction through the slow path, re-entry), shared by all the watches of an
+address. `boundary` watches cost one read per slice.
+
+## Plugin signals
+
+A plugin can publish named integer signals (a plant's inductor current) with
+`register_signal` of its host, see [Plugin API](plugin-api.md). They are
+signals of the list like the device's (`buck_plant.il1_mA`), subscribed with
+`c2k/watch/subscribe`, on the same time axis as the pin edges. They are
+reported after the slice, with the time of the event that caused them. The
+stream sorts them in; the VCD export writes them at the last timestamp when
+they come late.
 
 ## Client
 

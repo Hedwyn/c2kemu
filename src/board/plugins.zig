@@ -24,6 +24,7 @@ const mmio = @import("../mmio.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
 const pin_tap = @import("../pin_tap.zig");
+const plugin_signals = @import("../plugin_signals.zig");
 
 /// Board models of the plugin `descriptors`, after the startup checks: ABI
 /// version, names unique among plugins and `native` models.
@@ -347,6 +348,7 @@ fn create(build: models.Build, role: c2k.Role) !*Instance {
         .param_bool = HostContext.paramBool,
         .param_string = HostContext.paramString,
         .reject = HostContext.reject,
+        .register_signal = HostContext.registerSignal,
     };
     const handle = descriptor.create(&host, role) orelse {
         if (host_context.failed) return error.InvalidInput;
@@ -403,6 +405,20 @@ const HostContext = struct {
         self.failed = true;
     }
 
+    fn registerSignal(ctx: ?*anyopaque, name: [*:0]const u8) callconv(.c) ?*const c2k.Signal {
+        const self = cast(ctx);
+        const arena = self.build.arena;
+        const entry = self.build.signals.add(arena, self.build.model.name, arena.dupe(u8, std.mem.span(name)) catch return null) catch return null;
+        const signal = arena.create(c2k.Signal) catch return null;
+        signal.* = .{ .ctx = entry, .publish = publishSignal };
+        return signal;
+    }
+
+    fn publishSignal(ctx: ?*anyopaque, now: c2k.Time, value: i64) callconv(.c) void {
+        const entry: *const plugin_signals.Entry = @ptrCast(@alignCast(ctx.?));
+        entry.publish(now.cycle, now.ps, value);
+    }
+
     fn invalid(self: *HostContext) c2k.ParamStatus {
         self.failed = true;
         return .invalid;
@@ -429,7 +445,7 @@ test "startup checks" {
     const good: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "good", .create = noCreate, .i2c_tap = &tap_ops };
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
-    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 4");
+    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 5");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
 
@@ -443,6 +459,42 @@ test "startup checks" {
     var buffer: [32]u8 = undefined;
     try testing.expectEqualStrings("i2c tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &good }}));
     try testing.expectEqualStrings("can node, can tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &CanPluginState.descriptor }}));
+}
+
+test "register_signal: a plugin's signal reaches the bus with the time it gives" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var registry: plugin_signals.Registry = .{};
+    var taps: pin_tap.Dispatcher = .{};
+    var cleanups: std.ArrayList(models.Cleanup) = .empty;
+    const model: models.Model = .{ .name = "plant" };
+    var context: HostContext = .{ .build = .{
+        .model = &model,
+        .arena = arena_state.allocator(),
+        .params = undefined,
+        .cleanups = &cleanups,
+        .taps = &taps,
+        .signals = &registry,
+    } };
+    const signal = HostContext.registerSignal(&context, "il1_mA").?;
+
+    var cycles: u64 = 0;
+    var time: @import("../timebase.zig").TimeBase = .init(&cycles, 100_000_000);
+    var bus: @import("../trace.zig").Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    try registry.connect(testing.allocator, &bus);
+    var buffer: [4]@import("../trace.zig").Event = undefined;
+    var ring: @import("../trace.zig").Ring = .init(&buffer);
+    try bus.subscribe(testing.allocator, .{ .ring = &ring, .patterns = &.{"plant.*"} });
+    try bus.begin(testing.allocator);
+    cycles = 1000;
+    signal.publish(signal.ctx, .{ .cycle = 40, .ps = 400_000 }, -3);
+    const events = ring.readable();
+    try testing.expectEqual(1, events.len);
+    try testing.expectEqual(400_000, events[0].time_ps);
+    try testing.expectEqual(40, events[0].cycle);
+    try testing.expectEqual(-3, @as(i64, @bitCast(events[0].value)));
+    try testing.expectEqualStrings("plant", bus.signals.items[events[0].signal].scope);
 }
 
 /// Plugin state of the CAN tests: sends a frame (id + 1) after each frame it

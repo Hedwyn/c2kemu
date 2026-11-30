@@ -23,6 +23,11 @@
 //! in increasing time order. The arithmetic uses `+ - * /` only, so that the C
 //! version (`buck_plant.c`) gives the same bits.
 //!
+//! The plugin also publishes `il1_mA`, `il2_mA`, `il3_mA` and `vout_mV` on the
+//! trace bus (signals `buck_plant.*`), at each gate edge, for the sample stream
+//! of a debugger front end or a waveform export (`--vcd_signals
+//! 'buck_plant.*'`). The C version does not.
+//!
 //! One plant per process, shared by every instance of the plugin: parameters
 //! can be given on any entry of the board file, they all configure the same
 //! plant.
@@ -106,6 +111,9 @@ const Plant = struct {
     trace: std.ArrayList(u8) = .empty,
     trace_path: ?[]u8 = null,
     live: u32 = 0,
+    /// Phase currents and output voltage on the trace bus (`publish`),
+    /// null when the board does not provide them.
+    signals: [phases + 1]?*const c2k.Signal = @splat(null),
 
     fn names(a: []const u8, b: []const u8, c: []const u8) [phases][16]u8 {
         var out: [phases][16]u8 = @splat(@splat(0));
@@ -449,6 +457,20 @@ const Plant = struct {
         try self.emit("r{d} g\nr{d} h\n", .{ round(total(state) * 1e3), round(state.voltage * 1e3) });
     }
 
+    /// Declares the signals `il1_mA`, `il2_mA`, `il3_mA` and `vout_mV`.
+    fn declare(self: *Plant, host: *const c2k.Host) void {
+        const names_list = [_][*:0]const u8{ "il1_mA", "il2_mA", "il3_mA", "vout_mV" };
+        for (&self.signals, names_list) |*slot, name| slot.* = host.register_signal(host.ctx, name);
+    }
+
+    /// Publishes the state after the edge at `now`.
+    fn publish(self: *const Plant, now: c2k.Time) void {
+        if (self.history.items.len == 0) return;
+        const state = self.history.items[self.history.items.len - 1];
+        for (0..phases) |k| if (self.signals[k]) |signal| signal.publish(signal.ctx, now, round(state.current[k] * 1e3));
+        if (self.signals[phases]) |signal| signal.publish(signal.ctx, now, round(state.voltage * 1e3));
+    }
+
     fn finish(self: *Plant) void {
         const path = self.trace_path orelse return;
         std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = self.trace.items }) catch {};
@@ -527,6 +549,9 @@ fn create(host: *const c2k.Host, role: c2k.Role) callconv(.c) ?*anyopaque {
         return null;
     };
     plant.start() catch return null;
+    // Signals belong to the board that declared them: a new board (no
+    // instance left from the previous one) declares its own.
+    if (plant.live == 0) plant.declare(host);
     const instance = allocator.create(Instance) catch return null;
     instance.* = .{ .quantity = if (role == .analog_input) quantity else .sense };
     plant.live += 1;
@@ -552,11 +577,16 @@ fn configureGates(host: *const c2k.Host, list: []const u8) bool {
 fn destroy(instance: *anyopaque) callconv(.c) void {
     allocator.destroy(@as(*Instance, @ptrCast(@alignCast(instance))));
     plant.live -= 1;
-    if (plant.live == 0) plant.finish();
+    if (plant.live == 0) {
+        plant.signals = @splat(null);
+        plant.finish();
+    }
 }
 
 fn onEdge(_: *anyopaque, now: c2k.Time, pin: [*:0]const u8, level: bool) callconv(.c) void {
-    plant.onEdge(now.ps, std.mem.span(pin), level) catch {};
+    const edge_pin = std.mem.span(pin);
+    plant.onEdge(now.ps, edge_pin, level) catch return;
+    if (plant.phaseOf(edge_pin) != null) plant.publish(now);
 }
 
 fn microvolts(instance: *anyopaque, now_ps: u64, _: [*:0]const u8) callconv(.c) i64 {

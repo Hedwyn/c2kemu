@@ -18,6 +18,7 @@ const can = @import("../vbus/can/bus.zig");
 const gpio_input = @import("../gpio_input.zig");
 const analog = @import("../analog.zig");
 const pin_tap = @import("../pin_tap.zig");
+const plugin_signals = @import("../plugin_signals.zig");
 
 /// Parameters of a participant (`params` table of the board file). Every
 /// parameter must be read by the model: the others are reported as unknown.
@@ -43,6 +44,8 @@ pub const Build = struct {
     /// Delivers the changes taps have not seen yet; a model whose answers
     /// depend on what taps observed flushes it before answering.
     taps: *pin_tap.Dispatcher,
+    /// Signals the instance publishes on the trace bus.
+    signals: *plugin_signals.Registry,
 
     /// Runs `func(ctx)` when the board is destroyed, in reverse order of
     /// registration.

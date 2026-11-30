@@ -8,7 +8,7 @@
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: MIT
 
-pub const abi_version: u32 = 4;
+pub const abi_version: u32 = 5;
 
 pub const Time = extern struct {
     /// CPU cycle count.
@@ -38,6 +38,19 @@ pub const ParamStatus = enum(c_int) {
     invalid = 2,
 };
 
+/// A named signal of the plugin on the trace bus, to hand to waveform exports
+/// and front ends: a quantity of the model (a current, a temperature) that
+/// the device cannot show. Values are signed integers in the unit the name
+/// states (`il1_mA`).
+pub const Signal = extern struct {
+    ctx: ?*anyopaque,
+    /// `value` applies from `now` on. `now` is usually that of the callback
+    /// the plugin is in; it may be earlier than other events already
+    /// reported (consumers order them). Ignored while the run is not
+    /// recording the signal.
+    publish: *const fn (ctx: ?*anyopaque, now: Time, value: i64) callconv(.c) void,
+};
+
 /// Emulator services available during `create`. Parameter getters leave
 /// `value` unchanged when the parameter is absent.
 pub const Host = extern struct {
@@ -48,6 +61,10 @@ pub const Host = extern struct {
     param_string: *const fn (ctx: ?*anyopaque, key: [*:0]const u8, value: *[*:0]const u8) callconv(.c) ParamStatus,
     /// Rejects the parameters with a message; `create` must then return null.
     reject: *const fn (ctx: ?*anyopaque, message: [*:0]const u8) callconv(.c) void,
+    /// Declares a signal shown as `<plugin name>.<name>`. Returns null when it
+    /// cannot (out of memory). The signal lives as long as the board: valid
+    /// beyond `create`, until `destroy`.
+    register_signal: *const fn (ctx: ?*anyopaque, name: [*:0]const u8) callconv(.c) ?*const Signal,
 };
 
 pub const I2cDirection = enum(c_int) { write = 0, read = 1 };

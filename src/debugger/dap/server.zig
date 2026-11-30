@@ -43,6 +43,8 @@ const stepping = @import("../stepping.zig");
 const expression = @import("../expression.zig");
 
 const watch_stream = @import("../../data_backends/watch.zig");
+const live_watch = @import("../../live_watch.zig");
+const live_resolve = @import("../live_resolve.zig");
 
 const Control = control_mod.Control;
 const Program = program_mod.Program;
@@ -91,6 +93,8 @@ pub const Server = struct {
     program: ?*const Program = null,
     /// Sample stream of the run (`c2k/watch/*`), set by `attachWatch`.
     hub: ?*watch_stream.Hub = null,
+    /// Variable watches of the run, with `hub`.
+    sampler: ?*live_watch.Sampler = null,
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -297,6 +301,8 @@ pub const Server = struct {
             .@"c2k/watch/unsubscribe" => self.watchSubscribe(request, false),
             .@"c2k/watch/speed" => self.watchSpeed(request),
             .@"c2k/watch/figures" => self.watchFigures(request),
+            .@"c2k/watch/variable" => self.watchVariable(request),
+            .@"c2k/watch/removeVariable" => self.watchRemoveVariable(request),
             .stackTrace => self.stackTrace(request),
             .scopes => self.scopes(request),
             .variables => self.variables(request),
@@ -340,6 +346,8 @@ pub const Server = struct {
         @"c2k/watch/unsubscribe",
         @"c2k/watch/speed",
         @"c2k/watch/figures",
+        @"c2k/watch/variable",
+        @"c2k/watch/removeVariable",
         stackTrace,
         scopes,
         variables,
@@ -1192,10 +1200,128 @@ pub const Server = struct {
     }
 
     /// The run exposes `hub` to `c2k/watch/*` requests until `ended`.
-    pub fn attachWatch(self: *Server, hub: *watch_stream.Hub) void {
+    pub fn attachWatch(self: *Server, hub: *watch_stream.Hub, sampler: *live_watch.Sampler) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.hub = hub;
+        self.sampler = sampler;
+    }
+
+    /// `expression`: a global variable, a member or a constant index of one
+    /// (see `debugger/live_resolve.zig`). `mode`: `boundary` (read between
+    /// run slices, the default) or `trigger`, with `at`: the address, symbol
+    /// or `symbol+n` where execution takes the sample. The watch publishes on
+    /// signal `watch.<slot>`, subscribed for the client unless `subscribe` is
+    /// false. Answers the signal id and how to decode the raw words: `words`
+    /// (word 0 in the low bits) and `kind`.
+    fn watchVariable(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        const sampler = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.sampler orelse return self.fail(request, "no variable sampling in this run");
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { expression: []const u8, mode: []const u8 = "boundary", at: ?[]const u8 = null, subscribe: bool = true };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const mode = std.meta.stringToEnum(live_watch.Mode, arguments.mode) orelse return self.fail(request, "mode: expected boundary or trigger");
+        if (mode == .trigger and arguments.at == null) return self.fail(request, "trigger mode needs `at`");
+        const Job = struct {
+            program: *const Program,
+            sampler: *live_watch.Sampler,
+            arena: std.mem.Allocator,
+            arguments: Arguments,
+            mode: live_watch.Mode,
+            slot: usize = 0,
+            resolved: live_resolve.Resolved = undefined,
+            failure: ?[]const u8 = null,
+
+            fn run(job: *@This(), control: *Control) void {
+                const frame: expression.Frame = .innermost(job.program, control.cpu, job.arena);
+                job.resolved = live_resolve.resolve(&frame, job.arguments.expression) catch |err| {
+                    job.failure = live_resolve.errorText(err);
+                    return;
+                };
+                var trigger_pc: u32 = 0;
+                if (job.mode == .trigger) {
+                    const reference = job.program.resolve(job.arguments.at.?) orelse {
+                        job.failure = "`at`: unknown address or symbol";
+                        return;
+                    };
+                    trigger_pc = reference.addr;
+                    if (trigger_pc >= std.math.maxInt(u22)) {
+                        job.failure = "`at`: not a code address";
+                        return;
+                    }
+                }
+                job.slot = job.sampler.add(.{ .address = job.resolved.address, .words = job.resolved.words, .mode = job.mode, .trigger_pc = @intCast(trigger_pc) }) orelse {
+                    job.failure = "no free watch slot";
+                    return;
+                };
+                if (job.mode == .trigger) control.setSampleBreakpoint(@intCast(trigger_pc)) catch {
+                    _ = job.sampler.remove(job.slot);
+                    job.failure = "out of memory";
+                };
+            }
+        };
+        var job: Job = .{ .program = target.program, .sampler = sampler, .arena = arena, .arguments = arguments, .mode = mode };
+        target.inspect(&job);
+        if (job.failure) |message| return self.fail(request, message);
+        const signal = sampler.signalOf(job.slot);
+        if (arguments.subscribe) {
+            const signal_name = hub.signals[signal];
+            const pattern = std.fmt.allocPrint(arena, "{s}.{s}", .{ signal_name.scope, signal_name.name }) catch return self.fail(request, "out of memory");
+            _ = hub.subscribe(&.{pattern});
+        }
+        self.respond(request, .{
+            .slot = job.slot,
+            .signal = signal,
+            .address = job.resolved.address,
+            .words = job.resolved.words,
+            .kind = @tagName(job.resolved.kind),
+            .type = job.resolved.type_name,
+        });
+    }
+
+    /// `slot`: from the answer of `c2k/watch/variable`.
+    fn watchRemoveVariable(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        const sampler = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.sampler orelse return self.fail(request, "no variable sampling in this run");
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const Arguments = struct { slot: u32 };
+        const arguments = self.argumentsOf(request, Arguments, arena_state.allocator()) orelse return;
+        if (arguments.slot >= live_watch.slot_count) return self.fail(request, "no such slot");
+        const Job = struct {
+            sampler: *live_watch.Sampler,
+            slot: usize,
+            found: bool = false,
+
+            fn run(job: *@This(), control: *Control) void {
+                const watch = job.sampler.remove(job.slot) orelse return;
+                job.found = true;
+                if (watch.mode == .trigger and !job.sampler.triggersAt(watch.trigger_pc)) control.clearSampleBreakpoint(watch.trigger_pc);
+            }
+        };
+        var job: Job = .{ .sampler = sampler, .slot = arguments.slot };
+        target.inspect(&job);
+        if (!job.found) return self.fail(request, "slot not in use");
+        const signal_name = hub.signals[sampler.signalOf(job.slot)];
+        const pattern = std.fmt.allocPrint(arena_state.allocator(), "{s}.{s}", .{ signal_name.scope, signal_name.name }) catch return self.fail(request, "out of memory");
+        _ = hub.unsubscribe(&.{pattern});
+        self.respond(request, .{});
     }
 
     /// `endpoint`: `tcp:<port>` (0 for a free one, the default) or `unix:<path>`.
@@ -1584,6 +1710,7 @@ pub const Server = struct {
         self.control = null;
         self.program = null;
         self.hub = null;
+        self.sampler = null;
         if (self.phase != .closed) self.phase = .ended;
         self.changed.broadcast(self.io);
         // Requests under way finish with the run over (`Control.exit`

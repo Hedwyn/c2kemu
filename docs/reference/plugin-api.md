@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins of every language share one C ABI, version 4:
+Plugins of every language share one C ABI, version 5:
 
 * C and C++: `include/c2k_plugin.h`
 * Zig: module `c2k_plugin` (`include/c2k_plugin.zig`), same types in Zig
@@ -55,6 +55,7 @@ One instance is created per participant of the board file naming the plugin.
 | `param_bool(ctx, key, &value)` | boolean parameter |
 | `param_string(ctx, key, &value)` | string parameter; the string lives as long as the instance |
 | `reject(ctx, message)` | refuses the parameters with a message; `create` must then return `NULL` |
+| `register_signal(ctx, name)` | declares a [signal](#signals) of the plugin; `NULL` when it cannot |
 
 Getters return a `c2k_param_status`:
 
@@ -66,6 +67,22 @@ Getters return a `c2k_param_status`:
 
 Parameters of the board file that `create` did not read are reported as
 unknown keys.
+
+## Signals
+
+A plugin can show quantities of its model that the device does not expose (a
+plant's inductor current, a temperature) next to the device signals, in
+waveform exports and the [sample stream](watch.md). `register_signal`, during
+`create`, declares a signal named `<plugin name>.<name>` and returns a
+`c2k_signal`, which stays valid until `destroy`. `publish(ctx, now, value)`
+reports a signed 64-bit integer, in the unit the name states (`il1_mA`), as
+of `now`: the time of the callback the plugin is in, usually the edge it was
+told of. Reports may come with times earlier than events already reported (a
+plugin hears of device events after the run slice): the sample stream puts
+them in time order, the VCD export writes them at the last timestamp.
+Publishing costs a selection check when nothing records the signal. A plugin
+that is instantiated more than once declares its signals once per board, not
+once per instance.
 
 ## Time
 

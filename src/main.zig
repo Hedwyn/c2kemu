@@ -583,6 +583,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         try link.bus.attachTap(arena, .of(SignalTap, signals));
     }
     if (board) |b| try b.taps.connect(arena, &bus);
+    if (board) |b| try b.signals.connect(arena, &bus);
     var lockstep_session: emu.lockstep.Session = undefined;
     var lockstep_active = false;
     defer if (lockstep_active) lockstep_session.deinit();
@@ -627,13 +628,18 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         try watch_hub.init(std.heap.smp_allocator, io, &bus, paced, paced or lockstep_spec != null);
         watch_active = true;
     }
+    var live_sampler: emu.live_watch.Sampler = undefined;
+    if (session.dap != null) live_sampler = try .connect(arena, &bus, &mem);
     try bus.begin(arena);
     if (watch_active) try watch_hub.begin();
 
     // Debugger: owns the stops of the run.
     var control: emu.debug_control.Control = .init(std.heap.smp_allocator, io, &cpu);
     defer control.deinit();
-    if (session.dap != null) try control.attach();
+    if (session.dap != null) {
+        try control.attach();
+        control.sampler = .{ .ctx = &live_sampler, .call = sampleTrigger };
+    }
     // Debug information of every executable image, for the debugger.
     var program: emu.debug_program.Program = .{};
     defer program.deinit(arena);
@@ -672,6 +678,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .control = if (session.dap != null) &control else null,
         .lockstep = if (lockstep_active) &lockstep_session else null,
         .watch = if (watch_active) &watch_hub else null,
+        .sampler = if (session.dap != null) &live_sampler else null,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
     if (paced) for (bridges.items) |bridge| {
@@ -724,7 +731,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.ended(exit_code);
     };
     if (session.dap) |server| {
-        if (watch_active) server.attachWatch(&watch_hub);
+        if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         server.started(&control, &program);
         session.started = true;
     }
@@ -965,6 +972,13 @@ const FlashApiModel = union(emu.device.FlashApi) {
     f28004x_f021: emu.flash_api_f021.Model,
 };
 
+/// `Control.sampler` of a debugger run: takes the samples of the watches that
+/// trigger at `pc`.
+fn sampleTrigger(ctx: *anyopaque, pc: emu.memory.Address) void {
+    const sampler: *emu.live_watch.Sampler = @ptrCast(@alignCast(ctx));
+    sampler.sampleAt(pc);
+}
+
 /// Run loop: the CPU runs in slices, trace output is written between them.
 const Run = struct {
     cpu: *emu.cpu.Cpu,
@@ -1004,6 +1018,8 @@ const Run = struct {
     lockstep: ?*emu.lockstep.Session = null,
     /// Sample stream of a debugger front end.
     watch: ?*emu.data_backends.watch.Hub = null,
+    /// Variables sampled between slices for the sample stream.
+    sampler: ?*emu.live_watch.Sampler = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -1074,6 +1090,7 @@ const Run = struct {
             for (self.bus_logs) |log| try log.flush();
             for (self.can_logs) |log| try log.flush();
             if (self.taps) |taps| taps.flush();
+            if (self.sampler) |sampler| sampler.sampleBoundary();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;
             // A device asked for the master: handled at the top of the loop.
@@ -1127,6 +1144,7 @@ const Run = struct {
         for (self.bus_logs) |log| try log.flush();
         for (self.can_logs) |log| try log.flush();
         if (self.taps) |taps| taps.flush();
+        if (self.sampler) |sampler| sampler.sampleBoundary();
         try self.flushBackends();
         if (!try control.waitResume(stop)) return false;
         // The wall time spent stopped is not caught up.

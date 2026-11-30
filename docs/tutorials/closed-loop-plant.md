@@ -135,8 +135,11 @@ params = { part = "24LC256" }
   `buck_plant.zig`.
 * `trace` makes the plugin write its own waveform file, `buck_plant.vcd`, at the
   end of the run: the gates, the phase currents, the output voltage and the duty
-  of phase 1, at each edge. A plugin has no other way to put its internal state
-  in a waveform.
+  of phase 1, at each edge.
+* The Zig plugin also puts the phase currents and the output voltage on the
+  emulator's trace bus as `buck_plant.il1_mA`, `il2_mA`, `il3_mA` and
+  `vout_mV`: a debugger front end plots them live with the PWM edges (see the
+  [watch protocol](../reference/watch.md#plugin-signals)).
 
 ## 4. Run
 

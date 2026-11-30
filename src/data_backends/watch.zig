@@ -339,22 +339,47 @@ pub const Hub = struct {
             if (events.len == 0) return;
             for (events) |event| {
                 if (self.record_count == records_per_batch) self.commit(self.last_ps);
-                // Time never goes back, as in the VCD export.
-                self.last_ps = @max(self.last_ps, event.time_ps);
                 const at = samples_header_len + self.record_count * record_len;
                 const record = self.batch.bytes[at..][0..record_len];
                 std.mem.writeInt(u16, record[0..2], event.signal, .little);
                 std.mem.writeInt(u64, record[2..10], event.value, .little);
-                std.mem.writeInt(u64, record[10..18], self.last_ps, .little);
+                std.mem.writeInt(u64, record[10..18], event.time_ps, .little);
                 self.record_count += 1;
             }
             self.ring.release(events.len);
         }
     }
 
+    /// Puts the records of the batch in time order and keeps time from going
+    /// back across batches, as in the VCD export. Plugins report what they
+    /// observed after the slice's device events, with earlier stamps: the
+    /// sort is stable, so events of one time keep their order. Returns the
+    /// time of the last record, or the last one before when empty.
+    fn orderRecords(self: *Hub) u64 {
+        const records = self.batch.bytes[samples_header_len..][0 .. self.record_count * record_len];
+        var i: usize = 1;
+        while (i < self.record_count) : (i += 1) {
+            var held: [record_len]u8 = records[i * record_len ..][0..record_len].*;
+            const held_ps = std.mem.readInt(u64, held[10..18], .little);
+            var j = i;
+            while (j > 0 and std.mem.readInt(u64, records[(j - 1) * record_len ..][10..18], .little) > held_ps) : (j -= 1) {
+                @memcpy(records[j * record_len ..][0..record_len], records[(j - 1) * record_len ..][0..record_len]);
+            }
+            @memcpy(records[j * record_len ..][0..record_len], &held);
+        }
+        var at: usize = 0;
+        while (at < records.len) : (at += record_len) {
+            const ps = @max(self.last_ps, std.mem.readInt(u64, records[at..][10..18], .little));
+            std.mem.writeInt(u64, records[at..][10..18], ps, .little);
+            self.last_ps = ps;
+        }
+        return self.last_ps;
+    }
+
     /// Queues the current batch, dropping it when the client is behind.
-    fn commit(self: *Hub, end_ps: u64) void {
+    fn commit(self: *Hub, end_ps_hint: u64) void {
         const count = self.record_count;
+        const end_ps = @max(end_ps_hint, self.orderRecords());
         const total_len: u32 = samples_header_len + count * record_len;
         const bytes = &self.batch.bytes;
         std.mem.writeInt(u32, bytes[0..4], total_len - 4, .little);
@@ -465,7 +490,7 @@ test "records are cut into batches with sequence numbers and drop counts" {
     try t.expectEqual(1, hub.subscribe(&.{"gpio.GPIO1"}));
     hub.flush(0, 0, 1_000_000);
     try t.expect(bus.isSelected(id));
-    // Out-of-order event: reported at the previous time.
+    // Late event (a plugin's): put in time order within the batch.
     bus.publishAt(id, 1, 0, 100);
     bus.publishAt(id, 0, 0, 90);
     hub.flush(200, 0, 1_000_000);
@@ -473,7 +498,15 @@ test "records are cut into batches with sequence numbers and drop counts" {
     try t.expectEqual(samples_header_len + 2 * record_len, batch.len);
     try t.expectEqual(2, std.mem.readInt(u32, batch.bytes[25..29], .little));
     try t.expectEqual(200, std.mem.readInt(u64, batch.bytes[17..25], .little));
+    try t.expectEqual(90, std.mem.readInt(u64, batch.bytes[samples_header_len + 10 ..][0..8], .little));
+    try t.expectEqual(0, std.mem.readInt(u64, batch.bytes[samples_header_len + 2 ..][0..8], .little));
     try t.expectEqual(100, std.mem.readInt(u64, batch.bytes[samples_header_len + record_len + 10 ..][0..8], .little));
+    // Earlier than the previous batch: reported at its end.
+    hub.queue.releaseShared(1);
+    bus.publishAt(id, 1, 0, 50);
+    hub.flush(250, 0, 1_000_000);
+    const later = hub.queue.readableShared()[0];
+    try t.expectEqual(100, std.mem.readInt(u64, later.bytes[samples_header_len + 10 ..][0..8], .little));
     // Nobody reads: the queue fills, batches are dropped and counted.
     for (0..queue_len + 4) |i| {
         bus.publishAt(id, @intCast(i & 1), 0, 300 + i);

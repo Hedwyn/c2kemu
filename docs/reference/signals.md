@@ -23,6 +23,8 @@ Times are emulated time in picoseconds.
 | `dac.DACA`, `dac.DACB` (`DACC` on the F28P65x) | real | voltage driven by each buffered DAC, in microvolts (0 while `DACOUTEN` is 0) |
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
+| `watch.0` .. `watch.31` | 64 | firmware variables followed live, raw words (see [Watch protocol](watch.md#variable-watches)); not exported to VCD unless selected |
+| `<plugin>.<name>` | real, signed | quantities published by plugins (see [Plugin API](plugin-api.md#signals)) |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |
 | `can.<module>_busy` | 1 | a frame (or its error frame) on the wire of the CAN bus of a module (`MCANA`, `CANA`; buses in use only: a `[[can]]` entry, a CAN participant, `--can` or a bound [lockstep](lockstep.md#can-buses) bus) |
 | `can.<module>_id` | 29 | identifier of the last frame that won arbitration |
