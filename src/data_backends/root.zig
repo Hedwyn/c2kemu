@@ -21,6 +21,8 @@ const trace = @import("../trace.zig");
 const util = @import("../util/root.zig");
 pub const output = @import("output.zig");
 pub const vcd = @import("vcd.zig");
+pub const watch = @import("watch.zig");
+pub const watch_client = @import("watch_client.zig");
 
 pub const Kind = enum { vcd };
 

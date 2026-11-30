@@ -1232,6 +1232,8 @@ pub const Bank = struct {
     /// `outputsTraced`, once the trace selection is known.
     traced: bool = false,
     traced_known: bool = false,
+    /// `Bus.generation` `traced` was computed at.
+    traced_generation: u32 = 0,
     /// Modules whose period pulse a comparator takes, as of the last
     /// `cyclesToObservable`.
     cmpss_wants: u32 = 0,
@@ -1322,7 +1324,7 @@ pub const Bank = struct {
     fn outputsTraced(self: *Bank) bool {
         const bus = self.trace orelse return false;
         if (!bus.started) return true;
-        if (self.traced_known) return self.traced;
+        if (self.traced_known and self.traced_generation == bus.generation) return self.traced;
         var traced = false;
         for (self.pwms[0..self.count]) |pwm| {
             for ([_]trace.SignalId{ pwm.signals.a, pwm.signals.b, pwm.signals.int, pwm.signals.soca, pwm.signals.socb }) |id| {
@@ -1338,6 +1340,7 @@ pub const Bank = struct {
         }
         self.traced = traced;
         self.traced_known = true;
+        self.traced_generation = bus.generation;
         return traced;
     }
 

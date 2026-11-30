@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] Watch stream follow-ups of [[M16.1 Watch protocol]]: attach in FMU runs (`src/fmu` has no DAP path), value of a signal at subscription time mid-run (last value per signal on the bus), `--dap` with `--lockstep`: the Python master fails at the first grants (`analog.A2: time stamp 0 ps is before the current time`, also without the watch stream) #M16
 - [ ] UI follow-ups of [[M16 Debugger and co-simulation UI]]: write-watch streaming of firmware variables (watched page on the slow memory path, one stream record per write, no halt), XY plots, bus decode lanes (I2C, SPI, CAN), DBC decoding in the CAN log, per-line hit counts / cycle heat map in the source view, web build (zgui needs the emsdk sysroot headers, emulator link over WebSocket), time cursor driving reverse execution once it exists (not for FMU runs) #M16 #later
 - [ ] F28004x: older drivers read the ADC offset trims at 0x70594 on every part, outside the 0x400-word OTP of F280041 (unmapped read); check on hardware what the one-bank parts return there and model it #later
 - [ ] control_loop: the current loop (kp 0.02 / A, ki 0.0005 / A per period, tuned for 1.2 ohm and 470 uF) oscillates and trips the overcurrent comparator when the synchronous stage reverses with a small inductance or capacitor (22 to 47 uH at 1 to 3 ohm, 100 uF at 10 ohm; `docs/how-to/synchronous-plant.md`); check whether the sampling at the counter zero or the gains cause it #M11
@@ -97,7 +98,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M16 Debugger and co-simulation UI]] #M16
-- [ ] [[M16.1 Watch protocol]] #M16
 - [ ] [[M16.2 Live variable sampling]] #M16
 - [ ] [[M16.3 UI skeleton]] #M16
 - [ ] [[M16.4 Plot panel]] #M16
@@ -127,6 +127,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M16.1 Watch protocol]]: implemented and checked standalone; lockstep run and FMU attach open (see its Changes) #M16
 - [ ] [[M15.17 Example plant initial state]] #M15
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
 - [ ] [[M14.5 Plant plugin example and tutorial]] #M14

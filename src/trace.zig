@@ -78,6 +78,9 @@ pub const Bus = struct {
     signals: std.ArrayList(Signal) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     started: bool = false,
+    /// Counts `select` calls: devices that cache `isSelected` answers compare
+    /// it to know when to ask again.
+    generation: u32 = 0,
 
     const Entry = struct {
         ring: *Ring,
@@ -108,12 +111,29 @@ pub const Bus = struct {
     }
 
     pub fn subscribe(self: *Bus, gpa: std.mem.Allocator, registration: Registration) !void {
+        _ = try self.subscribeAt(gpa, registration);
+    }
+
+    /// `subscribe`, returning the subscriber's index for `select`.
+    pub fn subscribeAt(self: *Bus, gpa: std.mem.Allocator, registration: Registration) !usize {
         std.debug.assert(!self.started);
         try self.entries.append(gpa, .{
             .ring = registration.ring,
             .drain_handler = registration.drain_handler,
             .patterns = registration.patterns,
         });
+        return self.entries.items.len - 1;
+    }
+
+    /// Replaces what subscriber `index` receives by `ids`, from now on. Only
+    /// called by the thread that publishes, between publications (e.g. between
+    /// run slices). Events already in the ring stay.
+    pub fn select(self: *Bus, index: usize, ids: []const SignalId) void {
+        std.debug.assert(self.started);
+        const selected = &self.entries.items[index].selected;
+        selected.unsetAll();
+        for (ids) |id| selected.set(id);
+        self.generation +%= 1;
     }
 
     /// Closes registration and resolves each subscriber's selection.

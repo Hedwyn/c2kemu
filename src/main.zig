@@ -618,7 +618,17 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         backend_count += 1;
         try bus.subscribe(arena, backends[backend_count - 1].registration());
     }
+    // Sample stream for a debugger front end: the signals it asks for are
+    // selected later, between slices.
+    var watch_hub: emu.data_backends.watch.Hub = undefined;
+    var watch_active = false;
+    defer if (watch_active) watch_hub.deinit();
+    if (session.dap != null) {
+        try watch_hub.init(std.heap.smp_allocator, io, &bus, paced, paced or lockstep_spec != null);
+        watch_active = true;
+    }
     try bus.begin(arena);
+    if (watch_active) try watch_hub.begin();
 
     // Debugger: owns the stops of the run.
     var control: emu.debug_control.Control = .init(std.heap.smp_allocator, io, &cpu);
@@ -661,6 +671,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .paced_slice_ps = paced_slice_ps,
         .control = if (session.dap != null) &control else null,
         .lockstep = if (lockstep_active) &lockstep_session else null,
+        .watch = if (watch_active) &watch_hub else null,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
     if (paced) for (bridges.items) |bridge| {
@@ -713,6 +724,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.ended(exit_code);
     };
     if (session.dap) |server| {
+        if (watch_active) server.attachWatch(&watch_hub);
         server.started(&control, &program);
         session.started = true;
     }
@@ -990,6 +1002,8 @@ const Run = struct {
     control: ?*emu.debug_control.Control = null,
     /// Set in lockstep mode: the master grants the time the CPU runs.
     lockstep: ?*emu.lockstep.Session = null,
+    /// Sample stream of a debugger front end.
+    watch: ?*emu.data_backends.watch.Hub = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -1109,11 +1123,13 @@ const Run = struct {
         if (!try control.waitResume(stop)) return false;
         // The wall time spent stopped is not caught up.
         if (self.pacer) |pacer| pacer.reanchor(self.time.nowPs());
+        if (self.watch) |hub| hub.reanchor();
         return true;
     }
 
     fn flushBackends(self: Run) !void {
         const now_ps = self.time.nowPs();
+        if (self.watch) |hub| hub.flush(now_ps, self.cpu.cycles, self.time.hz);
         for (self.backends, self.export_specs) |backend, spec| backend.flush(now_ps) catch |err| switch (err) {
             error.ReaderGone => {
                 const target = switch (spec.target) {

@@ -42,6 +42,8 @@ const program_mod = @import("../program.zig");
 const stepping = @import("../stepping.zig");
 const expression = @import("../expression.zig");
 
+const watch_stream = @import("../../data_backends/watch.zig");
+
 const Control = control_mod.Control;
 const Program = program_mod.Program;
 const Request = protocol.Request;
@@ -87,6 +89,8 @@ pub const Server = struct {
     control: ?*Control = null,
     /// Debug information of the run, with `control`.
     program: ?*const Program = null,
+    /// Sample stream of the run (`c2k/watch/*`), set by `attachWatch`.
+    hub: ?*watch_stream.Hub = null,
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -287,6 +291,12 @@ pub const Server = struct {
             .writeMemory => self.writeMemory(request),
             .disassemble => self.disassemble(request),
             .@"c2k/controlFlowHistory" => self.controlFlowHistory(request),
+            .@"c2k/watch/open" => self.watchOpen(request),
+            .@"c2k/watch/sources" => self.watchSources(request),
+            .@"c2k/watch/subscribe" => self.watchSubscribe(request, true),
+            .@"c2k/watch/unsubscribe" => self.watchSubscribe(request, false),
+            .@"c2k/watch/speed" => self.watchSpeed(request),
+            .@"c2k/watch/figures" => self.watchFigures(request),
             .stackTrace => self.stackTrace(request),
             .scopes => self.scopes(request),
             .variables => self.variables(request),
@@ -323,6 +333,13 @@ pub const Server = struct {
         disassemble,
         /// Custom request: the control-flow history (`--history`).
         @"c2k/controlFlowHistory",
+        /// Custom requests: the live sample stream (`data_backends/watch.zig`).
+        @"c2k/watch/open",
+        @"c2k/watch/sources",
+        @"c2k/watch/subscribe",
+        @"c2k/watch/unsubscribe",
+        @"c2k/watch/speed",
+        @"c2k/watch/figures",
         stackTrace,
         scopes,
         variables,
@@ -1155,6 +1172,123 @@ pub const Server = struct {
     /// holds `cycle`, `kind` (branch, call, return, interrupt, iret),
     /// `source` and `target` as `0x......` text, and the function names of
     /// both when known.
+    /// Sample stream of the run, held (`users`) until `release`.
+    fn acquireWatch(self: *Server, request: Request) ?*watch_stream.Hub {
+        const hub: ?*watch_stream.Hub = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            switch (self.phase) {
+                .started, .configured => {},
+                else => break :blk null,
+            }
+            const hub = self.hub orelse break :blk null;
+            self.users += 1;
+            break :blk hub;
+        };
+        return hub orelse {
+            self.fail(request, "no sample stream: no run, or none exposed");
+            return null;
+        };
+    }
+
+    /// The run exposes `hub` to `c2k/watch/*` requests until `ended`.
+    pub fn attachWatch(self: *Server, hub: *watch_stream.Hub) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.hub = hub;
+    }
+
+    /// `endpoint`: `tcp:<port>` (0 for a free one, the default) or `unix:<path>`.
+    /// Answers where the client connects the stream.
+    fn watchOpen(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { endpoint: []const u8 = "tcp:0" };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const endpoint = watch_stream.Endpoint.parse(arguments.endpoint) orelse return self.fail(request, "invalid endpoint: expected tcp:<port> or unix:<path>");
+        const bound = hub.open(endpoint) catch |err| {
+            const message = std.fmt.allocPrint(arena, "cannot listen: {t}", .{err}) catch "cannot listen";
+            return self.fail(request, message);
+        };
+        switch (bound) {
+            .tcp => |port| self.respond(request, .{ .kind = "tcp", .port = port, .path = @as(?[]const u8, null) }),
+            .unix => |path| self.respond(request, .{ .kind = "unix", .port = @as(?u16, null), .path = path }),
+        }
+    }
+
+    fn watchSources(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        const Source = struct { id: usize, scope: []const u8, name: []const u8, width: u8, kind: []const u8 };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const sources_list = arena.alloc(Source, hub.signals.len) catch return self.fail(request, "out of memory");
+        for (hub.signals, sources_list, 0..) |signal, *slot, id| {
+            slot.* = .{ .id = id, .scope = signal.scope, .name = signal.name, .width = signal.width, .kind = @tagName(signal.kind) };
+        }
+        self.respond(request, .{ .signals = sources_list, .version = watch_stream.version });
+    }
+
+    /// `patterns`: signal globs as `--vcd_signals` (`gpio.GPIO1*`).
+    fn watchSubscribe(self: *Server, request: Request, add: bool) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { patterns: []const []const u8 = &.{} };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const matched = if (add) hub.subscribe(arguments.patterns) else hub.unsubscribe(arguments.patterns);
+        self.respond(request, .{ .matched = matched });
+    }
+
+    /// `factor`: emulated time per wall-clock time, 0 as fast as possible.
+    fn watchSpeed(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const Arguments = struct { factor: ?f64 = null };
+        const arguments = self.argumentsOf(request, Arguments, arena_state.allocator()) orelse return;
+        if (arguments.factor) |factor| {
+            if (!(factor >= 0)) return self.fail(request, "factor must be 0 (maximum) or positive");
+            hub.setSpeed(factor) catch return self.fail(request, "the run mode sets the speed (real-time or lockstep run)");
+        }
+        self.respond(request, .{ .factor = hub.speedNow(), .adjustable = !hub.speed_fixed });
+    }
+
+    fn watchFigures(self: *Server, request: Request) void {
+        const hub = self.acquireWatch(request) orelse return;
+        defer self.release();
+        const figures = hub.figuresNow();
+        // Control's mutex is taken before the server's (`onStop`): not nested.
+        const control = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.control;
+        };
+        const state: []const u8 = if (control) |c| blk: {
+            c.mutex.lockUncancelable(self.io);
+            defer c.mutex.unlock(self.io);
+            break :blk @tagName(c.state);
+        } else "ended";
+        self.respond(request, .{
+            .emulatedPs = figures.emulated_ps,
+            .cycles = figures.cycles,
+            .sysclkHz = figures.sysclk_hz,
+            .wallRatio = figures.wall_ratio,
+            .lagPs = figures.lag_ps,
+            .droppedSamples = figures.dropped,
+            .subscribed = figures.subscribed,
+            .clientConnected = figures.connected,
+            .state = state,
+        });
+    }
+
     fn controlFlowHistory(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
         defer self.release();
@@ -1449,6 +1583,7 @@ pub const Server = struct {
         }
         self.control = null;
         self.program = null;
+        self.hub = null;
         if (self.phase != .closed) self.phase = .ended;
         self.changed.broadcast(self.io);
         // Requests under way finish with the run over (`Control.exit`
