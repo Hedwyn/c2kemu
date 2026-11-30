@@ -1019,6 +1019,9 @@ const Run = struct {
     fn slices(self: Run, limits: Limits) !emu.probes.StopReason {
         const cpu = self.cpu;
         var fd_warned = false;
+        // The master's first grant comes before anything runs: the debugger's
+        // first resume executes an instruction.
+        if (self.lockstep) |session| if (try self.lockstepGrant(session)) |stop_reason| return stop_reason;
         // A debugger first sets its breakpoints.
         if (self.control) |control| if (!try self.debugStop(control, .entry)) return .interrupted;
         const reason: emu.probes.StopReason = run: while (true) {
@@ -1028,29 +1031,7 @@ const Run = struct {
             if (self.control) |control| if (control.betweenSlices()) |stop| {
                 if (!try self.debugStop(control, stop)) break .interrupted;
             };
-            if (self.lockstep) |session| {
-                // The grant is used up, or a device asks for the master before
-                // a sample is taken (`Memory.run_stop`): report to the master,
-                // get the next grant.
-                while (self.time.nowPs() >= session.grant_end_ps or self.mem.run_stop) {
-                    if (self.mem.run_stop) {
-                        self.mem.run_stop = false;
-                        session.sample_stops += 1;
-                        // Past the sampling instant, the master's value comes too late.
-                        if (self.mem.elapsed > self.mem.run_stop_deadline) session.late_sample_stops += 1;
-                    }
-                    session.exchange(self.time.nowPs()) catch |err| switch (err) {
-                        error.Disconnected => break :run .master_disconnect,
-                        error.GrantTimeout => break :run .grant_timeout,
-                        error.Protocol => return error.LockstepProtocol,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                    self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
-                    // Frames of the master changed what the CAN modules wait for.
-                    if (session.wiring.can.len != 0) self.mem.requestSync();
-                    if (interrupt_requested.load(.monotonic)) break :run .interrupted;
-                }
-            }
+            if (self.lockstep) |session| if (try self.lockstepGrant(session)) |stop_reason| break :run stop_reason;
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
             self.gpio_inputs.apply(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }, self.gpio);
@@ -1109,6 +1090,33 @@ const Run = struct {
         };
         if (self.bus.firstError()) |err| return err;
         return reason;
+    }
+
+    /// Waits for the master's next grant while the current one is used up, or
+    /// a device asks for the master before a sample is taken
+    /// (`Memory.run_stop`): reports to the master, gets the next grant.
+    /// Returns the stop reason when the run ends there.
+    fn lockstepGrant(self: Run, session: *emu.lockstep.Session) !?emu.probes.StopReason {
+        const cpu = self.cpu;
+        while (self.time.nowPs() >= session.grant_end_ps or self.mem.run_stop) {
+            if (self.mem.run_stop) {
+                self.mem.run_stop = false;
+                session.sample_stops += 1;
+                // Past the sampling instant, the master's value comes too late.
+                if (self.mem.elapsed > self.mem.run_stop_deadline) session.late_sample_stops += 1;
+            }
+            session.exchange(self.time.nowPs()) catch |err| switch (err) {
+                error.Disconnected => return .master_disconnect,
+                error.GrantTimeout => return .grant_timeout,
+                error.Protocol => return error.LockstepProtocol,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
+            // Frames of the master changed what the CAN modules wait for.
+            if (session.wiring.can.len != 0) self.mem.requestSync();
+            if (interrupt_requested.load(.monotonic)) return .interrupted;
+        }
+        return null;
     }
 
     /// Waits while the debugger keeps the CPU stopped. False when the
