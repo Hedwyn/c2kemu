@@ -839,7 +839,7 @@ pub const Watches = struct {
     /// Once per frame, whether or not the panels are shown: answers, values of a new stop, sampling requests.
     pub fn pump(self: *Watches, session: *Session, plots: *plot_panel.Panel, snapshot: *const session_mod.Snapshot) void {
         self.answers.clearRetainingCapacity();
-        session.takeAnswers(&self.answers, false);
+        session.takeAnswers(&self.answers, .watch);
         defer for (self.answers.items) |reply| session.freeAnswer(reply);
         var run: u64 = 0;
         {

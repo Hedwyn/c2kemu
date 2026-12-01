@@ -712,7 +712,7 @@ pub const Panel = struct {
     /// Once per frame, whether or not the panel is shown: answers, a new stop, breakpoints to send.
     pub fn pump(self: *Panel, session: *Session, snapshot: *const session_mod.Snapshot) void {
         self.answers.clearRetainingCapacity();
-        session.takeAnswers(&self.answers, true);
+        session.takeAnswers(&self.answers, .source);
         defer for (self.answers.items) |reply| session.freeAnswer(reply);
         var run: u64 = 0;
         {

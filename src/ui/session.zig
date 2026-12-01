@@ -114,6 +114,17 @@ const Pending = struct {
 
 /// Tag bit of the requests of the source view.
 pub const source_tag: u32 = 0x8000_0000;
+/// Tag bit of the requests of the debugger panels (memory grid...).
+pub const debug_tag: u32 = 0x4000_0000;
+
+/// Panels that share the answers of the emulator.
+pub const TagClass = enum { watch, source, debug };
+
+fn tagClass(tag: u32) TagClass {
+    if (tag & source_tag != 0) return .source;
+    if (tag & debug_tag != 0) return .debug;
+    return .watch;
+}
 
 /// Entries of the control-flow history kept by an emulator the UI starts.
 const history_entries = "1024";
@@ -180,15 +191,14 @@ pub const Session = struct {
         self.sendWith(name, arguments, .{ .tag = tag });
     }
 
-    /// Moves the answers received since the last call to `out` (appended). The caller frees each `text` with
-    /// `freeAnswer`. Panels share the answers: the tags of the source view have `source_tag` set, the others do
-    /// not, and `source` tells which of the two is taken.
-    pub fn takeAnswers(self: *Session, out: *std.ArrayList(Answer), source: bool) void {
+    /// Moves the answers of `class` received since the last call to `out` (appended). The caller frees each
+    /// `text` with `freeAnswer`. Panels share the answers: the tag tells which class a request belongs to.
+    pub fn takeAnswers(self: *Session, out: *std.ArrayList(Answer), class: TagClass) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var kept: usize = 0;
         for (self.answers.items) |answer| {
-            if ((answer.tag & source_tag != 0) == source) {
+            if (tagClass(answer.tag) == class) {
                 out.append(self.gpa, answer) catch self.gpa.free(answer.text);
             } else {
                 self.answers.items[kept] = answer;
