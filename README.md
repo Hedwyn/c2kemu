@@ -13,6 +13,8 @@ To run the documentation locally (requires `uvx`):
 
 Debugging from Neovim or VS Code (`--dap`): `docs/how-to/debug.md`.
 
+Native UI (`c2kemu-ui`, run controls and live run figures): `docs/how-to/ui.md`.
+
 ## Status
 
 The emulator loads an executable (or an Intel hex image, along with other
@@ -45,11 +47,12 @@ holds the reset causes. The number of resets is printed after the run.
 ## Requirements
 
 * Zig 0.17.0
+* Native UI only (`zig build ui`): OpenGL and, on Linux, the X11 and Wayland development packages and `wayland-scanner` (list in `docs/how-to/ui.md`)
 
 ## Build and test
 
 ```
-zig build          # produces zig-out/bin/c2kemu
+zig build          # produces zig-out/bin/c2kemu and zig-out/bin/c2kemu-ui
 zig build test
 zig build bench    # throughput on the example images, release build
 ```

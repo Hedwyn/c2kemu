@@ -59,6 +59,45 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
+    // Native UI (separate executable, attaches to a run over the watch protocol).
+    // raylib for window and input, ImGui and ImPlot through zgui, rlImGui as ImGui backend on raylib.
+    {
+        // Both display backends: Wayland natively, X11 as fallback (needs wayland-scanner and the Wayland headers).
+        const raylib_dep = b.dependency("raylib_zig", .{
+            .target = target,
+            .optimize = optimize,
+            .linux_display_backend = .Both,
+        });
+        const zgui_dep = b.dependency("zgui", .{ .target = target, .optimize = optimize, .with_implot = true });
+        const raylib_artifact = raylib_dep.artifact("raylib");
+        // rlImGui is compiled into zgui's imgui module: same ImGui headers and macros.
+        const imgui_mod = zgui_dep.module("imgui");
+        imgui_mod.linkLibrary(raylib_artifact);
+        imgui_mod.addIncludePath(b.path("third_party/rlimgui"));
+        imgui_mod.addCMacro("NO_FONT_AWESOME", "");
+        imgui_mod.addCSourceFile(.{
+            .file = b.path("third_party/rlimgui/rlImGui.cpp"),
+            .flags = &.{"-fno-sanitize=undefined"},
+        });
+        const ui_exe = b.addExecutable(.{
+            .name = "c2kemu-ui",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ui/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "c2kemu", .module = mod },
+                    .{ .name = "raylib", .module = raylib_dep.module("raylib") },
+                    .{ .name = "zgui", .module = zgui_dep.module("root") },
+                },
+            }),
+        });
+        ui_exe.root_module.linkLibrary(zgui_dep.artifact("imgui"));
+        b.installArtifact(ui_exe);
+        const ui_step = b.step("ui", "Build the native UI");
+        ui_step.dependOn(&b.addInstallArtifact(ui_exe, .{}).step);
+    }
+
     // Tests get their own module so that example binaries used as fixtures are not
     // importable from the library module.
     const test_optimize = b.option(
@@ -492,6 +531,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&fmu_pack_tests.step);
     test_step.dependOn(&b.addInstallFile(fmu_options_pack, "fmu/c2k_fmu_options.fmu").step);
     test_step.dependOn(&run_mod_tests.step);
+    const ui_layout_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ui/layout.zig"),
+        .target = target,
+    }) }));
+    test_step.dependOn(&ui_layout_tests.step);
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);
     test_step.dependOn(&run_semantic_tests.step);
