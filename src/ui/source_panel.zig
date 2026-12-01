@@ -18,6 +18,7 @@
 const std = @import("std");
 const json = std.json;
 const zgui = @import("zgui");
+const debug_state = @import("debug_state.zig");
 const lexer = @import("lexer.zig");
 const model = @import("source_model.zig");
 const session_mod = @import("session.zig");
@@ -107,16 +108,6 @@ const File = struct {
     }
 };
 
-const Frame = struct {
-    name: []u8,
-    /// Empty when the frame has no source.
-    path: []u8,
-    line: u32,
-    /// Address of the frame, `0x......`.
-    reference: []u8,
-    address: u32,
-};
-
 const RequestKind = enum { stack, source_text, locations, breakpoints, listing, locate, hover, inline_value, instruction_breakpoints };
 
 const Request = struct {
@@ -183,8 +174,10 @@ pub const Panel = struct {
     next_tag: u32 = 1,
     answers: std.ArrayList(session_mod.Answer) = .empty,
 
-    frames: std.ArrayList(Frame) = .empty,
-    frame_selected: usize = 0,
+    /// Call stack and selected frame, shared with the other panels. Set by `bind`.
+    state: *debug_state.State = undefined,
+    /// `state.generation` last applied.
+    frame_seen: u32 = 0,
     /// Stop the frames belong to, and the one last handled.
     frames_stop: u32 = std.math.maxInt(u32),
     stops_seen: u32 = std.math.maxInt(u32),
@@ -228,6 +221,11 @@ pub const Panel = struct {
     message: [96]u8 = undefined,
     message_len: u8 = 0,
 
+    /// Shares the call stack state; call before the first `pump`.
+    pub fn bind(self: *Panel, state: *debug_state.State) void {
+        self.state = state;
+    }
+
     pub fn init(gpa: std.mem.Allocator, io: std.Io, editor: []const u8) Panel {
         return .{ .gpa = gpa, .io = io, .editor = editor, .listing_arena = .init(gpa) };
     }
@@ -238,8 +236,6 @@ pub const Panel = struct {
             self.gpa.destroy(file);
         }
         self.files.deinit(self.gpa);
-        self.clearFrames();
-        self.frames.deinit(self.gpa);
         self.freeRequests();
         self.requests.deinit(self.gpa);
         self.answers.deinit(self.gpa);
@@ -331,8 +327,8 @@ pub const Panel = struct {
 
     fn currentLine(self: *Panel) ?u32 {
         const file = self.current orelse return null;
-        if (self.frame_selected < self.frames.items.len and self.at_stop) {
-            const frame = self.frames.items[self.frame_selected];
+        if (self.state.selected < self.state.frames.items.len and self.at_stop) {
+            const frame = self.state.frames.items[self.state.selected];
             if (std.mem.eql(u8, frame.path, file.path)) return frame.line;
         }
         return null;
@@ -469,15 +465,6 @@ pub const Panel = struct {
 
     // Frames.
 
-    fn clearFrames(self: *Panel) void {
-        for (self.frames.items) |frame| {
-            self.gpa.free(frame.name);
-            self.gpa.free(frame.path);
-            self.gpa.free(frame.reference);
-        }
-        self.frames.clearRetainingCapacity();
-    }
-
     fn setMessage(self: *Panel, text: []const u8) void {
         const size = @min(text.len, self.message.len);
         @memcpy(self.message[0..size], text[0..size]);
@@ -490,7 +477,7 @@ pub const Panel = struct {
         if (parsed.value != .object) return;
         const list = parsed.value.object.get("stackFrames") orelse return;
         if (list != .array) return;
-        self.clearFrames();
+        self.state.clear();
         for (list.array.items) |item| {
             if (item != .object) continue;
             const object = item.object;
@@ -500,23 +487,23 @@ pub const Panel = struct {
             };
             const reference = watch_model.textOf(object, "instructionPointerReference");
             const line: u32 = if (object.get("line")) |value| (if (value == .integer and value.integer > 0) @intCast(value.integer) else 0) else 0;
-            const frame: Frame = .{
+            const frame: debug_state.Frame = .{
                 .name = self.gpa.dupe(u8, watch_model.textOf(object, "name")) catch continue,
                 .path = self.gpa.dupe(u8, path) catch continue,
                 .line = line,
                 .reference = self.gpa.dupe(u8, reference) catch continue,
                 .address = std.fmt.parseInt(u32, if (std.mem.startsWith(u8, reference, "0x")) reference[2..] else reference, 16) catch 0,
             };
-            self.frames.append(self.gpa, frame) catch continue;
+            self.state.frames.append(self.gpa, frame) catch continue;
         }
-        self.frame_selected = 0;
         self.showFrame(session, 0);
     }
 
     fn showFrame(self: *Panel, session: *Session, index: usize) void {
-        if (index >= self.frames.items.len) return;
-        self.frame_selected = index;
-        const frame = self.frames.items[index];
+        if (index >= self.state.frames.items.len) return;
+        self.state.select(index);
+        self.frame_seen = self.state.generation;
+        const frame = self.state.frames.items[index];
         self.inline_values.clearRetainingCapacity();
         self.hover.stop = std.math.maxInt(u32);
         if (frame.path.len > 0 and self.followTarget()) {
@@ -538,8 +525,8 @@ pub const Panel = struct {
     fn requestInline(self: *Panel, session: *Session) void {
         self.inline_pending = false;
         const file = self.current orelse return;
-        if (!self.at_stop or self.frame_selected >= self.frames.items.len) return;
-        const frame = self.frames.items[self.frame_selected];
+        if (!self.at_stop or self.state.selected >= self.state.frames.items.len) return;
+        const frame = self.state.frames.items[self.state.selected];
         if (!std.mem.eql(u8, frame.path, file.path) or frame.line == 0) return;
         const lexed = file.lexed orelse return;
         if (frame.line > lexed.lineCount()) return;
@@ -548,24 +535,24 @@ pub const Panel = struct {
         const count = model.lineVariables(lexed.lineText(file.text, line), lexed.tokensOf(line), &words);
         self.inline_stop = self.frames_stop;
         for (words[0..count]) |word| {
-            var request: Request = .{ .kind = .inline_value, .stop = self.frames_stop, .frame = @intCast(self.frame_selected) };
+            var request: Request = .{ .kind = .inline_value, .stop = self.frames_stop, .frame = @intCast(self.state.selected) };
             request.word_len = @intCast(@min(word.len, request.word.len));
             @memcpy(request.word[0..request.word_len], word[0..request.word_len]);
             const tag = self.track(request);
-            session.call("evaluate", .{ .expression = word, .frameId = self.frame_selected + 1, .context = "watch" }, tag);
+            session.call("evaluate", .{ .expression = word, .frameId = self.state.selected + 1, .context = "watch" }, tag);
         }
     }
 
     fn requestHover(self: *Panel, session: *Session, word: []const u8) void {
         if (!self.at_stop or word.len >= self.hover.word.len) return;
-        if (self.hover.stop == self.frames_stop and self.hover.frame == self.frame_selected and std.mem.eql(u8, std.mem.sliceTo(&self.hover.word, 0), word)) return;
+        if (self.hover.stop == self.frames_stop and self.hover.frame == self.state.selected and std.mem.eql(u8, std.mem.sliceTo(&self.hover.word, 0), word)) return;
         @memset(&self.hover.word, 0);
         @memcpy(self.hover.word[0..word.len], word);
         self.hover.stop = self.frames_stop;
-        self.hover.frame = @intCast(self.frame_selected);
+        self.hover.frame = @intCast(self.state.selected);
         self.hover.answered = false;
-        const tag = self.track(.{ .kind = .hover, .stop = self.frames_stop, .frame = @intCast(self.frame_selected) });
-        session.call("evaluate", .{ .expression = word, .frameId = self.frame_selected + 1, .context = "hover" }, tag);
+        const tag = self.track(.{ .kind = .hover, .stop = self.frames_stop, .frame = @intCast(self.state.selected) });
+        session.call("evaluate", .{ .expression = word, .frameId = self.state.selected + 1, .context = "hover" }, tag);
     }
 
     // Listing.
@@ -583,10 +570,10 @@ pub const Panel = struct {
         self.listing_dirty = false;
         if (self.mode == .source) return;
         const target = std.mem.sliceTo(&self.listing_target, 0);
-        const reference = if (target.len > 0) target else if (self.frame_selected < self.frames.items.len) self.frames.items[self.frame_selected].reference else return;
+        const reference = if (target.len > 0) target else if (self.state.selected < self.state.frames.items.len) self.state.frames.items[self.state.selected].reference else return;
         if (reference.len == 0) return;
         self.listing_stop = self.frames_stop;
-        const tag = self.track(.{ .kind = .listing, .stop = self.frames_stop, .frame = @intCast(self.frame_selected) });
+        const tag = self.track(.{ .kind = .listing, .stop = self.frames_stop, .frame = @intCast(self.state.selected) });
         session.call("disassemble", .{
             .memoryReference = reference,
             .instructionOffset = -@as(i64, self.listing_before),
@@ -608,7 +595,7 @@ pub const Panel = struct {
         var instruction_lines: u32 = 0;
         var last_path: []const u8 = "";
         var last_line: u32 = 0;
-        const frame_address: ?u32 = if (self.frame_selected < self.frames.items.len) self.frames.items[self.frame_selected].address else null;
+        const frame_address: ?u32 = if (self.state.selected < self.state.frames.items.len) self.state.frames.items[self.state.selected].address else null;
         self.scroll_row = null;
         for (list.array.items) |item| {
             if (item != .object) continue;
@@ -664,7 +651,7 @@ pub const Panel = struct {
         if (run != self.run_seen) {
             // A new run knows nothing of the breakpoints and lines of the previous one.
             self.run_seen = run;
-            self.clearFrames();
+            self.state.clear();
             self.at_stop = false;
             self.stops_seen = std.math.maxInt(u32);
             for (self.files.items) |file| {
@@ -682,6 +669,8 @@ pub const Panel = struct {
         }
         if (snapshot.state == .running) self.at_stop = false;
         for (self.answers.items) |reply| self.handle(session, reply);
+        // Frame picked in another panel.
+        if (self.state.generation != self.frame_seen) self.showFrame(session, self.state.selected);
 
         if (snapshot.state == .held and snapshot.stops != self.stops_seen) {
             self.stops_seen = snapshot.stops;
@@ -774,7 +763,7 @@ pub const Panel = struct {
                 if (reply.ok) self.fillValue(reply.text, &self.hover.result, &self.hover.result_len, &self.hover.kind, &self.hover.kind_len);
             },
             .inline_value => {
-                if (!reply.ok or request.stop != self.frames_stop or request.frame != self.frame_selected) return;
+                if (!reply.ok or request.stop != self.frames_stop or request.frame != self.state.selected) return;
                 var value: InlineValue = undefined;
                 var unused: [48]u8 = undefined;
                 var unused_len: u8 = 0;
@@ -887,16 +876,16 @@ pub const Panel = struct {
         _ = zgui.checkbox("Follow", .{ .v = &self.follow });
         if (zgui.isItemHovered(.{})) tip("Show the stop location at each stop", .{});
         zgui.sameLine(.{});
-        if (self.frames.items.len > 0) {
+        if (self.state.frames.items.len > 0) {
             zgui.setNextItemWidth(150);
-            const selected = self.frames.items[@min(self.frame_selected, self.frames.items.len - 1)];
+            const selected = self.state.frames.items[@min(self.state.selected, self.state.frames.items.len - 1)];
             var preview: [96:0]u8 = undefined;
-            const preview_text = std.fmt.bufPrintSentinel(&preview, "#{d} {s}", .{ self.frame_selected, selected.name }, 0) catch "";
+            const preview_text = std.fmt.bufPrintSentinel(&preview, "#{d} {s}", .{ self.state.selected, selected.name }, 0) catch "";
             if (zgui.beginCombo("##frame", .{ .preview_value = preview_text })) {
-                for (self.frames.items, 0..) |frame, index| {
+                for (self.state.frames.items, 0..) |frame, index| {
                     var label: [160:0]u8 = undefined;
                     const text = std.fmt.bufPrintSentinel(&label, "#{d} {s}##frame{d}", .{ index, frame.name, index }, 0) catch continue;
-                    if (zgui.selectable(text, .{ .selected = index == self.frame_selected })) self.showFrame(session, index);
+                    if (zgui.selectable(text, .{ .selected = index == self.state.selected })) self.showFrame(session, index);
                 }
                 zgui.endCombo();
             }
@@ -1113,9 +1102,9 @@ pub const Panel = struct {
                 var is_stop_line = false;
                 var is_caller = false;
                 if (self.at_stop) {
-                    for (self.frames.items, 0..) |frame, index| {
+                    for (self.state.frames.items, 0..) |frame, index| {
                         if (frame.line != line_number or !std.mem.eql(u8, frame.path, file.path)) continue;
-                        if (index == self.frame_selected) is_stop_line = true else is_caller = true;
+                        if (index == self.state.selected) is_stop_line = true else is_caller = true;
                     }
                 }
                 if (is_stop_line) list.addRectFilled(.{ .pmin = pos, .pmax = .{ pos[0] + content_width, pos[1] + geom.line_height }, .col = palette_colors.current_line });
@@ -1134,7 +1123,7 @@ pub const Panel = struct {
                     list.addCircleFilled(.{ .p = .{ pos[0] + 10, center_y }, .r = 4, .col = fadeColor(palette_colors.breakpoint, 0.35) });
                 }
                 if (is_stop_line) {
-                    const reason_color = if (self.stop_reason == .data_breakpoint and self.frame_selected == 0) palette_colors.fault else palette_colors.accent;
+                    const reason_color = if (self.stop_reason == .data_breakpoint and self.state.selected == 0) palette_colors.fault else palette_colors.accent;
                     drawArrow(list, .{ pos[0] + 10, center_y }, reason_color, false);
                 } else if (is_caller) drawArrow(list, .{ pos[0] + 10, center_y }, palette_colors.dim, true);
 
@@ -1145,7 +1134,7 @@ pub const Panel = struct {
                 // Inline values and the watchpoint note, after the stop line.
                 if (is_stop_line) {
                     var column = end_column + 3;
-                    if (self.stop_reason == .data_breakpoint and self.frame_selected == 0) {
+                    if (self.stop_reason == .data_breakpoint and self.state.selected == 0) {
                         column = drawSpan(list, .{ text_x, pos[1] + 1 }, geom, column, "watchpoint hit", palette_colors.fault, clip_right) + 2;
                     }
                     for (self.inline_values.items) |value| {
@@ -1233,7 +1222,7 @@ pub const Panel = struct {
         const right_clicked = zgui.isMouseClicked(.right);
         const window_pos = zgui.getWindowPos();
         const clip_right = window_pos[0] + zgui.getWindowWidth() + 4;
-        const frame_address: ?u32 = if (self.at_stop and self.frame_selected < self.frames.items.len) self.frames.items[self.frame_selected].address else null;
+        const frame_address: ?u32 = if (self.at_stop and self.state.selected < self.state.frames.items.len) self.state.frames.items[self.state.selected].address else null;
         const content_width = geom.gutter + 70 * geom.advance;
 
         var clipper = zgui.ListClipper.init();

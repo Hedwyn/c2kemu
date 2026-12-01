@@ -20,6 +20,8 @@ const plot_panel = @import("plot_panel.zig");
 const signal_browser = @import("signal_browser.zig");
 const watch_panel = @import("watch_panel.zig");
 const source_panel = @import("source_panel.zig");
+const call_stack_panel = @import("call_stack_panel.zig");
+const debug_state = @import("debug_state.zig");
 const synthetic = @import("synthetic.zig");
 const cycles = @import("cycles.zig");
 
@@ -46,6 +48,7 @@ const Panel = enum(u8) {
     signals,
     locals,
     registers,
+    stack,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -56,6 +59,7 @@ const Panel = enum(u8) {
             .signals => "Signals",
             .locals => "Locals",
             .registers => "Registers",
+            .stack => "Call stack",
         };
     }
 };
@@ -102,6 +106,7 @@ const App = struct {
     browser: signal_browser.Browser,
     watches: watch_panel.Watches,
     source: source_panel.Panel,
+    debug: debug_state.State,
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -304,6 +309,7 @@ fn drawPanel(app: *App, panel: Panel) void {
         .watch => app.watches.draw(.user, &app.session, &app.plots, snap),
         .locals => app.watches.draw(.locals, &app.session, &app.plots, snap),
         .registers => app.watches.draw(.registers, &app.session, &app.plots, snap),
+        .stack => call_stack_panel.draw(&app.debug, snap),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -618,6 +624,7 @@ pub fn main(init: std.process.Init) !void {
         .plots = .init(gpa),
         .browser = .init(gpa),
         .watches = .init(gpa),
+        .debug = .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, .{
             .source = @intFromEnum(Panel.source),
@@ -627,11 +634,15 @@ pub fn main(init: std.process.Init) !void {
             .signals = @intFromEnum(Panel.signals),
             .locals = @intFromEnum(Panel.locals),
             .registers = @intFromEnum(Panel.registers),
+            .stack = @intFromEnum(Panel.stack),
         }),
     };
     defer app.tree.deinit(gpa);
     defer app.plots.deinit();
     defer app.browser.deinit();
+    defer app.debug.deinit();
+    app.source.bind(&app.debug);
+    app.watches.bind(&app.debug);
     defer app.watches.deinit();
     defer app.source.deinit();
     for (options.watches[0..options.watch_count]) |text| _ = app.watches.user().add(text);

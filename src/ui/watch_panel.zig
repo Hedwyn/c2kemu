@@ -16,6 +16,7 @@
 const std = @import("std");
 const json = std.json;
 const zgui = @import("zgui");
+const debug_state = @import("debug_state.zig");
 const plot_panel = @import("plot_panel.zig");
 const session_mod = @import("session.zig");
 const view_rule = @import("view_rule.zig");
@@ -126,6 +127,10 @@ pub const List = struct {
     edit_focus: bool = false,
     /// Something changed the debuggee: every watch is read again.
     all_dirty: bool = false,
+    /// Selected call stack frame, shared with the other panels. Null: innermost frame.
+    state: ?*const debug_state.State = null,
+    /// `state.generation` last read.
+    frame_seen: u32 = 0,
     spark: [spark_points]f32 = undefined,
     /// Time window of the sparklines (the span of the plot panel).
     spark_span_ps: f64 = 10e9,
@@ -251,9 +256,9 @@ pub const List = struct {
         watch.dirty = false;
         if (watch.figure() or watch.expression.len == 0 or watch.signal != null or watch.rule.live()) return;
         if (self.kind == .user) {
-            session.call("evaluate", .{ .expression = watch.expression, .frameId = 1, .context = "watch" }, self.tagFor(.evaluate, watch.id, stop, &.{}));
+            session.call("evaluate", .{ .expression = watch.expression, .frameId = self.frameId(), .context = "watch" }, self.tagFor(.evaluate, watch.id, stop, &.{}));
         } else {
-            session.call("scopes", .{ .frameId = 1 }, self.tagFor(.scopes, watch.id, stop, &.{}));
+            session.call("scopes", .{ .frameId = self.frameId() }, self.tagFor(.scopes, watch.id, stop, &.{}));
         }
     }
 
@@ -266,12 +271,16 @@ pub const List = struct {
     fn edit(self: *List, session: *Session, watch: *const Watch, node: *const Node, text: []const u8, stop: u32) void {
         const tag = self.tagFor(.set, watch.id, stop, &.{});
         if (node.eval_name.len != 0) {
-            session.call("setExpression", .{ .expression = node.eval_name, .value = text, .frameId = 1 }, tag);
+            session.call("setExpression", .{ .expression = node.eval_name, .value = text, .frameId = self.frameId() }, tag);
         } else if (node.parent_reference != 0) {
             session.call("setVariable", .{ .variablesReference = node.parent_reference, .name = node.name, .value = text }, tag);
         } else if (watch.expression.len != 0) {
-            session.call("setExpression", .{ .expression = watch.expression, .value = text, .frameId = 1 }, tag);
+            session.call("setExpression", .{ .expression = watch.expression, .value = text, .frameId = self.frameId() }, tag);
         }
+    }
+
+    fn frameId(self: *const List) u32 {
+        return if (self.state) |state| state.frameId() else 1;
     }
 
     /// Per frame: resolves sources, reads values at a new stop, and applies the answers of `answers`.
@@ -296,7 +305,12 @@ pub const List = struct {
         if (!connected) return;
         if (self.kind == .user) for (self.watches.items) |*watch| self.resolve(session, plots, watch, run);
         if (snapshot.state != .held) return;
-        const new_stop = self.read_stop != snapshot.stops or self.all_dirty;
+        var frame_changed = false;
+        if (self.state) |state| {
+            frame_changed = state.generation != self.frame_seen;
+            self.frame_seen = state.generation;
+        }
+        const new_stop = self.read_stop != snapshot.stops or self.all_dirty or frame_changed;
         self.all_dirty = false;
         self.read_stop = snapshot.stops;
         for (self.watches.items) |*watch| {
@@ -808,6 +822,14 @@ pub const Watches = struct {
         for (&self.lists) |*list| list.deinit();
         self.answers.deinit(self.gpa);
         self.dropped.deinit(self.gpa);
+    }
+
+    /// Follows the frame selected in `state`.
+    pub fn bind(self: *Watches, state: *const debug_state.State) void {
+        for (&self.lists) |*list| {
+            list.state = state;
+            list.frame_seen = state.generation;
+        }
     }
 
     pub fn user(self: *Watches) *List {

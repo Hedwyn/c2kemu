@@ -558,7 +558,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&fmu_pack_tests.step);
     test_step.dependOn(&b.addInstallFile(fmu_options_pack, "fmu/c2k_fmu_options.fmu").step);
     test_step.dependOn(&run_mod_tests.step);
-    for ([_][]const u8{ "src/ui/layout.zig", "src/ui/history.zig", "src/ui/watch_data.zig", "src/ui/units.zig", "src/ui/view_rule.zig", "src/ui/watch_model.zig", "src/ui/synthetic.zig", "src/ui/lexer.zig", "src/ui/source_model.zig" }) |ui_test_file| {
+    for ([_][]const u8{ "src/ui/layout.zig", "src/ui/history.zig", "src/ui/watch_data.zig", "src/ui/units.zig", "src/ui/view_rule.zig", "src/ui/watch_model.zig", "src/ui/synthetic.zig", "src/ui/lexer.zig", "src/ui/source_model.zig", "src/ui/debug_state.zig" }) |ui_test_file| {
         const ui_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(ui_test_file),
             .target = target,
