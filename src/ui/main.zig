@@ -18,6 +18,7 @@ const session_mod = @import("session.zig");
 const theme = @import("theme.zig");
 const plot_panel = @import("plot_panel.zig");
 const signal_browser = @import("signal_browser.zig");
+const watch_panel = @import("watch_panel.zig");
 const synthetic = @import("synthetic.zig");
 const cycles = @import("cycles.zig");
 
@@ -42,6 +43,8 @@ const Panel = enum(u8) {
     plot,
     watch,
     signals,
+    locals,
+    registers,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -50,6 +53,8 @@ const Panel = enum(u8) {
             .plot => "Plot",
             .watch => "Watch",
             .signals => "Signals",
+            .locals => "Locals",
+            .registers => "Registers",
         };
     }
 };
@@ -94,6 +99,7 @@ const App = struct {
     frame_count: u32 = 0,
     plots: plot_panel.Panel,
     browser: signal_browser.Browser,
+    watches: watch_panel.Watches,
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -293,8 +299,10 @@ fn drawPanel(app: *App, panel: Panel) void {
             }
         },
         .plot => app.plots.draw(&app.session, snap),
-        .watch => zgui.textUnformatted("Watch panel: not implemented yet."),
-        .signals => app.browser.draw(&app.session, &app.plots),
+        .watch => app.watches.draw(.user, &app.session, &app.plots, snap),
+        .locals => app.watches.draw(.locals, &app.session, &app.plots, snap),
+        .registers => app.watches.draw(.registers, &app.session, &app.plots, snap),
+        .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
 
@@ -380,6 +388,7 @@ fn frame(app: *App) void {
     app.frame_count +|= 1;
     const display = zgui.io.getDisplaySize();
     app.snapshot = app.session.snapshot();
+    app.watches.pump(&app.session, &app.plots, &app.snapshot);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -402,7 +411,7 @@ fn applyStartupPlots(app: *App, options: Options, plotted: *[max_plot_options]bo
     if (!app.session.active() or app.snapshot.signal_count == 0) return;
     if (!variables_requested.*) {
         variables_requested.* = true;
-        for (options.variables[0..options.variable_count]) |expression| app.session.watchVariable(expression);
+        for (options.variables[0..options.variable_count]) |expression| app.session.watchVariable(expression, 0);
     }
     for (options.plots[0..options.plot_count], 0..) |label, i| {
         if (plotted[i]) continue;
@@ -497,6 +506,9 @@ const Options = struct {
     /// Variables to watch at the start.
     variables: [max_plot_options][]const u8 = undefined,
     variable_count: usize = 0,
+    /// Watches (expression and view rule) added at the start.
+    watches: [max_plot_options][]const u8 = undefined,
+    watch_count: usize = 0,
     /// Measurement: plots synthetic sources of this many samples each, prints frame times and exits.
     synthetic: ?usize = null,
     /// Development aid: panel (`signals`, `watch`...) shown at start.
@@ -530,6 +542,10 @@ fn parseOptions(args: []const [:0]const u8) !Options {
             i += 1;
             options.variables[options.variable_count] = args[i];
             options.variable_count += 1;
+        } else if (std.mem.eql(u8, arg, "--watch") and i + 1 < args.len and options.watch_count < max_plot_options) {
+            i += 1;
+            options.watches[options.watch_count] = args[i];
+            options.watch_count += 1;
         } else if (std.mem.eql(u8, arg, "--select") and i + 1 < args.len) {
             i += 1;
             options.startup_panel = args[i];
@@ -548,7 +564,7 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
             options.image = arg;
         } else {
-            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--plot label]... [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -586,17 +602,22 @@ pub fn main(init: std.process.Init) !void {
         .session = .init(gpa, init.io, wake),
         .plots = .init(gpa),
         .browser = .init(gpa),
+        .watches = .init(gpa),
         .tree = try layout.defaultTree(gpa, .{
             .source = @intFromEnum(Panel.source),
             .console = @intFromEnum(Panel.console),
             .plot = @intFromEnum(Panel.plot),
             .watch = @intFromEnum(Panel.watch),
             .signals = @intFromEnum(Panel.signals),
+            .locals = @intFromEnum(Panel.locals),
+            .registers = @intFromEnum(Panel.registers),
         }),
     };
     defer app.tree.deinit(gpa);
     defer app.plots.deinit();
     defer app.browser.deinit();
+    defer app.watches.deinit();
+    for (options.watches[0..options.watch_count]) |text| _ = app.watches.user().add(text);
     defer app.session.deinit();
 
     if (options.attach_port) |port| {

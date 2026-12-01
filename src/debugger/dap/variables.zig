@@ -148,6 +148,16 @@ pub const Inspector = struct {
         return self.describe(&current, at, text, text, value);
     }
 
+    /// Writes `text` to the object `target` names, both evaluated in frame
+    /// `frame_id` (the innermost one when null). Returns the object as it now reads.
+    pub fn setExpression(self: Inspector, frame_id: ?u32, target: []const u8, text: []const u8) Error!views.Variable {
+        const at = try self.framePosition(frame_id orelse 1) orelse return error.Unreadable;
+        const current = self.frame(at);
+        const destination = try expression.evaluate(&current, target);
+        try current.assign(destination, try expression.evaluate(&current, text));
+        return self.describe(&current, at, target, target, destination);
+    }
+
     fn children(self: Inspector, current: *const expression.Frame, entry: Entry, start: u32, count: u32) Allocator.Error![]const Named {
         var list: std.ArrayList(Named) = .empty;
         switch (entry) {
@@ -302,6 +312,10 @@ test "int_math: globals, struct and array expansion, paths, setVariable" {
     try testing.expectEqualStrings("18", done.value);
     try testing.expectEqualStrings("18", (try inspector.evaluate(null, "int_results.done")).value);
     try testing.expectError(error.UnknownName, inspector.setVariable(handles.get(results.variablesReference).?, "missing", "1"));
+    const assigned = try inspector.setExpression(null, "int_results.done", "7");
+    try testing.expectEqualStrings("7", assigned.value);
+    try testing.expectEqualStrings("7", (try inspector.evaluate(null, "int_results.done")).value);
+    try testing.expectError(error.NotAssignable, inspector.setExpression(null, "int_results.done + 1", "7"));
 
     // A pointer expands to the object it points to.
     const pointer = try inspector.evaluate(1, "&int_results.value[1]");

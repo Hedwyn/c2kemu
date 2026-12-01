@@ -88,7 +88,8 @@ Supported debugging:
 * Variables: each stack frame has `Locals` (parameters and locals) and
   `Globals` scopes, the innermost one also `Registers` (core, status flags,
   FPU). Structures, arrays and pointers expand; `setVariable` writes
-  variables, members, elements and registers, its value being an expression.
+  variables, members, elements and registers, its value being an expression;
+  `setExpression` writes the object an expression names.
   Variables held in registers are only known in the innermost frame.
 * Expressions (conditions, log points, watches, hovers, debug console): C
   expressions over numbers (integer and floating-point), the variables

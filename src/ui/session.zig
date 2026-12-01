@@ -52,6 +52,8 @@ pub const Snapshot = struct {
     stream_samples: u64 = 0,
     stream_gaps: u64 = 0,
     signal_count: u32 = 0,
+    /// Stops reported by the run so far: values read at a stop are outdated when it changes.
+    stops: u32 = 0,
     /// False when the run mode sets the speed (paced, lockstep).
     speed_adjustable: bool = true,
     /// Text of the last failure or notice.
@@ -70,6 +72,24 @@ pub const Origin = union(enum) {
     spawn: struct { image: []const u8, board: ?[]const u8 = null },
     /// Attaches to a debug port of a running emulator.
     attach: u16,
+};
+
+/// Result of a request made with `call` or `watchVariable`.
+pub const Answer = struct {
+    /// The tag the request was made with.
+    tag: u32,
+    ok: bool,
+    /// Variable watches: the source the emulator sampled the expression into.
+    source: u16 = 0,
+    /// Failure: message of the emulator. Success: the `body` of the response, as JSON.
+    text: []u8,
+};
+
+/// Request waiting for its response.
+const Pending = struct {
+    tag: u32,
+    /// Variable watch: label of the source made for it (the text asked for).
+    label: ?[]u8 = null,
 };
 
 pub const Command = enum { run, pause, step_over, step_in, step_out, step_instruction, stop };
@@ -99,8 +119,10 @@ pub const Session = struct {
     data: watch_data.Data,
     /// A stop was reported and its time is not recorded yet (the next figures answer has it).
     stop_pending: std.atomic.Value(bool) = .init(false),
-    /// Expressions of variable watches asked for, answered in order.
-    pending_variables: std.ArrayList([]u8) = .empty,
+    /// Requests waiting for a response, by sequence number. Guarded by `write_mutex`.
+    pending: std.AutoHashMapUnmanaged(u32, Pending) = .empty,
+    /// Responses of tracked requests, taken by the UI with `takeAnswers`. Guarded by `mutex`.
+    answers: std.ArrayList(Answer) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, wake: *const fn () void) Session {
         return .{ .gpa = gpa, .io = io, .wake = wake, .data = .init(gpa, io) };
@@ -109,15 +131,42 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.close();
         self.data.deinit();
-        self.clearPendingVariables();
-        self.pending_variables.deinit(self.gpa);
+        self.clearPending();
+        self.pending.deinit(self.gpa);
+        self.answers.deinit(self.gpa);
     }
 
-    fn clearPendingVariables(self: *Session) void {
+    fn clearPending(self: *Session) void {
+        self.write_mutex.lockUncancelable(self.io);
+        var iterator = self.pending.valueIterator();
+        while (iterator.next()) |entry| if (entry.label) |label| self.gpa.free(label);
+        self.pending.clearRetainingCapacity();
+        self.write_mutex.unlock(self.io);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (self.pending_variables.items) |expression| self.gpa.free(expression);
-        self.pending_variables.clearRetainingCapacity();
+        for (self.answers.items) |answer| self.gpa.free(answer.text);
+        self.answers.clearRetainingCapacity();
+    }
+
+    /// Sends a DAP request whose response is handed back by `takeAnswers` under `tag`.
+    pub fn call(self: *Session, name: []const u8, arguments: anytype, tag: u32) void {
+        if (!self.active()) return;
+        self.sendWith(name, arguments, .{ .tag = tag });
+    }
+
+    /// Moves the answers received since the last call to `out` (appended). The caller frees each `text` with
+    /// `freeAnswer`.
+    pub fn takeAnswers(self: *Session, out: *std.ArrayList(Answer)) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        out.appendSlice(self.gpa, self.answers.items) catch {
+            for (self.answers.items) |answer| self.gpa.free(answer.text);
+        };
+        self.answers.clearRetainingCapacity();
+    }
+
+    pub fn freeAnswer(self: *Session, answer: Answer) void {
+        self.gpa.free(answer.text);
     }
 
     /// Follows a source: the emulator streams it and its history is kept. Subscribed before the run advanced,
@@ -148,8 +197,9 @@ pub const Session = struct {
 
     /// Watches a firmware variable (a global, members and constant indexes), at slice boundaries or, written
     /// `expression@address`, each time execution reaches the address; it joins the sources when the emulator
-    /// answers. The text is the label of the source.
-    pub fn watchVariable(self: *Session, text: []const u8) void {
+    /// answers. The text is the label of the source. The answer (the source, or why the emulator refused) is
+    /// handed back under `tag`.
+    pub fn watchVariable(self: *Session, text: []const u8, tag: u32) void {
         if (!self.active() or text.len == 0) return;
         // `expression@symbol`: sampled each time execution reaches the symbol (`current_a@controlIsrEnd`).
         const split = std.mem.indexOfScalar(u8, text, '@');
@@ -157,17 +207,10 @@ pub const Session = struct {
         const trigger = if (split) |at| std.mem.trim(u8, text[at + 1 ..], " ") else "";
         if (expression.len == 0) return;
         const copy = self.gpa.dupe(u8, text) catch return;
-        self.mutex.lockUncancelable(self.io);
-        self.pending_variables.append(self.gpa, copy) catch {
-            self.mutex.unlock(self.io);
-            self.gpa.free(copy);
-            return;
-        };
-        self.mutex.unlock(self.io);
-        if (trigger.len > 0) {
-            self.send("c2k/watch/variable", .{ .expression = expression, .mode = "trigger", .at = trigger });
+        if (trigger.len > 0 and !std.mem.eql(u8, trigger, "boundary")) {
+            self.sendWith("c2k/watch/variable", .{ .expression = expression, .mode = "trigger", .at = trigger }, .{ .tag = tag, .label = copy });
         } else {
-            self.send("c2k/watch/variable", .{ .expression = expression, .mode = "boundary" });
+            self.sendWith("c2k/watch/variable", .{ .expression = expression, .mode = "boundary" }, .{ .tag = tag, .label = copy });
         }
     }
 
@@ -204,7 +247,7 @@ pub const Session = struct {
         self.data.lock();
         self.data.clear();
         self.data.unlock();
-        self.clearPendingVariables();
+        self.clearPending();
         self.mutex.lockUncancelable(self.io);
         const generation = self.snapshot_state.generation;
         self.snapshot_state = .{ .state = .connecting, .generation = generation + 1 };
@@ -275,19 +318,36 @@ pub const Session = struct {
     }
 
     fn send(self: *Session, name: []const u8, arguments: anytype) void {
+        self.sendWith(name, arguments, null);
+    }
+
+    /// Sends a request; with `pending`, its response is kept for the UI instead of being dropped.
+    fn sendWith(self: *Session, name: []const u8, arguments: anytype, pending: ?Pending) void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        const connection = self.connection orelse return;
+        const connection = self.connection orelse {
+            if (pending) |entry| if (entry.label) |label| self.gpa.free(label);
+            return;
+        };
         const seq = self.sequence;
         self.sequence += 1;
+        if (pending) |entry| self.pending.put(self.gpa, seq, entry) catch {
+            if (entry.label) |label| self.gpa.free(label);
+            return;
+        };
         const body = json.Stringify.valueAlloc(self.gpa, .{
             .seq = seq,
             .type = "request",
             .command = name,
             .arguments = arguments,
-        }, .{}) catch return;
+        }, .{}) catch return self.dropPending(seq);
         defer self.gpa.free(body);
-        protocol.writeMessage(connection.writer(), body) catch {};
+        protocol.writeMessage(connection.writer(), body) catch self.dropPending(seq);
+    }
+
+    /// With `write_mutex` held: the request of `seq` was not sent.
+    fn dropPending(self: *Session, seq: u32) void {
+        if (self.pending.fetchRemove(seq)) |entry| if (entry.value.label) |label| self.gpa.free(label);
     }
 
     /// Sends a request and returns its sequence number.
@@ -445,6 +505,9 @@ pub const Session = struct {
             const name = stringOf(object.get("event")) orelse return;
             if (std.mem.eql(u8, name, "stopped")) {
                 self.stop_pending.store(true, .release);
+                self.mutex.lockUncancelable(self.io);
+                self.snapshot_state.stops +%= 1;
+                self.mutex.unlock(self.io);
                 self.setState(.held);
                 self.poll_once.store(true, .release);
             } else if (std.mem.eql(u8, name, "continued")) {
@@ -454,6 +517,7 @@ pub const Session = struct {
                 self.setState(.ended);
             }
         } else if (std.mem.eql(u8, kind, "response")) {
+            if (self.takePending(intOf(object.get("request_seq")))) |pending| return self.finish(pending, object);
             const name = stringOf(object.get("command")) orelse return;
             const body = object.get("body") orelse return;
             if (body != .object) return;
@@ -477,8 +541,6 @@ pub const Session = struct {
                     self.data.unlock();
                 }
                 self.wake();
-            } else if (std.mem.eql(u8, name, "c2k/watch/variable")) {
-                self.variableAnswered(body.object);
             } else if (std.mem.eql(u8, name, "c2k/watch/speed")) {
                 if (body.object.get("adjustable")) |adjustable| {
                     self.mutex.lockUncancelable(self.io);
@@ -489,12 +551,47 @@ pub const Session = struct {
         }
     }
 
-    /// The emulator resolved a variable watch: its signal joins the sources, read as the variable's type.
-    fn variableAnswered(self: *Session, body: json.ObjectMap) void {
+    fn takePending(self: *Session, seq: ?i64) ?Pending {
+        const key: u32 = std.math.cast(u32, seq orelse return null) orelse return null;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        return if (self.pending.fetchRemove(key)) |entry| entry.value else null;
+    }
+
+    /// Response to a tracked request: hands the outcome to the UI.
+    fn finish(self: *Session, pending: Pending, object: json.ObjectMap) void {
+        defer if (pending.label) |label| self.gpa.free(label);
+        const success = if (object.get("success")) |value| value == .bool and value.bool else false;
+        var answer: Answer = .{ .tag = pending.tag, .ok = success, .text = &.{} };
+        if (!success) {
+            answer.text = self.gpa.dupe(u8, stringOf(object.get("message")) orelse "failed") catch return;
+        } else {
+            const body = object.get("body");
+            if (pending.label) |label| if (body != null and body.? == .object) {
+                answer.source = self.variableAnswered(body.?.object, label) orelse {
+                    answer.ok = false;
+                    answer.text = self.gpa.dupe(u8, "not a sampled value") catch return;
+                    return self.pushAnswer(answer);
+                };
+            };
+            answer.text = if (body) |value|
+                json.Stringify.valueAlloc(self.gpa, value, .{}) catch return
+            else
+                self.gpa.dupe(u8, "{}") catch return;
+        }
+        self.pushAnswer(answer);
+    }
+
+    fn pushAnswer(self: *Session, answer: Answer) void {
         self.mutex.lockUncancelable(self.io);
-        const expression: ?[]u8 = if (self.pending_variables.items.len > 0) self.pending_variables.orderedRemove(0) else null;
+        self.answers.append(self.gpa, answer) catch self.gpa.free(answer.text);
+        self.snapshot_state.generation += 1;
         self.mutex.unlock(self.io);
-        defer if (expression) |text| self.gpa.free(text);
+        self.wake();
+    }
+
+    /// The emulator resolved a variable watch: its signal joins the sources, read as the variable's type.
+    fn variableAnswered(self: *Session, body: json.ObjectMap, label: []const u8) ?u16 {
         const id: u16 = @intCast(@min(unsignedOf(body.get("signal")), std.math.maxInt(u16)));
         const words: u8 = @intCast(@min(unsignedOf(body.get("words")), 4));
         const kind = stringOf(body.get("kind")) orelse "unsigned";
@@ -506,9 +603,10 @@ pub const Session = struct {
             .unsigned;
         self.data.lock();
         defer self.data.unlock();
-        self.data.describe(id, expression orelse "variable", decode, std.mem.eql(u8, kind, "boolean")) catch return;
-        self.data.subscribe(id, false) catch return;
+        self.data.describe(id, label, decode, std.mem.eql(u8, kind, "boolean")) catch return null;
+        self.data.subscribe(id, false) catch return null;
         self.wake();
+        return id;
     }
 
     /// Asks for the run figures while the run goes on, and once after each stop.

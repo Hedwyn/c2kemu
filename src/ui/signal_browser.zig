@@ -10,6 +10,7 @@ const std = @import("std");
 const zgui = @import("zgui");
 const plot_panel = @import("plot_panel.zig");
 const session_mod = @import("session.zig");
+const watch_panel = @import("watch_panel.zig");
 const widgets = @import("widgets.zig");
 
 const Session = session_mod.Session;
@@ -40,7 +41,7 @@ pub const Browser = struct {
         self.scopes.clearRetainingCapacity();
     }
 
-    pub fn draw(self: *Browser, session: *Session, panel: *plot_panel.Panel) void {
+    pub fn draw(self: *Browser, session: *Session, panel: *plot_panel.Panel, watches: *watch_panel.Watches) void {
         if (!session.active()) {
             widgets.textDim("No run.", .{});
             return;
@@ -48,6 +49,7 @@ pub const Browser = struct {
         // Actions are taken after the data lock is released: they lock it themselves.
         var added_id: ?u16 = null;
         var unfollowed_id: ?u16 = null;
+        var watched_id: ?u16 = null;
 
         zgui.setNextItemWidth(-1);
         _ = zgui.inputTextWithHint("##filter", .{ .hint = "search signals", .buf = &self.filter });
@@ -56,7 +58,7 @@ pub const Browser = struct {
         zgui.sameLine(.{});
         if (zgui.button("Watch", .{}) or entered) {
             const text = std.mem.sliceTo(&self.variable, 0);
-            if (text.len > 0) session.watchVariable(text);
+            if (text.len > 0) session.watchVariable(text, 0);
             self.variable[0] = 0;
         }
         zgui.separator();
@@ -75,7 +77,7 @@ pub const Browser = struct {
                         break;
                     }
                     shown += 1;
-                    drawRow(data.isSubscribed(source.id), source.id, source.label, &added_id, &unfollowed_id);
+                    drawRow(data.isSubscribed(source.id), source.id, source.label, &added_id, &unfollowed_id, &watched_id);
                 }
             } else {
                 self.refreshScopes(data);
@@ -86,13 +88,27 @@ pub const Browser = struct {
                     defer zgui.treePop();
                     for (data.sources.items) |source| {
                         if (!std.mem.eql(u8, source.scope, scope)) continue;
-                        drawRow(data.isSubscribed(source.id), source.id, source.name, &added_id, &unfollowed_id);
+                        drawRow(data.isSubscribed(source.id), source.id, source.name, &added_id, &unfollowed_id, &watched_id);
                     }
                 }
             }
         }
         if (added_id) |id| panel.addSignal(session, id, null);
         if (unfollowed_id) |id| session.unsubscribe(id);
+        if (watched_id) |id| {
+            var label: [128]u8 = undefined;
+            var length: usize = 0;
+            {
+                session.data.lock();
+                defer session.data.unlock();
+                if (id < session.data.sources.items.len) {
+                    const text = session.data.sources.items[id].label;
+                    length = @min(text.len, label.len);
+                    @memcpy(label[0..length], text[0..length]);
+                }
+            }
+            _ = watches.user().add(label[0..length]);
+        }
     }
 
     fn refreshScopes(self: *Browser, data: *const @import("watch_data.zig").Data) void {
@@ -115,13 +131,14 @@ pub const Browser = struct {
     }
 };
 
-fn drawRow(subscribed: bool, id: u16, text: []const u8, added_id: *?u16, unfollowed_id: *?u16) void {
+fn drawRow(subscribed: bool, id: u16, text: []const u8, added_id: *?u16, unfollowed_id: *?u16, watched_id: *?u16) void {
     var label: [200:0]u8 = undefined;
     const row = std.fmt.bufPrintSentinel(&label, "{s}{s}##{d}", .{ if (subscribed) "* " else "  ", text, id }, 0) catch return;
     _ = zgui.selectable(row, .{ .flags = .{ .allow_double_click = true } });
     if (zgui.isItemHovered(.{}) and zgui.isMouseDoubleClicked(.left)) added_id.* = id;
     if (zgui.beginPopupContextItem()) {
         if (zgui.menuItem("Add to plot", .{})) added_id.* = id;
+        if (zgui.menuItem("Add to watch", .{})) watched_id.* = id;
         if (subscribed and zgui.menuItem("Stop following", .{})) unfollowed_id.* = id;
         zgui.endPopup();
     }

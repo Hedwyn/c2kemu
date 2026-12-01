@@ -35,6 +35,12 @@ extern fn c2kPlot_BeginDragDropTargetPlot() bool;
 
 /// Drag and drop payload type of a source id (`u16`).
 pub const payload_type = "C2K_SIGNAL";
+/// Drag and drop payload type of a watch of the watch panel (`u32` watch id): the watch panel starts sampling it
+/// and adds the trace.
+pub const watch_payload_type = "C2K_WATCH";
+
+/// A watch of the watch panel dropped on the plot panel.
+pub const DroppedWatch = struct { plot: ?usize, watch: u32 };
 
 /// Vertical distance of digital lanes.
 const lane_pitch = 1.4;
@@ -85,6 +91,8 @@ const Trace = struct {
 const Plot = struct {
     id: u32,
     digital: bool,
+    /// Name given by the `group` option of a view rule; empty for a plot made by a drop.
+    group: [view_rule.group_len:0]u8 = std.mem.zeroes([view_rule.group_len:0]u8),
     auto_y: bool = true,
     traces: std.ArrayList(Trace) = .empty,
 
@@ -133,6 +141,8 @@ pub const Panel = struct {
     /// Signals dropped on the panel, handled once the data lock is released.
     pending: std.ArrayList(Pending) = .empty,
     pending_subscriptions: std.ArrayList(u16) = .empty,
+    /// Watches dropped on the panel, taken by the watch panel with `takeDroppedWatches`.
+    dropped_watches: std.ArrayList(DroppedWatch) = .empty,
     /// Wall time of the last reduction (all traces of a frame), for measurements.
     reduction_ns: u64 = 0,
     /// Samples held by all histories at the last frame.
@@ -161,11 +171,29 @@ pub const Panel = struct {
         self.jobs.deinit(self.gpa);
         self.pending.deinit(self.gpa);
         self.pending_subscriptions.deinit(self.gpa);
+        self.dropped_watches.deinit(self.gpa);
+    }
+
+    /// Moves the watches dropped since the last call to `out`.
+    pub fn takeDroppedWatches(self: *Panel, out: *std.ArrayList(DroppedWatch)) void {
+        out.appendSlice(self.gpa, self.dropped_watches.items) catch {};
+        self.dropped_watches.clearRetainingCapacity();
+    }
+
+    /// Number of plots, for a drop target index.
+    pub fn plotCount(self: *const Panel) usize {
+        return self.plots.items.len;
     }
 
     /// Adds a source as a trace of plot `plot_index` (a new plot when null, when the kind does not match, or
     /// when it is already there) and follows it. Not to be called with the data lock held.
     pub fn addSignal(self: *Panel, session: *Session, source: u16, plot_index: ?usize) void {
+        self.addTrace(session, source, plot_index, "", .{});
+    }
+
+    /// `addSignal` with a view rule for the trace. A non-empty `group` names the plot the trace goes to: the plot
+    /// of that name, made when there is none (a drop target `plot_index` is ignored then).
+    pub fn addTrace(self: *Panel, session: *Session, source: u16, plot_index: ?usize, group: []const u8, rule: ViewRule) void {
         var name: [max_name]u8 = undefined;
         var name_len: usize = 0;
         var digital = false;
@@ -179,11 +207,26 @@ pub const Panel = struct {
             digital = entry.digital;
         }
         var target: ?*Plot = null;
-        if (plot_index) |index| if (index < self.plots.items.len) {
+        if (group.len != 0) {
+            for (self.plots.items) |*plot| {
+                if (plot.digital == digital and std.mem.eql(u8, std.mem.sliceTo(&plot.group, 0), group)) {
+                    if (plot.has(source)) return;
+                    target = plot;
+                    break;
+                }
+            }
+            if (target == null) {
+                self.plots.append(self.gpa, .{ .id = self.next_plot_id, .digital = digital }) catch return;
+                self.next_plot_id += 1;
+                target = &self.plots.items[self.plots.items.len - 1];
+                const length = @min(group.len, view_rule.group_len - 1);
+                @memcpy(target.?.group[0..length], group[0..length]);
+            }
+        } else if (plot_index) |index| if (index < self.plots.items.len) {
             const plot = &self.plots.items[index];
             if (plot.digital == digital and !plot.has(source)) target = plot;
         };
-        if (target == null) {
+        if (target == null and group.len == 0) {
             // The last plot of the right kind takes it when no plot was aimed at.
             if (plot_index == null) {
                 var i = self.plots.items.len;
@@ -203,7 +246,7 @@ pub const Panel = struct {
                 target = &self.plots.items[self.plots.items.len - 1];
             }
         }
-        target.?.traces.append(self.gpa, .{ .source = source, .name = name, .name_len = @intCast(name_len) }) catch return;
+        target.?.traces.append(self.gpa, .{ .source = source, .name = name, .name_len = @intCast(name_len), .rule = rule }) catch return;
         session.subscribe(source);
     }
 
@@ -234,6 +277,9 @@ pub const Panel = struct {
                 if (zgui.acceptDragDropPayload(payload_type, .{})) |payload| {
                     self.pending.append(self.gpa, .{ .plot = null, .source = sourceOf(payload) }) catch {};
                 }
+                if (zgui.acceptDragDropPayload(watch_payload_type, .{})) |payload| {
+                    self.dropped_watches.append(self.gpa, .{ .plot = null, .watch = watchOf(payload) }) catch {};
+                }
                 zgui.endDragDropTarget();
             }
         } else {
@@ -244,6 +290,11 @@ pub const Panel = struct {
         self.pending.clearRetainingCapacity();
         for (self.pending_subscriptions.items) |id| session.subscribe(id);
         self.pending_subscriptions.clearRetainingCapacity();
+    }
+
+    fn watchOf(payload: *const zgui.Payload) u32 {
+        const bytes: [*]const u8 = @ptrCast(payload.data.?);
+        return std.mem.readInt(u32, bytes[0..4], .little);
     }
 
     fn sourceOf(payload: *const zgui.Payload) u16 {
@@ -530,6 +581,9 @@ pub const Panel = struct {
         if (c2kPlot_BeginDragDropTargetPlot()) {
             if (zgui.acceptDragDropPayload(payload_type, .{})) |payload| {
                 self.pending.append(self.gpa, .{ .plot = plot_index, .source = sourceOf(payload) }) catch {};
+            }
+            if (zgui.acceptDragDropPayload(watch_payload_type, .{})) |payload| {
+                self.dropped_watches.append(self.gpa, .{ .plot = plot_index, .watch = watchOf(payload) }) catch {};
             }
             zgui.endDragDropTarget();
         }

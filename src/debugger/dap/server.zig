@@ -308,6 +308,7 @@ pub const Server = struct {
             .variables => self.variables(request),
             .setVariable => self.setVariable(request),
             .evaluate => self.evaluate(request),
+            .setExpression => self.setExpression(request),
         }
         return true;
     }
@@ -353,6 +354,7 @@ pub const Server = struct {
         variables,
         setVariable,
         evaluate,
+        setExpression,
     };
 
     fn phaseNow(self: *Server) Phase {
@@ -386,6 +388,7 @@ pub const Server = struct {
             .supportsWriteMemoryRequest = true,
             .supportsDisassembleRequest = true,
             .supportsSetVariable = true,
+            .supportsSetExpression = true,
             .supportsEvaluateForHovers = true,
             .supportsSteppingGranularity = true,
         });
@@ -1642,6 +1645,37 @@ pub const Server = struct {
         const variable = job.result catch |err| return self.fail(request, expression.errorText(err));
         self.respond(request, ValueBody{
             .result = variable.value,
+            .type = variable.type,
+            .variablesReference = variable.variablesReference,
+            .memoryReference = variable.memoryReference,
+            .indexedVariables = variable.indexedVariables,
+        });
+    }
+
+    /// Writes a value to the object an expression names (a watch edited in place).
+    fn setExpression(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { expression: []const u8, value: []const u8, frameId: ?u32 = null };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        if (!target.control.isStopped()) return self.fail(request, "the program is running");
+        const Job = struct {
+            inspector: dap_variables.Inspector,
+            arguments: Arguments,
+            result: dap_variables.Error!views.Variable = error.Unreadable,
+
+            fn run(job: *@This(), _: *Control) void {
+                job.result = job.inspector.setExpression(job.arguments.frameId, job.arguments.expression, job.arguments.value);
+            }
+        };
+        var job: Job = .{ .inspector = self.inspectorOf(arena, target), .arguments = arguments };
+        target.inspect(&job);
+        const variable = job.result catch |err| return self.fail(request, expression.errorText(err));
+        self.respond(request, ValueBody{
+            .value = variable.value,
             .type = variable.type,
             .variablesReference = variable.variablesReference,
             .memoryReference = variable.memoryReference,

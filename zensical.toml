@@ -49,6 +49,7 @@ nav = [
     { "Plugin API" = "reference/plugin-api.md" },
     { "Lockstep session" = "reference/lockstep.md" },
     { "Watch protocol" = "reference/watch.md" },
+    { "View rules" = "reference/view-rules.md" },
     { "FMI co-simulation" = "reference/fmi.md" },
     { "Traced signals" = "reference/signals.md" },
     { "Device support" = "reference/device-support.md" },
