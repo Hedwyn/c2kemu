@@ -159,6 +159,43 @@ lists (the `bindings` frame carries the names). A bound CAN bus uses the bit
 rate of the bus (`bit_rate` of a [`[[can]]`](#can) entry, else 500 kbit/s) and
 exists in lockstep runs only.
 
+## `[ui]` and `[[component]]`
+
+What the [UI](../how-to/ui.md) of a debug session (`--dap`) drives and draws. Without a UI
+the pins sit at their idle level (a GPIO pin low, an analog pin at mid-scale), as for
+`[lockstep]`.
+
+```toml
+[ui]
+inputs = ["analog.A2", "gpio.GPIO8"]
+
+[[component]]
+kind = "led"
+pin = "GPIO23"
+label = "LED1"
+```
+
+| Key | Type | Description |
+|---|---|---|
+| `inputs` | array of strings | pins the UI drives, named as in [`[lockstep]`](#lockstep): `analog.<pin>` (set in the quantity of the pin when it has an `[analog_scale]`, in volts otherwise) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]`, `[gpio]` or `[lockstep]`, nor a participant |
+
+The UI sets a value at any time; the emulator applies it at the start of its next run slice,
+stamped with the emulated time reached then (a value set while the run is stopped applies
+when it resumes). The Inputs panel lists the pins of other sources read-only, with their owner.
+
+`[[component]]` entries are parts of the board the Board panel draws:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `kind` | string | required | `"led"` (follows its pin), `"button"` (holds its pin at the pressed level while the mouse button is down; the pin is an input of the UI), `"segment7"` (a 7-segment display) |
+| `pin` | string | required for `led`, `button` | `GPIO<n>` |
+| `pins` | array of strings | required for `segment7` | eight `GPIO<n>`: segments a to g, then the decimal point |
+| `label` | string | the pin | name shown next to the part |
+| `active_low` | boolean | `false` | lit (or pressed) when the pin is low; a button idles high, a display is a common anode |
+
+LEDs and displays read the pin level from the [sample stream](watch.md), which the panel
+subscribes to when it draws them.
+
 ## `[identity]`
 
 Device identification registers firmware reads (`SysCtl_getDeviceParametric()`,

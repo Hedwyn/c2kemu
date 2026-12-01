@@ -628,6 +628,15 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         try watch_hub.init(std.heap.smp_allocator, io, &bus, paced, paced or lockstep_spec != null);
         watch_active = true;
     }
+    // Pins the UI of a debug session drives (board file `[ui]`).
+    var pin_inputs: emu.ui_inputs.Inputs = undefined;
+    var pin_inputs_active = false;
+    defer if (pin_inputs_active) pin_inputs.deinit(std.heap.smp_allocator);
+    if (session.dap != null) {
+        const wiring: emu.ui_inputs.Wiring = if (board) |b| try b.uiWiring() else .{};
+        pin_inputs = try .init(std.heap.smp_allocator, io, wiring);
+        pin_inputs_active = true;
+    }
     var live_sampler: emu.live_watch.Sampler = undefined;
     if (session.dap != null) live_sampler = try .connect(arena, &bus, &mem);
     try bus.begin(arena);
@@ -678,6 +687,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .control = if (session.dap != null) &control else null,
         .lockstep = if (lockstep_active) &lockstep_session else null,
         .watch = if (watch_active) &watch_hub else null,
+        .pin_inputs = if (pin_inputs_active) &pin_inputs else null,
         .sampler = if (session.dap != null) &live_sampler else null,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
@@ -733,6 +743,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (session.dap) |server| {
         server.attachDevice(&device.peripherals);
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
+        if (pin_inputs_active) server.attachInputs(&pin_inputs);
         server.started(&control, &program);
         session.started = true;
     }
@@ -1025,6 +1036,8 @@ const Run = struct {
     watch: ?*emu.data_backends.watch.Hub = null,
     /// Variables sampled between slices for the sample stream.
     sampler: ?*emu.live_watch.Sampler = null,
+    /// Pins the UI drives: its requests are applied between slices.
+    pin_inputs: ?*emu.ui_inputs.Inputs = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -1055,6 +1068,7 @@ const Run = struct {
             if (self.lockstep) |session| if (try self.lockstepGrant(session)) |stop_reason| break :run stop_reason;
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
+            if (self.pin_inputs) |pins| if (pins.drain(self.time.nowPs())) self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
             self.gpio_inputs.apply(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }, self.gpio);
             var slice_end = cpu.cycles +| slice_cycles;
             if (self.pacer != null) slice_end = @min(slice_end, self.time.cycleAt(self.time.nowPs() + self.paced_slice_ps));
@@ -1066,6 +1080,7 @@ const Run = struct {
             if (self.gpio_inputs.nextPs()) |edge_ps| slice_end = @min(slice_end, self.time.cycleAt(edge_ps));
             // Time only passes up to the grant (first cycle boundary at or after it).
             if (self.lockstep) |session| slice_end = @min(slice_end, self.time.cycleAt(session.grant_end_ps));
+            if (self.pin_inputs) |pins| pins.setHorizon(self.time.nowPs(), self.time.psAt(slice_end));
             // Host frames due within the slice have arrived once the wall
             // clock reaches its end: they are read before it runs.
             if (self.pacer) |pacer| switch (self.real_time_mode) {

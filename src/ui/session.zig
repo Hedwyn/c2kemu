@@ -127,7 +127,7 @@ pub const source_tag: u32 = 0x8000_0000;
 pub const debug_tag: u32 = 0x4000_0000;
 
 /// Debugger panels that make requests of their own, each with its own answers.
-pub const DebugPanel = enum(u2) { memory, console, peripherals };
+pub const DebugPanel = enum(u2) { memory, console, peripherals, inputs };
 
 /// A tag for a request of `panel`; `counter` makes it unique among the panel's requests.
 pub fn debugTag(panel: DebugPanel, counter: u32) u32 {

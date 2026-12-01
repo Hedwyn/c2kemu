@@ -36,7 +36,8 @@ Sub-milestones:
 * [[M16.6 Source view]]: source and disassembly viewer.
 * [[M16.7 Debugger panels]]: call stack, memory, registers, peripheral registers, breakpoints, history.
 * [[M16.8 Layout persistence and commands]]: saved layouts, command palette, key bindings.
-* [[M16.9 Co-simulation panels]]: input controls, CAN log, board widgets.
+* [[M16.9 Co-simulation panels]]: input controls, board widgets.
+* [[M16.11 CAN log and command panel]]: CAN log and CAN commands.
 * [[M16.10 Peripheral register bitfields]]: bitfield names and values of the peripheral registers, in the emulator.
 
 Order: M16.1 then M16.3; M16.2, M16.4 and M16.5 after M16.3, in any order; M16.6 and M16.7 need M16.5's watch
@@ -45,6 +46,6 @@ widgets; M16.8 and M16.9 last.
 Out of scope: multi-window / detachable panels, web build (backlog), editing source files.
 
 ## Done when
-* All of M16.1-M16.9 done. A user opens a firmware image in the UI, runs it, stops at a breakpoint in the source
+* All of M16.1-M16.11 done. A user opens a firmware image in the UI, runs it, stops at a breakpoint in the source
   view, inspects locals, and plots a firmware variable next to a plant signal of a lockstep or plugin co-simulation
   on one time axis, without a DAP editor or a VCD viewer.

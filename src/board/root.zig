@@ -73,6 +73,15 @@
 //! outputs = ["epwm1.A", "gpio.GPIO12"]   # traced signals it receives
 //! can = ["MCANA"]                        # CAN buses it sends frames on and receives from
 //! sample_stops = ["analog.A2"]           # analog inputs the run returns for before each conversion
+//!
+//! [ui]                             # pins the UI of a debug session drives (one source per pin)
+//! inputs = ["analog.A2", "gpio.GPIO8"]
+//!
+//! [[component]]                    # a part of the board the UI draws
+//! kind = "led"                     # led, button (drives its pin) or segment7 (pins a to g, then dp)
+//! pin = "GPIO23"                   # pins = [...] for segment7
+//! label = "LED1"                   # default: the pin
+//! active_low = false               # lit / pressed when the pin is low
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -100,6 +109,7 @@ const plugin_signals = @import("../plugin_signals.zig");
 const devid = @import("../devid.zig");
 const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
+const ui_inputs = @import("../ui_inputs.zig");
 const can_scripted = @import("../vbus/can/scripted.zig");
 const can_bus = @import("../vbus/can/bus.zig");
 
@@ -191,6 +201,8 @@ pub const Board = struct {
     signals: plugin_signals.Registry = .{},
     /// What a lockstep master drives and watches (`[lockstep]`).
     lockstep: lockstep.Wiring = .{},
+    /// What the UI of a debug session drives (`[ui]`).
+    ui: ui_inputs.Wiring = .{},
     /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
     can_nodes: []const CanNode = &.{},
     can_taps: []const CanTap = &.{},
@@ -345,11 +357,14 @@ pub const Board = struct {
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
         if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
+        if (try root.subTable("ui")) |table| try self.addUi(table, diag);
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
         const can_tables = try root.tables("can");
+        const component_tables = try root.tables("component");
         try root.finish();
+        try self.addComponents(component_tables, diag);
 
         const resets = try arena.alloc(ResetStimulus, reset_tables.len);
         for (resets, reset_tables) |*stimulus, value| {
@@ -574,6 +589,142 @@ pub const Board = struct {
             self.analog.entries = merged;
         }
         self.lockstep = .{ .inputs = slots.items, .outputs = outputs, .can = ports.items };
+    }
+
+    /// Reads the `[ui]` section: the inputs become stimuli of their pins, fed
+    /// by the UI of a debug session.
+    fn addUi(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "ui" };
+        var slots: std.ArrayList(ui_inputs.Slot) = .empty;
+        var added: std.ArrayList(analog_mod.Entry) = .empty;
+        if (table.get("inputs")) |entry| {
+            for (try self.nameList(entry, "ui.inputs", diag)) |name| {
+                for (slots.items) |other| {
+                    if (std.mem.eql(u8, other.name, name)) return diag.fail(entry.line, "ui.inputs: '{s}' listed twice", .{name});
+                }
+                const dot = std.mem.indexOfScalar(u8, name, '.') orelse
+                    return diag.fail(entry.line, "ui.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
+                const kind = name[0..dot];
+                const pin_name = name[dot + 1 ..];
+                if (std.mem.eql(u8, kind, "gpio")) {
+                    const pin = try self.gpioPin(pin_name, "ui.inputs", entry.line, diag);
+                    const input = try arena.create(ui_inputs.GpioInput);
+                    input.* = .{ .gpa = arena };
+                    try self.attachGpioInput(pin, input.driver(), "ui.inputs", entry.line, diag);
+                    self.gpio_inputs.items[self.gpio_inputs.items.len - 1].live = true;
+                    try slots.append(arena, .{ .name = name, .driver = .{ .gpio = input } });
+                } else if (std.mem.eql(u8, kind, "analog")) {
+                    const pin = try self.analogPin(arena, pin_name, entry.line, diag);
+                    for (self.analog.entries) |other| {
+                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "ui.inputs: pin {s} already has a stimulus in [analog] or [lockstep]", .{pin});
+                    }
+                    for (added.items) |other| {
+                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "ui.inputs: pin {s} listed twice", .{pin});
+                    }
+                    const scale = self.scaleOf(pin);
+                    const input = try arena.create(ui_inputs.AnalogInput);
+                    input.* = .{ .gpa = arena };
+                    if (scale) |known| input.idle = known.microUnits(analog_mod.idle_uv);
+                    const pin_z = try arena.allocSentinel(u8, pin.len, 0);
+                    @memcpy(pin_z, pin);
+                    try added.append(arena, .{ .pin = pin, .scale = scale, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
+                    try slots.append(arena, .{ .name = name, .driver = .{ .analog = input }, .scale = scale });
+                } else {
+                    return diag.fail(entry.line, "ui.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
+                }
+            }
+        }
+        try fields.finish();
+        if (added.items.len != 0) {
+            const merged = try arena.alloc(analog_mod.Entry, self.analog.entries.len + added.items.len);
+            @memcpy(merged[0..self.analog.entries.len], self.analog.entries);
+            @memcpy(merged[self.analog.entries.len..], added.items);
+            self.analog.entries = merged;
+        }
+        self.ui = .{ .slots = slots.items };
+    }
+
+    /// Reads the `[[component]]` entries: parts the UI draws. A button gets
+    /// its pin as an input of the UI.
+    fn addComponents(self: *Board, tables: []const toml.Value, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        var components: std.ArrayList(ui_inputs.Component) = .empty;
+        var slots: std.ArrayList(ui_inputs.Slot) = .empty;
+        try slots.appendSlice(arena, self.ui.slots);
+        for (tables) |value| {
+            const line = value.table.line;
+            const fields: toml.Fields = .{ .table = value.table, .diag = diag, .context = "component" };
+            const kind_name = try fields.string("kind") orelse return diag.fail(line, "component: missing 'kind' (led, button or segment7)", .{});
+            const kind = std.meta.stringToEnum(ui_inputs.Component.Type, kind_name) orelse
+                return diag.fail(value.table.find("kind").?.line, "component.kind: unknown kind '{s}' (led, button, segment7)", .{kind_name});
+            const active_low = try fields.boolean("active_low") orelse false;
+            var pins: std.ArrayList([]const u8) = .empty;
+            const single = kind != .segment7;
+            if (single) {
+                const name = try fields.string("pin") orelse return diag.fail(line, "component: a {s} needs 'pin' (GPIO<n>)", .{kind_name});
+                const number = try self.gpioPin(name, "component.pin", value.table.find("pin").?.line, diag);
+                try pins.append(arena, try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{number}));
+            } else {
+                const entry = value.table.get("pins") orelse return diag.fail(line, "component: a segment7 needs 'pins' (8 pins: a to g, then dp)", .{});
+                for (try self.nameList(entry, "component.pins", diag)) |name| {
+                    const number = try self.gpioPin(name, "component.pins", entry.line, diag);
+                    try pins.append(arena, try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{number}));
+                }
+                if (pins.items.len != 8) return diag.fail(entry.line, "component.pins: a segment7 has 8 pins (a to g, then dp), got {d}", .{pins.items.len});
+            }
+            const label = try fields.string("label") orelse if (single) pins.items[0]["gpio.".len..] else "7-segment";
+            try fields.finish();
+            if (kind == .button) {
+                const pin = try self.gpioPin(pins.items[0]["gpio.".len..], "component.pin", value.table.find("pin").?.line, diag);
+                const input = try arena.create(ui_inputs.GpioInput);
+                // Released: high on an active-low button.
+                input.* = .{ .gpa = arena, .level_now = active_low };
+                try self.attachGpioInput(pin, input.driver(), "component.pin", value.table.find("pin").?.line, diag);
+                self.gpio_inputs.items[self.gpio_inputs.items.len - 1].live = true;
+                try slots.append(arena, .{ .name = pins.items[0], .driver = .{ .gpio = input } });
+            }
+            try components.append(arena, .{ .kind = kind, .label = label, .pins = pins.items, .active_low = active_low });
+        }
+        self.ui.slots = slots.items;
+        self.ui.components = components.items;
+    }
+
+    /// The UI wiring with every other input of the board listed read-only.
+    /// Call once the board is loaded; the lists live as long as the board.
+    pub fn uiWiring(self: *Board) !ui_inputs.Wiring {
+        const arena = self.arena.allocator();
+        var foreign: std.ArrayList(ui_inputs.Foreign) = .empty;
+        for (self.gpio_inputs.items) |input| {
+            const owned = for (self.ui.slots) |slot| {
+                if (slot.driver == .gpio and slot.driver.gpio.driver().ptr == input.driver.ptr) break true;
+            } else false;
+            if (owned) continue;
+            const owner: ui_inputs.Owner = for (self.lockstep.inputs) |slot| {
+                if (slot.driver == .gpio and slot.driver.gpio.driver().ptr == input.driver.ptr) break .lockstep;
+            } else .board;
+            try foreign.append(arena, .{ .name = try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{input.pin}), .kind = .gpio, .owner = owner });
+        }
+        for (self.analog.entries) |entry| {
+            var owner: ui_inputs.Owner = .board;
+            if (entry.source == .plugin) {
+                const ptr = entry.source.plugin.driver.ptr;
+                for (self.ui.slots) |slot| {
+                    if (slot.driver == .analog and slot.driver.analog.driver().ptr == ptr) owner = .ui;
+                }
+                for (self.lockstep.inputs) |slot| {
+                    if (slot.driver == .analog and slot.driver.analog.driver().ptr == ptr) owner = .lockstep;
+                }
+            }
+            if (owner == .ui) continue;
+            try foreign.append(arena, .{
+                .name = try std.fmt.allocPrint(arena, "analog.{s}", .{entry.pin}),
+                .kind = .analog,
+                .owner = owner,
+                .unit = if (entry.scale) |scale| scale.unit else null,
+            });
+        }
+        return .{ .slots = self.ui.slots, .foreign = foreign.items, .components = self.ui.components };
     }
 
     /// The strings of the array `entry`.
@@ -1598,6 +1749,82 @@ test "lockstep section: inputs become stimuli of their pins, outputs are names" 
     try input.push(10, 1_234_000, 0, 100);
     try testing.expectEqual(@as(i64, 1_234_000), board.analog.pinMicrovolts("A2", 50));
     try testing.expectEqualStrings("gpio.GPIO0", board.lockstep.outputs[1]);
+}
+
+test "ui section: inputs are stimuli of their pins, the others are listed read-only" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog_scale]
+        \\A2 = { unit = "A", gain = 0.1, offset = 1.7 }
+        \\[analog]
+        \\A3 = 1000
+        \\[gpio]
+        \\GPIO9 = 1
+        \\[ui]
+        \\inputs = ["analog.A2", "gpio.GPIO8"]
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(@as(usize, 2), board.ui.slots.len);
+    try testing.expectEqualStrings("A", board.ui.slots[0].scale.?.unit);
+    const wiring = try board.uiWiring();
+    try testing.expectEqual(@as(usize, 2), wiring.foreign.len);
+    try testing.expectEqualStrings("gpio.GPIO9", wiring.foreign[0].name);
+    try testing.expectEqual(ui_inputs.Owner.board, wiring.foreign[0].owner);
+    try testing.expectEqualStrings("analog.A3", wiring.foreign[1].name);
+    const input = board.ui.slots[0].driver.analog;
+    try input.push(10, 8_000_000, 0, 100);
+    try testing.expectEqual(@as(i64, 2_500_000), board.analog.pinMicrovolts("A2", 50));
+}
+
+test "ui section: rejected entries" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n";
+    try expectRejected(head ++ "[gpio]\nGPIO8 = 1\n[ui]\ninputs = ['gpio.GPIO8']\n", 5, "ui.inputs: GPIO8 already has a source");
+    try expectRejected(head ++ "[analog]\nA2 = 1000\n[ui]\ninputs = ['analog.A2']\n", 5, "ui.inputs: pin A2/B6 already has a stimulus in [analog] or [lockstep]");
+    try expectRejected(head ++ "[lockstep]\ninputs = ['analog.A2']\n[ui]\ninputs = ['analog.A2']\n", 5, "ui.inputs: pin A2/B6 already has a stimulus in [analog] or [lockstep]");
+    try expectRejected(head ++ "[ui]\ninputs = ['gpio.GPIO8', 'gpio.GPIO8']\n", 3, "ui.inputs: 'gpio.GPIO8' listed twice");
+    try expectRejected(head ++ "[ui]\ninputs = ['dac.DACA']\n", 3, "ui.inputs: 'dac.DACA' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)");
+    try expectRejected(head ++ "[ui]\ninput = []\n", 3, "ui: unknown key 'input'");
+}
+
+test "component entries: LED, button input, 7-segment" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[[component]]
+        \\kind = "led"
+        \\pin = "GPIO23"
+        \\label = "LED1"
+        \\active_low = true
+        \\[[component]]
+        \\kind = "button"
+        \\pin = "GPIO12"
+        \\active_low = true
+        \\[[component]]
+        \\kind = "segment7"
+        \\pins = ["GPIO0", "GPIO1", "GPIO2", "GPIO3", "GPIO4", "GPIO5", "GPIO6", "GPIO7"]
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(@as(usize, 3), board.ui.components.len);
+    try testing.expectEqualStrings("LED1", board.ui.components[0].label);
+    try testing.expectEqualStrings("gpio.GPIO23", board.ui.components[0].pins[0]);
+    try testing.expect(board.ui.components[0].active_low);
+    try testing.expectEqualStrings("GPIO12", board.ui.components[1].label);
+    // Only the button takes its pin; it idles released (high, active low).
+    try testing.expectEqual(@as(usize, 1), board.ui.slots.len);
+    try testing.expectEqualStrings("gpio.GPIO12", board.ui.slots[0].name);
+    try testing.expect(board.ui.slots[0].driver.gpio.level_now);
+    try testing.expectEqual(@as(usize, 8), board.ui.components[2].pins.len);
+}
+
+test "component entries: rejected" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n[[component]]\n";
+    try expectRejected(head ++ "pin = 'GPIO1'\n", 2, "component: missing 'kind' (led, button or segment7)");
+    try expectRejected(head ++ "kind = 'lamp'\n", 3, "component.kind: unknown kind 'lamp' (led, button, segment7)");
+    try expectRejected(head ++ "kind = 'led'\n", 2, "component: a led needs 'pin' (GPIO<n>)");
+    try expectRejected(head ++ "kind = 'segment7'\npins = ['GPIO1']\n", 4, "component.pins: a segment7 has 8 pins (a to g, then dp), got 1");
+    try expectRejected(head ++ "kind = 'led'\npin = 'LED'\n", 4, "component.pin.LED: not a GPIO pin (GPIO<n>, e.g. GPIO12)");
+    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[gpio]\nGPIO12 = 1\n[[component]]\nkind = 'button'\npin = 'GPIO12'\n", 6, "component.pin: GPIO12 already has a source");
 }
 
 test "lockstep section: sample_stops marks the pin of an analog input" {

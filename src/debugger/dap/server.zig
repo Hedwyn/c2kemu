@@ -46,6 +46,7 @@ const expression = @import("../expression.zig");
 
 const watch_stream = @import("../../data_backends/watch.zig");
 const live_watch = @import("../../live_watch.zig");
+const ui_inputs = @import("../../ui_inputs.zig");
 const live_resolve = @import("../live_resolve.zig");
 
 const Control = control_mod.Control;
@@ -99,6 +100,8 @@ pub const Server = struct {
     hub: ?*watch_stream.Hub = null,
     /// Variable watches of the run, with `hub`.
     sampler: ?*live_watch.Sampler = null,
+    /// Pins the UI drives (`c2k/inputs/*`), set by `attachInputs`.
+    pin_inputs: ?*ui_inputs.Inputs = null,
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -309,6 +312,8 @@ pub const Server = struct {
             .@"c2k/watch/unsubscribe" => self.watchSubscribe(request, false),
             .@"c2k/watch/speed" => self.watchSpeed(request),
             .@"c2k/watch/figures" => self.watchFigures(request),
+            .@"c2k/inputs/list" => self.inputsList(request),
+            .@"c2k/inputs/set" => self.inputsSet(request),
             .@"c2k/watch/variable" => self.watchVariable(request),
             .@"c2k/watch/removeVariable" => self.watchRemoveVariable(request),
             .stackTrace => self.stackTrace(request),
@@ -359,6 +364,9 @@ pub const Server = struct {
         @"c2k/watch/unsubscribe",
         @"c2k/watch/speed",
         @"c2k/watch/figures",
+        /// Custom requests: pins driven by the UI (board file `[ui]`).
+        @"c2k/inputs/list",
+        @"c2k/inputs/set",
         @"c2k/watch/variable",
         @"c2k/watch/removeVariable",
         stackTrace,
@@ -1261,6 +1269,75 @@ pub const Server = struct {
         };
     }
 
+    /// The run exposes `inputs` to `c2k/inputs/*` requests until `ended`.
+    pub fn attachInputs(self: *Server, inputs: *ui_inputs.Inputs) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.pin_inputs = inputs;
+    }
+
+    fn acquireInputs(self: *Server, request: Request) ?*ui_inputs.Inputs {
+        const inputs: ?*ui_inputs.Inputs = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            switch (self.phase) {
+                .started, .configured => {},
+                else => break :blk null,
+            }
+            const inputs = self.pin_inputs orelse break :blk null;
+            self.users += 1;
+            break :blk inputs;
+        };
+        return inputs orelse {
+            self.fail(request, "no inputs: no run, or none exposed");
+            return null;
+        };
+    }
+
+    /// Custom request `c2k/inputs/list`: every GPIO and analog input of the
+    /// board. Each has `name` (`gpio.GPIO8`, `analog.A2`), `kind` (`gpio`,
+    /// `analog`), `owner` (`ui`: settable; `lockstep`, `board`: read-only),
+    /// `unit` (null, volts, without a scale), `min`, `max` and `value` (last
+    /// value set for the pins the UI drives); and `components`: the LEDs,
+    /// buttons and 7-segment displays of the board file (`kind`, `label`,
+    /// `pins`, `activeLow`).
+    fn inputsList(self: *Server, request: Request) void {
+        const inputs = self.acquireInputs(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var list: std.ArrayList(ui_inputs.Description) = .empty;
+        inputs.describe(arena, &list) catch return self.fail(request, "out of memory");
+        const Component = struct { kind: []const u8, label: []const u8, pins: []const []const u8, activeLow: bool };
+        const components = arena.alloc(Component, inputs.wiring.components.len) catch return self.fail(request, "out of memory");
+        for (components, inputs.wiring.components) |*out, component| out.* = .{
+            .kind = @tagName(component.kind),
+            .label = component.label,
+            .pins = component.pins,
+            .activeLow = component.active_low,
+        };
+        self.respond(request, .{ .inputs = list.items, .components = components });
+    }
+
+    /// Custom request `c2k/inputs/set`: `name` and `value` (0 or 1 for a GPIO
+    /// pin, the quantity of the pin for an analog one). Refused for a pin
+    /// another source owns. Applied at the next run slice.
+    fn inputsSet(self: *Server, request: Request) void {
+        const inputs = self.acquireInputs(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const Arguments = struct { name: []const u8, value: f64 };
+        const arguments = self.argumentsOf(request, Arguments, arena_state.allocator()) orelse return;
+        inputs.set(arguments.name, arguments.value) catch |err| return self.fail(request, switch (err) {
+            error.UnknownInput => "unknown input (c2k/inputs/list names them)",
+            error.NotDrivenByUi => "the pin has another source: the board file [ui] section hands a pin to the UI",
+            error.OutOfRange => "value outside the range of the pin",
+        });
+        self.respond(request, .{});
+    }
+
     /// The run exposes `hub` to `c2k/watch/*` requests until `ended`.
     pub fn attachWatch(self: *Server, hub: *watch_stream.Hub, sampler: *live_watch.Sampler) void {
         self.mutex.lockUncancelable(self.io);
@@ -1876,6 +1953,7 @@ pub const Server = struct {
         self.program = null;
         self.hub = null;
         self.sampler = null;
+        self.pin_inputs = null;
         if (self.phase != .closed) self.phase = .ended;
         self.changed.broadcast(self.io);
         // Requests under way finish with the run over (`Control.exit`

@@ -108,7 +108,7 @@ kanban-plugin: board
 - [ ] [[M16.7 Debugger panels]] #M16
 - [ ] [[M16.8 Layout persistence and commands]] #M16
 - [ ] [[M16.10 Peripheral register bitfields]] #M16
-- [ ] [[M16.9 Co-simulation panels]] #M16
+- [ ] [[M16.11 CAN log and command panel]] #M16
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
 - [ ] FMI FMU: Windows and macOS (start the emulator without POSIX calls, multi-platform archive from one build) and input clocks for inputs that must act at an exact time #M14
@@ -130,6 +130,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M16.9 Co-simulation panels]] #M16
 - [ ] [[M15.17 Example plant initial state]] #M15
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
 - [ ] [[M14.5 Plant plugin example and tutorial]] #M14

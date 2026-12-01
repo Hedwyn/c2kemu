@@ -43,6 +43,18 @@ than real time), `lagPs` (paced runs: how far behind the wall clock),
 (`running`, `stopped`, `exited`, `ended`). Figures are refreshed once per run
 slice.
 
+## Inputs
+
+Pins the board file hands to the front end (`[ui]`, see [Board file](board-file.md#ui-and-component)):
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/inputs/list` | | `inputs`: every GPIO and analog input of the board: `name` (`gpio.GPIO8`, `analog.A2`), `kind` (`gpio`, `analog`), `owner` (`ui`: settable; `lockstep`, `board`: read-only), `unit` (null for volts), `min`, `max`, `value` (last value set, the idle value before). `components`: `kind`, `label`, `pins`, `activeLow` |
+| `c2k/inputs/set` | `name`, `value`: 0 or 1 for a GPIO pin, the quantity (volts without a scale) for an analog one | |
+
+A request for a pin another source owns, an unknown pin or a value outside `min` to `max`
+fails. The value applies at the start of the next run slice.
+
 ## Variable watches
 
 Firmware variables are followed while the run goes on, as signals of the

@@ -1,0 +1,32 @@
+# LaunchPad driven from the UI (c2kemu-ui ... --board board_ui.toml): the
+# current sense (A2, 0.1 V/A around a 1.70 V zero level) is a slider of the
+# Inputs panel, in amperes; LED1 (GPIO23) and a button on GPIO12 are drawn by
+# the Board panel. The interlock is released (active low, pulled up). The
+# EEPROM on I2CA has no backing file: the settings are the defaults at every run.
+preset = "LAUNCHXL-F280049C"
+
+[analog_scale]
+A2 = { unit = "A", gain = 0.1, offset = 1.7 }
+
+[ui]
+inputs = ["analog.A2"]
+
+[[component]]
+kind = "led"
+pin = "GPIO23"
+label = "LED1"
+
+[[component]]
+kind = "button"
+pin = "GPIO12"
+label = "Button"
+active_low = true
+
+[gpio]
+GPIO8 = 1
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256" }

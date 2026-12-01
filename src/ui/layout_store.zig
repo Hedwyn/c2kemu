@@ -135,10 +135,10 @@ fn panelId(names: []const []const u8, name: []const u8) ?u8 {
 
 const testing = std.testing;
 
-const test_names = [_][]const u8{ "source", "console", "plot", "watch", "signals", "locals", "registers", "stack", "breakpoints", "flow", "memory", "postmortem", "peripherals" };
+const test_names = [_][]const u8{ "source", "console", "plot", "watch", "signals", "locals", "registers", "stack", "breakpoints", "flow", "memory", "postmortem", "peripherals", "inputs", "board" };
 
 fn testTree() !layout.Tree {
-    return layout.defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12 });
+    return layout.defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12, .inputs = 13, .board = 14 });
 }
 
 fn parseText(text: []const u8, report: ?*Report) !layout.Tree {
