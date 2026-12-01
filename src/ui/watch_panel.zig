@@ -23,6 +23,7 @@ const view_rule = @import("view_rule.zig");
 const watch_data = @import("watch_data.zig");
 const widgets = @import("widgets.zig");
 const model = @import("watch_model.zig");
+const panel_state = @import("panel_state.zig");
 
 const Session = session_mod.Session;
 const ViewRule = view_rule.ViewRule;
@@ -167,6 +168,22 @@ pub const List = struct {
         watch.root.expanded = true;
         self.next_watch += 1;
         self.watches.append(self.gpa, watch) catch watch.deinit(self.gpa);
+    }
+
+    /// Writes the watches as saved text. For the user list only: the other lists are fixed.
+    pub fn saveState(self: *const List, writer: *std.Io.Writer) !void {
+        std.debug.assert(self.kind == .user);
+        var texts: std.ArrayList([]const u8) = .empty;
+        defer texts.deinit(self.gpa);
+        for (self.watches.items) |watch| try texts.append(self.gpa, watch.text);
+        try panel_state.writeWatches(writer, texts.items);
+    }
+
+    /// Replaces the watches by `texts`. For the user list only.
+    pub fn loadState(self: *List, session: *Session, texts: []const []const u8) void {
+        std.debug.assert(self.kind == .user);
+        while (self.watches.items.len != 0) self.remove(session, self.watches.items[0].id);
+        for (texts) |text| _ = self.add(text);
     }
 
     /// Adds a watch from its text (expression and optional rule). Returns its id.

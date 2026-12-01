@@ -24,6 +24,7 @@ const view_rule = @import("view_rule.zig");
 const units = @import("units.zig");
 const session_mod = @import("session.zig");
 const widgets = @import("widgets.zig");
+const panel_state = @import("panel_state.zig");
 
 const Session = session_mod.Session;
 const ViewRule = view_rule.ViewRule;
@@ -107,6 +108,23 @@ const Plot = struct {
     }
 };
 
+/// A plot read from a layout file, waiting for its signals: sources only exist once a run is live.
+const SavedPlot = struct {
+    digital: bool,
+    group: []u8,
+    auto_y: bool,
+    /// Watch-style texts (label and rule) of the signals not yet found.
+    traces: std.ArrayList([]u8) = .empty,
+    /// The plot made for it once its first signal was found.
+    plot_id: ?u32 = null,
+
+    fn deinit(self: *SavedPlot, gpa: std.mem.Allocator) void {
+        gpa.free(self.group);
+        for (self.traces.items) |text| gpa.free(text);
+        self.traces.deinit(gpa);
+    }
+};
+
 const Job = struct {
     source: *history.History,
     /// Jobs of one source stay on one worker: its column cache is not shared.
@@ -127,6 +145,10 @@ pub const Panel = struct {
     gpa: std.mem.Allocator,
     plots: std.ArrayList(Plot) = .empty,
     next_plot_id: u32 = 1,
+    /// Plots loaded from a layout file, resolved against the sources of the run.
+    restore: std.ArrayList(SavedPlot) = .empty,
+    /// Source count at the last resolution attempt: sources are only searched again when it changes.
+    restore_sources_seen: usize = std.math.maxInt(usize),
     /// Time axis shared by all plots, in picoseconds. Plots are linked to these.
     x_min: f64 = 0,
     x_max: f64 = 10e9,
@@ -167,6 +189,8 @@ pub const Panel = struct {
     pub fn deinit(self: *Panel) void {
         for (self.plots.items) |*plot| plot.deinit(self.gpa);
         self.plots.deinit(self.gpa);
+        self.clearRestore();
+        self.restore.deinit(self.gpa);
         self.stops_scratch.deinit(self.gpa);
         self.jobs.deinit(self.gpa);
         self.pending.deinit(self.gpa);
@@ -258,6 +282,117 @@ pub const Panel = struct {
     pub fn clear(self: *Panel) void {
         for (self.plots.items) |*plot| plot.deinit(self.gpa);
         self.plots.clearRetainingCapacity();
+        self.clearRestore();
+    }
+
+    fn clearRestore(self: *Panel) void {
+        for (self.restore.items) |*saved| saved.deinit(self.gpa);
+        self.restore.clearRetainingCapacity();
+        self.restore_sources_seen = std.math.maxInt(usize);
+    }
+
+    // Layout file.
+
+    /// Writes the time window and the plots with their signals. Signals of a loaded file that no run has
+    /// provided yet are written too, so saving before a run does not lose them.
+    pub fn saveState(self: *const Panel, writer: *std.Io.Writer) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var specs: std.ArrayList(panel_state.PlotSpec) = .empty;
+        for (self.plots.items) |plot| {
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (plot.traces.items) |trace| {
+                var text: std.Io.Writer.Allocating = .init(scratch);
+                try view_rule.write(&text.writer, trace.nameText(), &trace.rule);
+                try texts.append(scratch, text.written());
+            }
+            try specs.append(scratch, .{ .digital = plot.digital, .group = std.mem.sliceTo(&plot.group, 0), .auto_y = plot.auto_y, .traces = texts.items });
+        }
+        for (self.restore.items) |saved| {
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (saved.traces.items) |text| try texts.append(scratch, text);
+            try specs.append(scratch, .{ .digital = saved.digital, .group = saved.group, .auto_y = saved.auto_y, .traces = texts.items });
+        }
+        try panel_state.writePlots(writer, .{ .following = self.following, .span_ps = self.span_ps, .plots = specs.items });
+    }
+
+    /// Replaces the plots by those of `state`; the signals are looked up by label as soon as a run has them.
+    pub fn loadState(self: *Panel, state: panel_state.PlotsState) !void {
+        self.clear();
+        self.following = state.following;
+        self.span_ps = state.span_ps;
+        for (state.plots) |spec| {
+            var saved: SavedPlot = .{ .digital = spec.digital, .group = try self.gpa.dupe(u8, spec.group), .auto_y = spec.auto_y };
+            errdefer saved.deinit(self.gpa);
+            for (spec.traces) |text| {
+                const copy = try self.gpa.dupe(u8, text);
+                errdefer self.gpa.free(copy);
+                try saved.traces.append(self.gpa, copy);
+            }
+            try self.restore.append(self.gpa, saved);
+        }
+    }
+
+    /// Adds the saved signals whose label a source of the run now carries. Not to be called with the data lock held.
+    fn resolveRestored(self: *Panel, session: *Session) void {
+        if (self.restore.items.len == 0) return;
+        {
+            session.data.lock();
+            defer session.data.unlock();
+            const count = session.data.sources.items.len;
+            if (count == self.restore_sources_seen) return;
+            self.restore_sources_seen = count;
+        }
+        var plot_index: usize = 0;
+        while (plot_index < self.restore.items.len) {
+            const saved = &self.restore.items[plot_index];
+            var i: usize = 0;
+            while (i < saved.traces.items.len) {
+                const parsed = view_rule.parse(saved.traces.items[i]) catch {
+                    self.gpa.free(saved.traces.orderedRemove(i));
+                    continue;
+                };
+                const source = self.findSource(session, parsed.expression) orelse {
+                    i += 1;
+                    continue;
+                };
+                const target = self.savedPlotIndex(saved) orelse {
+                    i += 1;
+                    continue;
+                };
+                self.addTrace(session, source, target, "", parsed.rule);
+                self.gpa.free(saved.traces.orderedRemove(i));
+            }
+            if (saved.traces.items.len == 0) {
+                saved.deinit(self.gpa);
+                _ = self.restore.orderedRemove(plot_index);
+            } else plot_index += 1;
+        }
+    }
+
+    fn findSource(self: *const Panel, session: *Session, label: []const u8) ?u16 {
+        _ = self;
+        session.data.lock();
+        defer session.data.unlock();
+        for (session.data.sources.items, 0..) |source, id| {
+            if (std.mem.eql(u8, source.label, label)) return @intCast(id);
+        }
+        return null;
+    }
+
+    /// Index of the plot made for `saved`, made on first use.
+    fn savedPlotIndex(self: *Panel, saved: *SavedPlot) ?usize {
+        if (saved.plot_id) |id| {
+            for (self.plots.items, 0..) |plot, index| if (plot.id == id) return index;
+        }
+        var plot: Plot = .{ .id = self.next_plot_id, .digital = saved.digital, .auto_y = saved.auto_y };
+        const length = @min(saved.group.len, view_rule.group_len - 1);
+        @memcpy(plot.group[0..length], saved.group[0..length]);
+        self.plots.append(self.gpa, plot) catch return null;
+        saved.plot_id = self.next_plot_id;
+        self.next_plot_id += 1;
+        return self.plots.items.len - 1;
     }
 
     // Frame.
@@ -269,6 +404,7 @@ pub const Panel = struct {
             widgets.textDim("No run.", .{});
             return;
         }
+        self.resolveRestored(session);
         if (self.plots.items.len == 0) {
             widgets.textDim("Drag a signal here from the Signals panel (or double-click it there).", .{});
             const area = zgui.getContentRegionAvail();
