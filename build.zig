@@ -75,8 +75,15 @@ pub fn build(b: *std.Build) void {
         imgui_mod.linkLibrary(raylib_artifact);
         imgui_mod.addIncludePath(b.path("third_party/rlimgui"));
         imgui_mod.addCMacro("NO_FONT_AWESOME", "");
+        // The pointer is followed even when the window reports no focus: tiling compositors flip the focus flag
+        // while the pointer rests on the window, and every click made in a frame without focus was lost.
+        imgui_mod.addCMacro("RLIMGUI_ALWAYS_TRACK_MOUSE", "");
         imgui_mod.addCSourceFile(.{
             .file = b.path("third_party/rlimgui/rlImGui.cpp"),
+            .flags = &.{"-fno-sanitize=undefined"},
+        });
+        imgui_mod.addCSourceFile(.{
+            .file = b.path("src/ui/implot_extra.cpp"),
             .flags = &.{"-fno-sanitize=undefined"},
         });
         const ui_exe = b.addExecutable(.{
@@ -327,6 +334,26 @@ pub fn build(b: *std.Build) void {
     ring_bench_cmd.has_side_effects = true;
     ring_bench_step.dependOn(&ring_bench_cmd.step);
 
+    // Plot decimation benchmark, always optimized: `zig build plot-bench`.
+    const plot_bench_exe = b.addExecutable(.{
+        .name = "plot_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/plot_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "history", .module = b.createModule(.{
+                .root_source_file = b.path("src/ui/history.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }) }},
+        }),
+    });
+    const plot_bench_step = b.step("plot-bench", "Report plot decimation time (16 traces of 10 M samples)");
+    const plot_bench_cmd = b.addRunArtifact(plot_bench_exe);
+    plot_bench_cmd.has_side_effects = true;
+    plot_bench_cmd.addPassthruArgs();
+    plot_bench_step.dependOn(&plot_bench_cmd.step);
+
     const audit_tests = b.addTest(.{ .root_module = audit_mod });
     const run_audit_tests = b.addRunArtifact(audit_tests);
     run_audit_tests.has_side_effects = true;
@@ -531,11 +558,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&fmu_pack_tests.step);
     test_step.dependOn(&b.addInstallFile(fmu_options_pack, "fmu/c2k_fmu_options.fmu").step);
     test_step.dependOn(&run_mod_tests.step);
-    const ui_layout_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/ui/layout.zig"),
-        .target = target,
-    }) }));
-    test_step.dependOn(&ui_layout_tests.step);
+    for ([_][]const u8{ "src/ui/layout.zig", "src/ui/history.zig", "src/ui/watch_data.zig", "src/ui/units.zig", "src/ui/view_rule.zig", "src/ui/synthetic.zig" }) |ui_test_file| {
+        const ui_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(ui_test_file),
+            .target = target,
+        }) }));
+        test_step.dependOn(&ui_tests.step);
+    }
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);
     test_step.dependOn(&run_semantic_tests.step);

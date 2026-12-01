@@ -1,0 +1,298 @@
+//! Panel layout of the UI: a split tree whose leaves are tab groups. The tree
+//! is solved into one rectangle per node for a window size; each leaf's
+//! rectangle is where the UI pins the window of its active panel. Split bars
+//! sit between siblings and can be dragged.
+//!
+//! No toolkit dependency: the solver only handles geometry, so window resizes
+//! and bar drags can be tested without a window.
+//!
+//! @date: 01.12.2026
+//! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
+
+const std = @import("std");
+
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn contains(self: Rect, px: f32, py: f32) bool {
+        return px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h;
+    }
+};
+
+pub const Axis = enum {
+    /// Children side by side: the split bar is vertical.
+    horizontal,
+    /// Children stacked: the split bar is horizontal.
+    vertical,
+};
+
+pub const Size = struct { w: f32, h: f32 };
+
+pub const NodeIndex = u16;
+
+pub const max_tabs = 8;
+
+pub const Node = union(enum) {
+    split: Split,
+    leaf: Leaf,
+
+    pub const Split = struct {
+        axis: Axis,
+        /// Share of the first child in the space left by the bar, within (0, 1).
+        ratio: f32,
+        first: NodeIndex,
+        second: NodeIndex,
+    };
+
+    /// Tab group: `panels` are panel identifiers of the application.
+    pub const Leaf = struct {
+        panels: [max_tabs]u8 = undefined,
+        panel_count: u8 = 0,
+        active: u8 = 0,
+        /// Smallest size the group can be given.
+        min: Size = .{ .w = 120, .h = 80 },
+
+        pub fn init(panels: []const u8) Leaf {
+            var leaf: Leaf = .{ .panel_count = @intCast(panels.len) };
+            @memcpy(leaf.panels[0..panels.len], panels);
+            return leaf;
+        }
+
+        pub fn activePanel(self: Leaf) ?u8 {
+            if (self.panel_count == 0) return null;
+            return self.panels[@min(self.active, self.panel_count - 1)];
+        }
+    };
+};
+
+pub const Tree = struct {
+    nodes: std.ArrayList(Node) = .empty,
+    root: NodeIndex = 0,
+    /// Thickness of the gap between siblings, where the bar is drawn.
+    bar: f32 = 6,
+
+    pub fn deinit(self: *Tree, gpa: std.mem.Allocator) void {
+        self.nodes.deinit(gpa);
+    }
+
+    pub fn addLeaf(self: *Tree, gpa: std.mem.Allocator, leaf: Node.Leaf) !NodeIndex {
+        try self.nodes.append(gpa, .{ .leaf = leaf });
+        return @intCast(self.nodes.items.len - 1);
+    }
+
+    pub fn addSplit(self: *Tree, gpa: std.mem.Allocator, axis: Axis, ratio: f32, first: NodeIndex, second: NodeIndex) !NodeIndex {
+        try self.nodes.append(gpa, .{ .split = .{ .axis = axis, .ratio = ratio, .first = first, .second = second } });
+        return @intCast(self.nodes.items.len - 1);
+    }
+
+    /// Smallest size of the subtree: sizes add up along the split axis (plus
+    /// the bar) and the largest minimum holds across it.
+    pub fn minSize(self: *const Tree, index: NodeIndex) Size {
+        switch (self.nodes.items[index]) {
+            .leaf => |leaf| return leaf.min,
+            .split => |split| {
+                const first = self.minSize(split.first);
+                const second = self.minSize(split.second);
+                return switch (split.axis) {
+                    .horizontal => .{ .w = first.w + self.bar + second.w, .h = @max(first.h, second.h) },
+                    .vertical => .{ .w = @max(first.w, second.w), .h = first.h + self.bar + second.h },
+                };
+            },
+        }
+    }
+
+    /// Rectangles of every node (`rects` has one entry per node) for `area`.
+    /// Under a window smaller than the minimum sizes, the leaves overflow
+    /// the area rather than shrink below their minimum.
+    pub fn solve(self: *const Tree, area: Rect, rects: []Rect) void {
+        std.debug.assert(rects.len >= self.nodes.items.len);
+        self.solveNode(self.root, area, rects);
+    }
+
+    fn solveNode(self: *const Tree, index: NodeIndex, area: Rect, rects: []Rect) void {
+        rects[index] = area;
+        const split = switch (self.nodes.items[index]) {
+            .leaf => return,
+            .split => |split| split,
+        };
+        const first_rect, const second_rect = self.childRects(split, area);
+        self.solveNode(split.first, first_rect, rects);
+        self.solveNode(split.second, second_rect, rects);
+    }
+
+    /// Rectangles of the two children of `split` laid in `area`: the ratio
+    /// applied to the space left by the bar, clamped to the minimum sizes.
+    fn childRects(self: *const Tree, split: Node.Split, area: Rect) struct { Rect, Rect } {
+        const first_min = self.minSize(split.first);
+        const second_min = self.minSize(split.second);
+        const horizontal = split.axis == .horizontal;
+        const total = if (horizontal) area.w else area.h;
+        const min_first = if (horizontal) first_min.w else first_min.h;
+        const min_second = if (horizontal) second_min.w else second_min.h;
+        const free = total - self.bar;
+        const wanted = free * split.ratio;
+        // Minimums win over the ratio; when they cannot both hold the first child keeps its minimum.
+        const size_first = if (free <= min_first + min_second) min_first else std.math.clamp(wanted, min_first, free - min_second);
+        const size_second = @max(free - size_first, min_second);
+        if (horizontal) return .{
+            .{ .x = area.x, .y = area.y, .w = size_first, .h = area.h },
+            .{ .x = area.x + size_first + self.bar, .y = area.y, .w = size_second, .h = area.h },
+        };
+        return .{
+            .{ .x = area.x, .y = area.y, .w = area.w, .h = size_first },
+            .{ .x = area.x, .y = area.y + size_first + self.bar, .w = area.w, .h = size_second },
+        };
+    }
+
+    /// The gap between the children of the split `index`, given its solved rectangles.
+    pub fn barRect(self: *const Tree, index: NodeIndex, rects: []const Rect) Rect {
+        const split = self.nodes.items[index].split;
+        const first = rects[split.first];
+        return switch (split.axis) {
+            .horizontal => .{ .x = first.x + first.w, .y = first.y, .w = self.bar, .h = first.h },
+            .vertical => .{ .x = first.x, .y = first.y + first.h, .w = first.w, .h = self.bar },
+        };
+    }
+
+    /// Moves the bar of the split `index` to the pointer coordinate `pointer`
+    /// (x for a horizontal split, y for a vertical one, window coordinates),
+    /// keeping both sides above their minimum. `rects` are the solved
+    /// rectangles of the current frame.
+    pub fn dragBar(self: *Tree, index: NodeIndex, pointer: f32, rects: []const Rect) void {
+        const split = &self.nodes.items[index].split;
+        const area = rects[index];
+        const horizontal = split.axis == .horizontal;
+        const origin = if (horizontal) area.x else area.y;
+        const total = if (horizontal) area.w else area.h;
+        const first_min = self.minSize(split.first);
+        const second_min = self.minSize(split.second);
+        const min_first = if (horizontal) first_min.w else first_min.h;
+        const min_second = if (horizontal) second_min.w else second_min.h;
+        const free = total - self.bar;
+        if (free <= min_first + min_second) return;
+        // The pointer holds the middle of the bar.
+        const size_first = std.math.clamp(pointer - origin - self.bar / 2, min_first, free - min_second);
+        split.ratio = size_first / free;
+    }
+};
+
+/// Default arrangement: source and console on the left, plots on the right over a group of watches and signals.
+pub fn defaultTree(gpa: std.mem.Allocator, panels: struct { source: u8, console: u8, plot: u8, watch: u8, signals: u8 }) !Tree {
+    var tree: Tree = .{};
+    errdefer tree.deinit(gpa);
+    const source = try tree.addLeaf(gpa, .init(&.{panels.source}));
+    const console = try tree.addLeaf(gpa, .init(&.{panels.console}));
+    const left = try tree.addSplit(gpa, .vertical, 0.7, source, console);
+    const plot = try tree.addLeaf(gpa, .init(&.{panels.plot}));
+    const watch = try tree.addLeaf(gpa, .init(&.{ panels.watch, panels.signals }));
+    const right = try tree.addSplit(gpa, .vertical, 0.6, plot, watch);
+    tree.root = try tree.addSplit(gpa, .horizontal, 0.5, left, right);
+    return tree;
+}
+
+const testing = std.testing;
+
+fn testTree() !Tree {
+    return defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .signals = 4 });
+}
+
+fn expectTiled(tree: *const Tree, rects: []const Rect, area: Rect) !void {
+    // Siblings never overlap and a split's children plus its bar fill the split.
+    for (tree.nodes.items, 0..) |node, i| {
+        const split = switch (node) {
+            .leaf => continue,
+            .split => |split| split,
+        };
+        const parent = rects[i];
+        const a = rects[split.first];
+        const b = rects[split.second];
+        switch (split.axis) {
+            .horizontal => {
+                try testing.expectApproxEqAbs(parent.x, a.x, 0.01);
+                try testing.expectApproxEqAbs(a.x + a.w + tree.bar, b.x, 0.01);
+                try testing.expectApproxEqAbs(parent.x + parent.w, b.x + b.w, 0.01);
+            },
+            .vertical => {
+                try testing.expectApproxEqAbs(parent.y, a.y, 0.01);
+                try testing.expectApproxEqAbs(a.y + a.h + tree.bar, b.y, 0.01);
+                try testing.expectApproxEqAbs(parent.y + parent.h, b.y + b.h, 0.01);
+            },
+        }
+    }
+    try testing.expectEqual(area, rects[tree.root]);
+}
+
+test "solve tiles the window" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    var rects: [16]Rect = undefined;
+    const area: Rect = .{ .x = 0, .y = 30, .w = 1280, .h = 740 };
+    tree.solve(area, &rects);
+    try expectTiled(&tree, &rects, area);
+}
+
+test "resize keeps ratios" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    var rects: [16]Rect = undefined;
+    tree.solve(.{ .x = 0, .y = 0, .w = 1000, .h = 800 }, &rects);
+    const split = tree.nodes.items[tree.root].split;
+    const before = rects[split.first].w / (1000 - tree.bar);
+    tree.solve(.{ .x = 0, .y = 0, .w = 1800, .h = 500 }, &rects);
+    try testing.expectApproxEqAbs(before, rects[split.first].w / (1800 - tree.bar), 0.001);
+    try expectTiled(&tree, &rects, .{ .x = 0, .y = 0, .w = 1800, .h = 500 });
+}
+
+test "drag follows the pointer" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    var rects: [16]Rect = undefined;
+    const area: Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    tree.solve(area, &rects);
+    tree.dragBar(tree.root, 300, &rects);
+    tree.solve(area, &rects);
+    const bar = tree.barRect(tree.root, &rects);
+    try testing.expectApproxEqAbs(300, bar.x + bar.w / 2, 0.01);
+}
+
+test "drag stops at minimum sizes" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    var rects: [16]Rect = undefined;
+    const area: Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    tree.solve(area, &rects);
+    const split = tree.nodes.items[tree.root].split;
+    const first_min = tree.minSize(split.first).w;
+    tree.dragBar(tree.root, -500, &rects);
+    tree.solve(area, &rects);
+    try testing.expectApproxEqAbs(first_min, rects[split.first].w, 0.01);
+    tree.dragBar(tree.root, 5000, &rects);
+    tree.solve(area, &rects);
+    try testing.expectApproxEqAbs(tree.minSize(split.second).w, rects[split.second].w, 0.01);
+}
+
+test "small window overflows at minimum sizes" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    var rects: [16]Rect = undefined;
+    tree.solve(.{ .x = 0, .y = 0, .w = 100, .h = 100 }, &rects);
+    for (tree.nodes.items, 0..) |node, i| switch (node) {
+        .leaf => |leaf| {
+            try testing.expect(rects[i].w >= leaf.min.w - 0.01);
+            try testing.expect(rects[i].h >= leaf.min.h - 0.01);
+        },
+        .split => {},
+    };
+}
+
+test "minimum size adds up along the axis" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    const min = tree.minSize(tree.root);
+    try testing.expectApproxEqAbs(120 + tree.bar + 120, min.w, 0.01);
+    try testing.expectApproxEqAbs(80 + tree.bar + 80, min.h, 0.01);
+}

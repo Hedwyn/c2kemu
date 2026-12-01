@@ -6,6 +6,7 @@ kanban-plugin: board
 
 ## Backlog
 
+- [ ] Plot panel follow-ups of [[M16.4 Plot panel]]: frame time measured with synthetic data only (a live 16-trace run at full speed is not), most of the frame is rlImGui submitting triangles one vertex call at a time (a buffer-based backend would cut it), view rule text form and per-source decode override in [[M16.5 Watch panel and view rules]], variable watch mode choice in a dialog (today `expression@symbol`), plots and traces not kept across runs or sessions ([[M16.8 Layout persistence and commands]]), no UI test drives drag and drop or the cursor #M16
 - [ ] UI shell follow-ups of [[M16.3 UI skeleton]]: reset (the DAP adapter has no `restart`; today stop and open again), recent files and run configurations kept across sessions (in-memory only; with the layout in [[M16.8 Layout persistence and commands]]), a UI-started emulator is not killed when the UI is killed (only on a normal close), zgui `textWrapped`, `labelText`, `textDisabled`, tree nodes and tooltips do not build with Zig 0.17 (`std.fmt.bufPrintZ` in zgui's `formatZ`: patch zgui or wrap them before using these in panels), high-DPI scaling of fonts #M16
 - [ ] Live variable sampling follow-ups of [[M16.2 Live variable sampling]]: cost of a `trigger` hit (about 5.9 k host cycles: block exit, one slow-path instruction, re-entry; a hit inline in the decoded block would make 50 kHz ISRs nearly free), VCD export writes late plugin events at the last timestamp (the stream sorts them), `buck_plant.c` publishes no signals, trigger samples are not taken while single-stepping through the address, write-watch streaming stays in the UI backlog #M16
 - [ ] Watch stream follow-ups of [[M16.1 Watch protocol]]: attach in FMU runs (`src/fmu` has no DAP path), value of a signal at subscription time mid-run (last value per signal on the bus) #M16
@@ -100,7 +101,6 @@ kanban-plugin: board
 ## Todo
 
 - [ ] [[M16 Debugger and co-simulation UI]] #M16
-- [ ] [[M16.4 Plot panel]] #M16
 - [ ] [[M16.5 Watch panel and view rules]] #M16
 - [ ] [[M16.6 Source view]] #M16
 - [ ] [[M16.7 Debugger panels]] #M16
@@ -146,6 +146,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M16.4 Plot panel]] #M16
 - [x] [[M16.3 UI skeleton]] #M16
 - [x] [[M16.2 Live variable sampling]] #M16
 - [x] [[M16.1 Watch protocol]] #M16

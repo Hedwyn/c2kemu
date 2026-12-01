@@ -560,7 +560,11 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = try parseOptions(args);
 
-    rl.setConfigFlags(.{ .window_resizable = true });
+    // HiDPI: window size and pointer in logical units, the framebuffer in pixels. Without the flag, raylib sized
+    // the window in pixels while Wayland reported the pointer in logical units (150 % scaling: clicks landed 1.5
+    // times off). With it raylib applies each platform's own rule (compositor scaling on Wayland, window scaled
+    // to the monitor on Windows and X11).
+    rl.setConfigFlags(.{ .window_resizable = true, .window_highdpi = true });
     rl.initWindow(1280, 800, "c2kemu-ui");
     defer rl.closeWindow();
     rl.setTargetFPS(60);

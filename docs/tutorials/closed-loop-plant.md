@@ -179,6 +179,33 @@ The current of phase 3 rises, the others fall, and the series resistance evens
 them out over the following 30 ms (time constant L/R of 11 ms). The firmware
 does not balance the phases.
 
+### Watch it live in the UI
+
+The [native UI](../how-to/ui.md) plots the same run while it goes on, with no
+waveform file. Build it next to the emulator (`zig build ui`; the emulator
+with the plugins of this tutorial must be the `c2kemu` beside it) and start it
+on the board file:
+
+```
+zig-out/bin/c2kemu-ui examples/control_loop/f28004x/control_loop.out \
+    --board examples/control_loop/board_plant.toml
+```
+
+Run it, then in the Signals panel double-click `gpio.GPIO0`, `gpio.GPIO2` and
+`gpio.GPIO4` (the three gates, on a digital plot), then `buck_plant.il1_mA`,
+`il2_mA`, `il3_mA` and `vout_mV` (an analog plot). Type `current_a` in the
+variable field to add the firmware's own filtered current measurement; it is
+in amperes, so right-click its name and set the scale to 1000 to put it on the
+milliampere axis of the plant. To start from the first gate edge, add the
+signals while the run is held at its entry point, before pressing Run.
+
+The plots follow the newest 10 ms. Pause to stop the run and inspect it: pan
+and zoom with the mouse, or press *Fit* to see everything held. A middle click
+places the time cursor, which reads each trace at that instant, with the time
+of its nearest edge to the picosecond: put it on a gate edge to see the plant
+current change slope at the same time. With the `board_step.toml` of the next
+section, the load step shows as soon as the run passes 40 ms.
+
 ## 5. A load step
 
 Add a load step at 40 ms, from 1.2 to 0.6 ohm, to a copy of the board file, and
