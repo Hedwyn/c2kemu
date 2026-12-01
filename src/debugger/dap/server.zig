@@ -39,6 +39,8 @@ const sources = @import("sources.zig");
 const control_mod = @import("../control.zig");
 const points = @import("../points.zig");
 const program_mod = @import("../program.zig");
+const register_map = @import("../register_map.zig");
+const device_mod = @import("../../device/root.zig");
 const stepping = @import("../stepping.zig");
 const expression = @import("../expression.zig");
 
@@ -91,6 +93,8 @@ pub const Server = struct {
     control: ?*Control = null,
     /// Debug information of the run, with `control`.
     program: ?*const Program = null,
+    /// Peripheral instances of the device (`c2k/peripherals`), set by `attachDevice`.
+    peripheral_set: ?*const device_mod.PeripheralSet = null,
     /// Sample stream of the run (`c2k/watch/*`), set by `attachWatch`.
     hub: ?*watch_stream.Hub = null,
     /// Variable watches of the run, with `hub`.
@@ -297,6 +301,8 @@ pub const Server = struct {
             .breakpointLocations => self.breakpointLocations(request),
             .@"c2k/locate" => self.locateSymbol(request),
             .@"c2k/controlFlowHistory" => self.controlFlowHistory(request),
+            .@"c2k/peripherals" => self.peripheralList(request),
+            .@"c2k/peripheralRegisters" => self.peripheralRegisters(request),
             .@"c2k/watch/open" => self.watchOpen(request),
             .@"c2k/watch/sources" => self.watchSources(request),
             .@"c2k/watch/subscribe" => self.watchSubscribe(request, true),
@@ -342,6 +348,8 @@ pub const Server = struct {
         disassemble,
         breakpointLocations,
         @"c2k/locate",
+        @"c2k/peripherals",
+        @"c2k/peripheralRegisters",
         /// Custom request: the control-flow history (`--history`).
         @"c2k/controlFlowHistory",
         /// Custom requests: the live sample stream (`data_backends/watch.zig`).
@@ -1516,6 +1524,78 @@ pub const Server = struct {
         self.respond(request, .{ .entries = job.entries orelse return self.fail(request, "out of memory") });
     }
 
+    /// The run exposes the peripheral instances of `set` to `c2k/peripherals` requests.
+    pub fn attachDevice(self: *Server, set: *const device_mod.PeripheralSet) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.peripheral_set = set;
+    }
+
+    /// Custom request `c2k/peripherals`: the peripheral instances with a known register table,
+    /// `{instances: [{peripheral, instance, base, registers}]}` (`base` as `0x......` word address,
+    /// `registers` the count). Needs no stopped CPU.
+    fn peripheralList(self: *Server, request: Request) void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const set = self.peripheral_set orelse return self.fail(request, "no device description");
+        const list = register_map.groups(arena, set) catch return self.fail(request, "out of memory");
+        const Item = struct { peripheral: []const u8, instance: []const u8, base: []const u8, registers: usize };
+        const items = arena.alloc(Item, list.len) catch return self.fail(request, "out of memory");
+        for (list, items) |group, *item| item.* = .{
+            .peripheral = group.peripheral,
+            .instance = group.instance,
+            .base = std.fmt.allocPrint(arena, "0x{x:0>6}", .{group.base}) catch return self.fail(request, "out of memory"),
+            .registers = group.registers.len,
+        };
+        self.respond(request, .{ .instances = items });
+    }
+
+    /// Custom request `c2k/peripheralRegisters` (`instance`): the registers of one instance with their
+    /// current values, read without side effects: `{registers: [{name, address, width, value, reset,
+    /// readOnly, w1c, writeOnly}]}`, address as `0x......` word address, masks and values as integers.
+    fn peripheralRegisters(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { instance: []const u8 };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const set = self.peripheral_set orelse return self.fail(request, "no device description");
+        const list = register_map.groups(arena, set) catch return self.fail(request, "out of memory");
+        const group = register_map.find(list, arguments.instance) orelse return self.fail(request, "unknown peripheral instance");
+        const Item = struct { name: []const u8, address: []const u8, width: u8, value: ?u32, reset: u32, readOnly: u32, w1c: u32, writeOnly: u32 };
+        const items = arena.alloc(Item, group.registers.len) catch return self.fail(request, "out of memory");
+        for (group.registers, items) |register, *item| item.* = .{
+            .name = register.name,
+            .address = std.fmt.allocPrint(arena, "0x{x:0>6}", .{group.base + register.offset}) catch return self.fail(request, "out of memory"),
+            .width = if (register.width == .w32) 32 else 16,
+            .value = null,
+            .reset = register.reset,
+            .readOnly = register.read_only,
+            .w1c = register.w1c,
+            .writeOnly = register.write_only,
+        };
+        const Job = struct {
+            group: register_map.Group,
+            items: []Item,
+
+            fn run(job: *@This(), control: *Control) void {
+                const mem = control.cpu.mem;
+                for (job.group.registers, job.items) |register, *item| {
+                    const address: u22 = @intCast(job.group.base + register.offset);
+                    item.value = if (register.width == .w32)
+                        (mem.peek32(address) catch null)
+                    else if (mem.peek16(address)) |word| word else |_| null;
+                }
+            }
+        };
+        var job: Job = .{ .group = group, .items = items };
+        target.inspect(&job);
+        self.respond(request, .{ .registers = items });
+    }
+
     fn stackTrace(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
         defer self.release();
@@ -2072,6 +2152,7 @@ fn testEmulation(server: *Server) !void {
     var output: Server.OutputWriter = .init(server, "stdout", &output_buffer);
     var program = try Program.init(testing.allocator, &.{&image.elf.?});
     defer program.deinit(testing.allocator);
+    server.attachDevice(&test_device.peripherals);
     server.started(&control, &program);
 
     var running = try control.waitResume(.entry);
@@ -2560,5 +2641,50 @@ test "scripted client: locals, globals, struct members, watches, setVariable" {
     _ = try client.event("exited");
     _ = try client.event("terminated");
     _ = try successBody(&client, disconnect_seq);
+    try session.finish();
+}
+
+test "scripted client: peripheral registers list instances and read values" {
+    var session: Session = undefined;
+    session.emulation_result = {};
+    const port = try session.start();
+    var client: Client = undefined;
+    try client.connect(port);
+    defer client.deinit();
+
+    _ = try successBody(&client, try client.request("initialize", .{ .adapterID = "c2kemu" }));
+    _ = try successBody(&client, try client.request("launch", .{ .program = "led_blink.out", .max_cycles = 100_000_000 }));
+    _ = try client.event("initialized");
+    _ = try successBody(&client, try client.request("setInstructionBreakpoints", .{
+        .breakpoints = .{.{ .instructionReference = "main" }},
+    }));
+    _ = try successBody(&client, try client.request("configurationDone", null));
+    _ = try client.event("stopped");
+
+    const list = try successBody(&client, try client.request("c2k/peripherals", null));
+    var found_timer = false;
+    for (list.get("instances").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("instance").?.string, "TIMER0")) found_timer = true;
+    }
+    try testing.expect(found_timer);
+
+    const body = try successBody(&client, try client.request("c2k/peripheralRegisters", .{ .instance = "TIMER0" }));
+    var checked = false;
+    for (body.get("registers").?.array.items) |item| {
+        const register = item.object;
+        if (!std.mem.eql(u8, register.get("name").?.string, "PRD")) continue;
+        try testing.expectEqual(@as(i64, 32), register.get("width").?.integer);
+        try testing.expectEqual(@as(i64, 0xFFFF_FFFF), register.get("reset").?.integer);
+        try testing.expect(register.get("value").? != .null);
+        checked = true;
+    }
+    try testing.expect(checked);
+    const failure = try client.response(try client.request("c2k/peripheralRegisters", .{ .instance = "NOPE" }));
+    try testing.expect(!failure.get("success").?.bool);
+
+    const disconnect_seq = try client.request("disconnect", .{ .terminateDebuggee = true });
+    _ = try client.event("exited");
+    _ = try client.event("terminated");
+    try testing.expect((try client.response(disconnect_seq)).get("success").?.bool);
     try session.finish();
 }

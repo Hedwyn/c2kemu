@@ -731,6 +731,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.ended(exit_code);
     };
     if (session.dap) |server| {
+        server.attachDevice(&device.peripherals);
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         server.started(&control, &program);
         session.started = true;

@@ -45,7 +45,7 @@ pub const Figures = struct {
     subscribed: u32 = 0,
 };
 
-pub const StopReason = enum { other, entry, step, breakpoint, data_breakpoint, pause };
+pub const StopReason = enum { other, entry, step, breakpoint, data_breakpoint, pause, exception };
 
 pub const Snapshot = struct {
     state: RunState = .idle,
@@ -59,6 +59,9 @@ pub const Snapshot = struct {
     stops: u32 = 0,
     /// Why the last stop happened.
     stop_reason: StopReason = .other,
+    /// Description of the last stop (`illegal instruction`, `NMI`, `write at 0x...`), empty when none.
+    stop_description: [96]u8 = undefined,
+    stop_description_len: u8 = 0,
     /// False when the run mode sets the speed (paced, lockstep).
     speed_adjustable: bool = true,
     /// Text of the last failure or notice.
@@ -66,6 +69,10 @@ pub const Snapshot = struct {
     message_len: u8 = 0,
     /// Incremented at every change, for the UI to redraw.
     generation: u64 = 0,
+
+    pub fn stopDescription(self: *const Snapshot) []const u8 {
+        return self.stop_description[0..self.stop_description_len];
+    }
 
     pub fn text(self: *const Snapshot) []const u8 {
         return self.message[0..self.message_len];
@@ -83,6 +90,7 @@ fn stopReasonOf(body: ?json.Value) StopReason {
         .{ "instruction breakpoint", StopReason.breakpoint },
         .{ "data breakpoint", StopReason.data_breakpoint },
         .{ "pause", StopReason.pause },
+        .{ "exception", StopReason.exception },
     };
     inline for (names) |pair| if (std.mem.eql(u8, reason, pair[0])) return pair[1];
     return .other;
@@ -561,6 +569,11 @@ pub const Session = struct {
                 self.mutex.lockUncancelable(self.io);
                 self.snapshot_state.stops +%= 1;
                 self.snapshot_state.stop_reason = stopReasonOf(object.get("body"));
+                const described = if (object.get("body")) |body| (if (body == .object) stringOf(body.object.get("description")) else null) else null;
+                const description = described orelse "";
+                const size = @min(description.len, self.snapshot_state.stop_description.len);
+                @memcpy(self.snapshot_state.stop_description[0..size], description[0..size]);
+                self.snapshot_state.stop_description_len = @intCast(size);
                 self.mutex.unlock(self.io);
                 self.setState(.held);
                 self.poll_once.store(true, .release);

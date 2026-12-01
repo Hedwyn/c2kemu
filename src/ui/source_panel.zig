@@ -20,6 +20,7 @@ const json = std.json;
 const zgui = @import("zgui");
 const debug_state = @import("debug_state.zig");
 const flow_panel = @import("flow_panel.zig");
+const postmortem_panel = @import("postmortem_panel.zig");
 const lexer = @import("lexer.zig");
 const model = @import("source_model.zig");
 const session_mod = @import("session.zig");
@@ -1397,6 +1398,12 @@ pub const Panel = struct {
         self.flow_wanted = true;
         if (zgui.button("Refresh", .{})) self.flow_stop = std.math.maxInt(u32);
         if (flow_panel.draw(self.flow.items)) |click| self.locateAddress(session, click.address);
+    }
+
+    /// Post-mortem panel (shares the history entries of the History panel).
+    pub fn drawPostmortem(self: *Panel, session: *Session, snapshot: *const session_mod.Snapshot) void {
+        self.flow_wanted = true;
+        if (postmortem_panel.draw(snapshot, self.state, self.flow.items)) |address| self.locateAddress(session, address);
     }
 
     /// Breakpoints panel: line, function and instruction breakpoints and the exceptions to stop on.

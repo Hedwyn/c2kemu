@@ -107,6 +107,7 @@ kanban-plugin: board
 - [ ] Source view follow-ups of [[M16.6 Source view]]: no click-driven test (checked by screenshots; gutter path exercised through `--break`), DWARF overlay limited to go-to-definition of functions (`c2k/locate`; no colouring of globals/locals/enums, no go-to for variables), disassembly coloured by the assembly lexer instead of decoder operands, no FreeType rasterizer, run to cursor and frame selection not exercised by hand, find highlights only the current match #M16
 - [ ] [[M16.7 Debugger panels]] #M16
 - [ ] [[M16.8 Layout persistence and commands]] #M16
+- [ ] [[M16.10 Peripheral register bitfields]] #M16
 - [ ] [[M16.9 Co-simulation panels]] #M16
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14

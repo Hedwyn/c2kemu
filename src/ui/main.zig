@@ -20,6 +20,7 @@ const plot_panel = @import("plot_panel.zig");
 const signal_browser = @import("signal_browser.zig");
 const watch_panel = @import("watch_panel.zig");
 const source_panel = @import("source_panel.zig");
+const peripheral_panel = @import("peripheral_panel.zig");
 const console_panel = @import("console_panel.zig");
 const memory_panel = @import("memory_panel.zig");
 const call_stack_panel = @import("call_stack_panel.zig");
@@ -54,6 +55,8 @@ const Panel = enum(u8) {
     breakpoints,
     flow,
     memory,
+    postmortem,
+    peripherals,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -68,6 +71,8 @@ const Panel = enum(u8) {
             .breakpoints => "Breakpoints",
             .flow => "History",
             .memory => "Memory",
+            .postmortem => "Post-mortem",
+            .peripherals => "Peripherals",
         };
     }
 };
@@ -117,6 +122,7 @@ const App = struct {
     debug: debug_state.State,
     memory: memory_panel.Panel,
     console: console_panel.Panel,
+    peripherals: peripheral_panel.Panel,
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -315,6 +321,8 @@ fn drawPanel(app: *App, panel: Panel) void {
         .breakpoints => app.source.drawBreakpoints(&app.session),
         .flow => app.source.drawFlow(&app.session),
         .memory => app.memory.draw(&app.session, snap),
+        .postmortem => app.source.drawPostmortem(&app.session, snap),
+        .peripherals => app.peripherals.draw(),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -405,6 +413,7 @@ fn frame(app: *App) void {
     app.source.pump(&app.session, &app.snapshot);
     app.memory.pump(&app.session, &app.snapshot);
     app.console.pump(&app.session);
+    app.peripherals.pump(&app.session, &app.snapshot);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -634,6 +643,7 @@ pub fn main(init: std.process.Init) !void {
         .debug = .init(gpa),
         .memory = .init(gpa),
         .console = .init(gpa),
+        .peripherals = .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, .{
             .source = @intFromEnum(Panel.source),
@@ -647,6 +657,8 @@ pub fn main(init: std.process.Init) !void {
             .breakpoints = @intFromEnum(Panel.breakpoints),
             .flow = @intFromEnum(Panel.flow),
             .memory = @intFromEnum(Panel.memory),
+            .postmortem = @intFromEnum(Panel.postmortem),
+            .peripherals = @intFromEnum(Panel.peripherals),
         }),
     };
     defer app.tree.deinit(gpa);
@@ -655,6 +667,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.debug.deinit();
     defer app.memory.deinit();
     defer app.console.deinit();
+    defer app.peripherals.deinit();
     app.source.bind(&app.debug);
     app.watches.bind(&app.debug);
     defer app.watches.deinit();

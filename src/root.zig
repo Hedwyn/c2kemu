@@ -44,6 +44,7 @@ pub const dwarf_variables = @import("debugger/dwarf/variables.zig");
 pub const unwind = @import("debugger/unwind.zig");
 pub const debug_points = @import("debugger/points.zig");
 pub const debug_history = @import("debugger/history.zig");
+pub const register_map = @import("debugger/register_map.zig");
 pub const debug_postmortem = @import("debugger/postmortem.zig");
 pub const debug_control = @import("debugger/control.zig");
 pub const debug_state = @import("debugger/state.zig");

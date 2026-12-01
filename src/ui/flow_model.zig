@@ -61,6 +61,17 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8, entries: *std.ArrayList(E
     }
 }
 
+/// Index of the newest interrupt entry of `entries` (oldest first): the instruction a trap was taken at is its
+/// source. Null when the history holds none.
+pub fn lastInterrupt(entries: []const Entry) ?usize {
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        if (std.mem.eql(u8, entries[index].kind, "interrupt")) return index;
+    }
+    return null;
+}
+
 const testing = std.testing;
 
 test "parse keeps the entries and their names" {
@@ -80,4 +91,20 @@ test "parse keeps the entries and their names" {
     try testing.expectEqualStrings("0x008014", entries.items[1].target);
     parse(testing.allocator, "{\"entries\":[]}", &entries);
     try testing.expectEqual(0, entries.items.len);
+}
+
+test "lastInterrupt finds the newest interrupt entry" {
+    var entries: std.ArrayList(Entry) = .empty;
+    defer {
+        freeEntries(testing.allocator, &entries);
+        entries.deinit(testing.allocator);
+    }
+    try testing.expect(lastInterrupt(entries.items) == null);
+    parse(testing.allocator,
+        \\{"entries":[{"cycle":1,"kind":"interrupt","source":"0x1","target":"0x2"},
+        \\{"cycle":2,"kind":"call","source":"0x3","target":"0x4"},
+        \\{"cycle":3,"kind":"interrupt","source":"0x5","target":"0x6"},
+        \\{"cycle":4,"kind":"return","source":"0x7","target":"0x8"}]}
+    , &entries);
+    try testing.expectEqual(2, lastInterrupt(entries.items).?);
 }
