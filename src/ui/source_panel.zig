@@ -19,6 +19,7 @@ const std = @import("std");
 const json = std.json;
 const zgui = @import("zgui");
 const debug_state = @import("debug_state.zig");
+const flow_panel = @import("flow_panel.zig");
 const lexer = @import("lexer.zig");
 const model = @import("source_model.zig");
 const session_mod = @import("session.zig");
@@ -51,6 +52,7 @@ const listing_before = 40;
 const listing_after = 120;
 const max_inline_values = 8;
 const call_stack_levels = 32;
+const flow_entries = 256;
 
 pub const Mode = enum { source, disassembly, mixed };
 
@@ -131,7 +133,7 @@ const File = struct {
     }
 };
 
-const RequestKind = enum { stack, source_text, locations, breakpoints, listing, locate, hover, inline_value, instruction_breakpoints, function_breakpoints, exceptions };
+const RequestKind = enum { stack, source_text, locations, breakpoints, listing, locate, hover, inline_value, instruction_breakpoints, function_breakpoints, exceptions, flow };
 
 const Request = struct {
     kind: RequestKind,
@@ -231,6 +233,10 @@ pub const Panel = struct {
     listing_after: u32 = listing_after,
     /// Where the listing is centred; empty: the selected frame.
     listing_target: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    /// Control-flow history of the last stop, asked for once the panel is drawn.
+    flow: std.ArrayList(flow_panel.Entry) = .empty,
+    flow_stop: u32 = std.math.maxInt(u32),
+    flow_wanted: bool = false,
     function_breakpoints: std.ArrayList(FunctionBreakpoint) = .empty,
     function_breakpoints_dirty: bool = false,
     function_input: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
@@ -273,6 +279,8 @@ pub const Panel = struct {
         self.listing_arena.deinit();
         self.instruction_breakpoints.deinit(self.gpa);
         self.function_breakpoints.deinit(self.gpa);
+        flow_panel.freeEntries(self.gpa, &self.flow);
+        self.flow.deinit(self.gpa);
     }
 
     // Files.
@@ -380,6 +388,11 @@ pub const Panel = struct {
             @memcpy(self.listing_target[0..size], trimmed[0..size]);
             self.listing_dirty = true;
         }
+    }
+
+    fn locateAddress(self: *Panel, session: *Session, address: []const u8) void {
+        const tag = self.track(.{ .kind = .locate });
+        session.call("c2k/locate", .{ .address = address }, tag);
     }
 
     fn locate(self: *Panel, session: *Session, name: []const u8) void {
@@ -721,6 +734,8 @@ pub const Panel = struct {
             self.instruction_breakpoints_dirty = self.instruction_breakpoints.items.len > 0;
             self.function_breakpoints_dirty = self.function_breakpoints.items.len > 0;
             self.exceptions_dirty = true;
+            flow_panel.freeEntries(self.gpa, &self.flow);
+            self.flow_stop = std.math.maxInt(u32);
             self.freeRequests();
         }
         const linked = snapshot.state == .held or snapshot.state == .running;
@@ -742,6 +757,11 @@ pub const Panel = struct {
             self.inline_values.clearRetainingCapacity();
             const tag = self.track(.{ .kind = .stack, .stop = snapshot.stops });
             session.call("stackTrace", .{ .threadId = 1, .startFrame = 0, .levels = call_stack_levels }, tag);
+        }
+        if (snapshot.state == .held and self.flow_wanted and self.flow_stop != snapshot.stops) {
+            self.flow_stop = snapshot.stops;
+            const tag = self.track(.{ .kind = .flow, .stop = snapshot.stops });
+            session.call("c2k/controlFlowHistory", .{ .count = flow_entries }, tag);
         }
         // Files shown or opened: their lines with code, once.
         if (self.current) |file| if (!file.code_asked) {
@@ -834,6 +854,7 @@ pub const Panel = struct {
                 self.inline_values.append(self.gpa, value) catch {};
             },
             .instruction_breakpoints, .function_breakpoints, .exceptions => {},
+            .flow => if (reply.ok and request.stop == self.flow_stop) flow_panel.parse(self.gpa, reply.text, &self.flow),
         }
     }
 
@@ -1369,6 +1390,13 @@ pub const Panel = struct {
     fn toggleInstructionBreakpointAndSync(self: *Panel, session: *Session, address: u32) void {
         self.toggleInstructionBreakpoint(address);
         self.syncBreakpoints(session);
+    }
+
+    /// Control-flow history panel.
+    pub fn drawFlow(self: *Panel, session: *Session) void {
+        self.flow_wanted = true;
+        if (zgui.button("Refresh", .{})) self.flow_stop = std.math.maxInt(u32);
+        if (flow_panel.draw(self.flow.items)) |click| self.locateAddress(session, click.address);
     }
 
     /// Breakpoints panel: line, function and instruction breakpoints and the exceptions to stop on.

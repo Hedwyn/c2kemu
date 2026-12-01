@@ -1203,18 +1203,24 @@ pub const Server = struct {
         self.respond(request, .{ .breakpoints = list.items });
     }
 
-    /// Custom request `c2k/locate` (`name`): the source position of a function, `{source, line}`, or a failure
-    /// when the program has no such function with line information.
+    /// Custom request `c2k/locate` (`name` of a function, or `address` as hex text): the source position,
+    /// `{source, line}`, or a failure when the program has no such function or no line information there.
     fn locateSymbol(self: *Server, request: Request) void {
         const target = self.acquire(request) orelse return;
         defer self.release();
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const Arguments = struct { name: []const u8 };
+        const Arguments = struct { name: ?[]const u8 = null, address: ?[]const u8 = null };
         const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
-        const function = target.program.findFunction(arguments.name) orelse return self.fail(request, "unknown function");
-        const where = target.program.locate(function.low_pc) orelse return self.fail(request, "function without line information");
+        const address: u32 = if (arguments.address) |text| blk: {
+            const digits = if (std.mem.startsWith(u8, text, "0x")) text[2..] else text;
+            break :blk std.fmt.parseInt(u32, digits, 16) catch return self.fail(request, "invalid address");
+        } else if (arguments.name) |name| blk: {
+            const function = target.program.findFunction(name) orelse return self.fail(request, "unknown function");
+            break :blk function.low_pc;
+        } else return self.fail(request, "expected name or address");
+        const where = target.program.locate(address) orelse return self.fail(request, "no line information");
         const source_of = sources.sourceOf(arena, target.program, self.paths, where.source) catch return self.fail(request, "out of memory");
         self.respond(request, .{ .source = source_of, .line = where.line });
     }

@@ -115,6 +115,9 @@ const Pending = struct {
 /// Tag bit of the requests of the source view.
 pub const source_tag: u32 = 0x8000_0000;
 
+/// Entries of the control-flow history kept by an emulator the UI starts.
+const history_entries = "1024";
+
 pub const Command = enum { run, pause, step_over, step_in, step_out, step_instruction, stop };
 
 pub const Session = struct {
@@ -736,6 +739,8 @@ pub const Session = struct {
         defer argv.deinit(self.gpa);
         try argv.appendSlice(self.gpa, &.{ executable, self.origin_image });
         if (self.origin_board.len != 0) try argv.appendSlice(self.gpa, &.{ "--board", self.origin_board });
+        // Control-flow history for the history panel.
+        try argv.appendSlice(self.gpa, &.{ "--history", history_entries });
         try argv.appendSlice(self.gpa, &.{ "--dap", try std.fmt.bufPrint(&port_text, "{d}", .{port}) });
         self.child = try std.process.spawn(self.io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     }
