@@ -14,6 +14,7 @@ const std = @import("std");
 const rl = @import("raylib");
 const zgui = @import("zgui");
 const layout = @import("layout.zig");
+const layout_file = @import("layout_file.zig");
 const session_mod = @import("session.zig");
 const theme = @import("theme.zig");
 const plot_panel = @import("plot_panel.zig");
@@ -75,6 +76,14 @@ const Panel = enum(u8) {
             .peripherals => "Peripherals",
         };
     }
+};
+
+/// Panel names in id order: how the layout file refers to panels.
+const panel_names = blk: {
+    const fields = std.meta.fieldNames(Panel);
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |field, i| names[i] = field;
+    break :blk names;
 };
 
 const top_bar_height: f32 = 44;
@@ -534,6 +543,8 @@ const Options = struct {
     /// Watches (expression and view rule) added at the start.
     watches: [max_plot_options][]const u8 = undefined,
     watch_count: usize = 0,
+    /// Layout file to load and save instead of the one in the user config directory.
+    layout: ?[]const u8 = null,
     /// Measurement: plots synthetic sources of this many samples each, prints frame times and exits.
     synthetic: ?usize = null,
     /// Breakpoints set at the start through the gutter code (`file:line`).
@@ -600,13 +611,16 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, arg, "--synthetic") and i + 1 < args.len) {
             i += 1;
             options.synthetic = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--layout") and i + 1 < args.len) {
+            i += 1;
+            options.layout = args[i];
         } else if (std.mem.eql(u8, arg, "--screenshot") and i + 1 < args.len) {
             i += 1;
             options.screenshot = args[i];
         } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
             options.image = arg;
         } else {
-            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--peripheral instance] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--peripheral instance] [--layout file] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -677,6 +691,10 @@ pub fn main(init: std.process.Init) !void {
     app.watches.bind(&app.debug);
     defer app.watches.deinit();
     defer app.source.deinit();
+    // Development aids (measurement, screenshots) neither read nor write the user's layout, unless asked to.
+    var persistence = Persistence.resolve(gpa, init.io, init.environ_map, options);
+    defer if (persistence) |*found| found.deinit(gpa);
+    if (persistence) |*found| loadLayout(&app, init.io, found);
     for (options.watches[0..options.watch_count]) |text| _ = app.watches.user().add(text);
     defer app.session.deinit();
 
@@ -768,4 +786,117 @@ pub fn main(init: std.process.Init) !void {
         }
         rl.endDrawing();
     }
+    if (persistence) |*found| saveLayout(&app, init.io, found);
+}
+
+/// Where the layout of this run is kept, and what the file is checked against.
+const Persistence = struct {
+    path: []u8,
+    image_name: []const u8,
+    /// SHA-256 of the image; null when it could not be read.
+    image_hash: ?[layout_file.hash_len]u8,
+
+    fn resolve(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, options: Options) ?Persistence {
+        if (options.layout == null and (options.synthetic != null or options.screenshot != null)) return null;
+        const path = if (options.layout) |explicit|
+            gpa.dupe(u8, explicit) catch return null
+        else path: {
+            const directory = (layout_file.directory(gpa, environ.get("XDG_CONFIG_HOME"), environ.get("HOME")) catch return null) orelse return null;
+            defer gpa.free(directory);
+            var buffer: [128]u8 = undefined;
+            const name = layout_file.fileName(&buffer, options.image);
+            break :path std.fs.path.join(gpa, &.{ directory, name }) catch return null;
+        };
+        var hash: ?[layout_file.hash_len]u8 = null;
+        if (options.image) |image| {
+            if (std.Io.Dir.cwd().readFileAlloc(io, image, gpa, .limited(64 << 20))) |bytes| {
+                defer gpa.free(bytes);
+                hash = layout_file.hashHex(bytes);
+            } else |_| {}
+        }
+        return .{
+            .path = path,
+            .image_name = if (options.image) |image| std.fs.path.basename(image) else "",
+            .image_hash = hash,
+        };
+    }
+
+    fn deinit(self: *Persistence, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+    }
+};
+
+/// Applies the saved layout of the file, if there is one. A missing file is the normal first run.
+fn loadLayout(app: *App, io: std.Io, persistence: *const Persistence) void {
+    const gpa = app.gpa;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, persistence.path, gpa, .limited(4 << 20)) catch return;
+    defer gpa.free(text);
+    var document = layout_file.Document.parse(gpa, text) catch {
+        std.debug.print("layout file {s} is unreadable, using the default layout\n", .{persistence.path});
+        return;
+    };
+    defer document.deinit();
+    const entry = document.get(document.active) orelse return;
+    var loaded = layout_file.readLayout(gpa, entry, &panel_names) catch {
+        std.debug.print("layout {s} of {s} is invalid, using the default layout\n", .{ document.active, persistence.path });
+        return;
+    };
+    defer loaded.deinit(gpa);
+    if (loaded.tree.nodes.items.len > app.rects.len) {
+        std.debug.print("layout {s} of {s} has too many panels, using the default layout\n", .{ document.active, persistence.path });
+        return;
+    }
+    app.tree.deinit(gpa);
+    app.tree = loaded.tree;
+    loaded.tree = .{};
+    app.watches.user().loadState(&app.session, loaded.watches);
+    app.plots.loadState(loaded.plots) catch {};
+    if (loaded.report.dropped_panels != 0) {
+        std.debug.print("layout {s}: {d} unknown panel(s) ignored\n", .{ document.active, loaded.report.dropped_panels });
+    }
+    if (persistence.image_hash) |hash| {
+        if (document.image_hash.len != 0 and !std.mem.eql(u8, document.image_hash, &hash)) {
+            app.session.logLines(.console, "Layout was saved for another build of the image; watches may not resolve.");
+        }
+    }
+}
+
+/// Writes the layout in use into the file, next to the other named layouts it holds.
+fn saveLayout(app: *App, io: std.Io, persistence: *const Persistence) void {
+    const gpa = app.gpa;
+    var document = existing: {
+        if (std.Io.Dir.cwd().readFileAlloc(io, persistence.path, gpa, .limited(4 << 20))) |text| {
+            defer gpa.free(text);
+            if (layout_file.Document.parse(gpa, text)) |parsed| break :existing parsed else |_| {}
+        } else |_| {}
+        break :existing layout_file.Document.init(gpa) catch return;
+    };
+    defer document.deinit();
+    var watches: std.Io.Writer.Allocating = .init(gpa);
+    defer watches.deinit();
+    var plots: std.Io.Writer.Allocating = .init(gpa);
+    defer plots.deinit();
+    var entry: std.Io.Writer.Allocating = .init(gpa);
+    defer entry.deinit();
+    var file: std.Io.Writer.Allocating = .init(gpa);
+    defer file.deinit();
+    app.watches.user().saveState(&watches.writer) catch return;
+    app.plots.saveState(&plots.writer) catch return;
+    layout_file.composeLayout(&entry.writer, &app.tree, &panel_names, watches.written(), plots.written()) catch return;
+    document.put(document.active, entry.written()) catch return;
+    document.setImage(persistence.image_name, if (persistence.image_hash) |*hash| hash else "") catch return;
+    document.write(&file.writer) catch return;
+
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(persistence.path)) |directory| cwd.createDirPath(io, directory) catch {};
+    // Written aside then renamed, so a crash never leaves a half-written layout.
+    const temporary = std.fmt.allocPrint(gpa, "{s}.tmp", .{persistence.path}) catch return;
+    defer gpa.free(temporary);
+    cwd.writeFile(io, .{ .sub_path = temporary, .data = file.written() }) catch |err| {
+        std.debug.print("cannot save layout to {s}: {t}\n", .{ persistence.path, err });
+        return;
+    };
+    cwd.rename(temporary, cwd, persistence.path, io) catch |err| {
+        std.debug.print("cannot save layout to {s}: {t}\n", .{ persistence.path, err });
+    };
 }
