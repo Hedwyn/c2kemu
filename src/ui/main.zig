@@ -1,0 +1,679 @@
+//! Native UI: window, shell (top bar, status bar), panel layout and the link to
+//! an emulator run. The panels are placeholders filled by the following
+//! milestones; the shell and the layout are final.
+//!
+//! The render loop sleeps until an event arrives (input, or the session's
+//! `wake`), draws a few more frames for the layout to settle, and runs
+//! continuously only while the emulator runs.
+//!
+//! @date: 01.12.2026
+//! @author: Baptiste Pestourie
+//! SPDX-License-Identifier: LGPL-3.0-only
+
+const std = @import("std");
+const rl = @import("raylib");
+const zgui = @import("zgui");
+const layout = @import("layout.zig");
+const session_mod = @import("session.zig");
+const theme = @import("theme.zig");
+const plot_panel = @import("plot_panel.zig");
+const signal_browser = @import("signal_browser.zig");
+const synthetic = @import("synthetic.zig");
+const cycles = @import("cycles.zig");
+
+const Session = session_mod.Session;
+
+extern fn rlImGuiSetup(dark: bool) void;
+extern fn rlImGuiBegin() void;
+extern fn rlImGuiEnd() void;
+extern fn rlImGuiShutdown() void;
+/// Wakes `glfwWaitEvents` (the raylib event wait) from any thread.
+extern fn glfwPostEmptyEvent() void;
+/// Blocks until the window system or `glfwPostEmptyEvent` delivers an event.
+extern fn glfwWaitEvents() void;
+
+fn wake() void {
+    glfwPostEmptyEvent();
+}
+
+const Panel = enum(u8) {
+    source,
+    console,
+    plot,
+    watch,
+    signals,
+
+    fn title(self: Panel) [:0]const u8 {
+        return switch (self) {
+            .source => "Source",
+            .console => "Console",
+            .plot => "Plot",
+            .watch => "Watch",
+            .signals => "Signals",
+        };
+    }
+};
+
+const top_bar_height: f32 = 44;
+const status_bar_height: f32 = 26;
+/// Frames still drawn after the last input, for hover and pinned positions to settle.
+const settle_frames = 3;
+const max_recent = 8;
+
+const path_len = 512;
+
+const RunConfiguration = struct {
+    image: [path_len:0]u8 = std.mem.zeroes([path_len:0]u8),
+    board: [path_len:0]u8 = std.mem.zeroes([path_len:0]u8),
+};
+
+const speeds = [_]struct { label: [:0]const u8, factor: f64 }{
+    .{ .label = "Maximum", .factor = 0 },
+    .{ .label = "Real time", .factor = 1 },
+    .{ .label = "x0.1", .factor = 0.1 },
+    .{ .label = "x0.01", .factor = 0.01 },
+};
+
+const App = struct {
+    gpa: std.mem.Allocator,
+    session: Session,
+    tree: layout.Tree,
+    rects: [64]layout.Rect = undefined,
+    /// Split whose bar is being dragged.
+    dragging: ?layout.NodeIndex = null,
+    snapshot: session_mod.Snapshot = .{},
+    open_form: RunConfiguration = .{},
+    port_text: [8:0]u8 = std.mem.zeroes([8:0]u8),
+    recent: [max_recent]RunConfiguration = undefined,
+    recent_count: usize = 0,
+    speed_index: usize = 0,
+    open_requested: bool = false,
+    attach_requested: bool = false,
+    /// Development aid: tab to bring forward in its group during the first frames.
+    startup_panel: ?Panel = null,
+    frame_count: u32 = 0,
+    plots: plot_panel.Panel,
+    browser: signal_browser.Browser,
+
+    fn remember(self: *App, entry: RunConfiguration) void {
+        const image = std.mem.sliceTo(&entry.image, 0);
+        // Most recent first, no duplicates.
+        var kept: usize = 0;
+        var i: usize = 0;
+        while (i < self.recent_count) : (i += 1) {
+            if (std.mem.eql(u8, std.mem.sliceTo(&self.recent[i].image, 0), image) and
+                std.mem.eql(u8, std.mem.sliceTo(&self.recent[i].board, 0), std.mem.sliceTo(&entry.board, 0))) continue;
+            self.recent[kept] = self.recent[i];
+            kept += 1;
+        }
+        const count = @min(kept, max_recent - 1);
+        std.mem.copyBackwards(RunConfiguration, self.recent[1 .. count + 1], self.recent[0..count]);
+        self.recent[0] = entry;
+        self.recent_count = count + 1;
+    }
+
+    fn startRun(self: *App, entry: RunConfiguration) void {
+        const image = std.mem.sliceTo(&entry.image, 0);
+        if (image.len == 0) return;
+        const board = std.mem.sliceTo(&entry.board, 0);
+        self.session.start(.{ .spawn = .{ .image = image, .board = if (board.len == 0) null else board } }) catch return;
+        self.remember(entry);
+        self.speed_index = 0;
+    }
+
+    fn attach(self: *App, port: u16) void {
+        self.session.start(.{ .attach = port }) catch return;
+        self.speed_index = 0;
+    }
+};
+
+const pinned_flags: zgui.WindowFlags = .{
+    .no_title_bar = true,
+    .no_resize = true,
+    .no_move = true,
+    .no_collapse = true,
+    .no_saved_settings = true,
+    .no_scrollbar = true,
+    .no_docking = true,
+};
+
+fn runStateText(state: session_mod.RunState) []const u8 {
+    return switch (state) {
+        .idle => "no run",
+        .connecting => "connecting",
+        .held => "stopped",
+        .running => "running",
+        .ended => "ended",
+        .failed => "failed",
+    };
+}
+
+fn drawTopBar(app: *App, width: f32) void {
+    zgui.setNextWindowPos(.{ .x = 0, .y = 0, .cond = .always });
+    zgui.setNextWindowSize(.{ .w = width, .h = top_bar_height, .cond = .always });
+    if (zgui.begin("##top", .{ .flags = pinned_flags })) {
+        const state = app.snapshot.state;
+        const linked = app.session.active();
+        const held = state == .held;
+        const running = state == .running;
+        if (zgui.button("Open...", .{})) app.open_requested = true;
+        zgui.sameLine(.{});
+        if (zgui.button("Attach...", .{})) app.attach_requested = true;
+        zgui.sameLine(.{ .spacing = 24 });
+
+        zgui.beginDisabled(.{ .disabled = !held });
+        theme.beginPrimary();
+        if (zgui.button("Run", .{})) app.session.command(.run);
+        theme.endPrimary();
+        zgui.endDisabled();
+        zgui.sameLine(.{});
+        zgui.beginDisabled(.{ .disabled = !running });
+        if (zgui.button("Pause", .{})) app.session.command(.pause);
+        zgui.endDisabled();
+        zgui.sameLine(.{});
+        zgui.beginDisabled(.{ .disabled = !held });
+        if (zgui.button("Over", .{})) app.session.command(.step_over);
+        zgui.sameLine(.{});
+        if (zgui.button("In", .{})) app.session.command(.step_in);
+        zgui.sameLine(.{});
+        if (zgui.button("Out", .{})) app.session.command(.step_out);
+        zgui.sameLine(.{});
+        if (zgui.button("Instr", .{})) app.session.command(.step_instruction);
+        zgui.endDisabled();
+        zgui.sameLine(.{});
+        // The DAP adapter has no restart request: reset is a stop followed by a new run.
+        zgui.beginDisabled(.{ .disabled = true });
+        _ = zgui.button("Reset", .{});
+        zgui.endDisabled();
+        zgui.sameLine(.{});
+        zgui.beginDisabled(.{ .disabled = !linked });
+        if (zgui.button("Stop", .{})) app.session.command(.stop);
+        zgui.endDisabled();
+        zgui.sameLine(.{ .spacing = 24 });
+
+        zgui.beginDisabled(.{ .disabled = !(linked and app.snapshot.speed_adjustable) });
+        zgui.setNextItemWidth(110);
+        if (zgui.beginCombo("Speed", .{ .preview_value = speeds[app.speed_index].label })) {
+            for (speeds, 0..) |speed, index| {
+                if (zgui.selectable(speed.label, .{ .selected = index == app.speed_index })) {
+                    app.speed_index = index;
+                    app.session.setSpeed(speed.factor);
+                }
+            }
+            zgui.endCombo();
+        }
+        zgui.endDisabled();
+    }
+    zgui.end();
+}
+
+fn drawStatusBar(app: *App, width: f32, y: f32) void {
+    zgui.setNextWindowPos(.{ .x = 0, .y = y, .cond = .always });
+    zgui.setNextWindowSize(.{ .w = width, .h = status_bar_height, .cond = .always });
+    if (zgui.begin("##status", .{ .flags = pinned_flags })) {
+        const snap = &app.snapshot;
+        const figures = snap.figures;
+        var buffer: [256]u8 = undefined;
+        const emulated_ms = @as(f64, @floatFromInt(figures.emulated_ps)) / 1e9;
+        const line = std.fmt.bufPrint(&buffer, "{s}   |   t = {d:.3} ms   |   {d} cycles   |   SYSCLK {d:.1} MHz   |   wall/emulated {d:.2}   |   lag {d:.3} ms   |   dropped {d}", .{
+            runStateText(snap.state),
+            emulated_ms,
+            figures.cycles,
+            @as(f64, @floatFromInt(figures.sysclk_hz)) / 1e6,
+            figures.wall_ratio,
+            @as(f64, @floatFromInt(figures.lag_ps)) / 1e9,
+            figures.dropped_samples,
+        }) catch "";
+        zgui.textUnformatted(line);
+    }
+    zgui.end();
+}
+
+fn drawPopups(app: *App) void {
+    if (app.open_requested) {
+        zgui.openPopup("Open image", .{});
+        app.open_requested = false;
+    }
+    if (app.attach_requested) {
+        zgui.openPopup("Attach to a run", .{});
+        app.attach_requested = false;
+    }
+    if (zgui.beginPopupModal("Open image", .{ .flags = .{ .always_auto_resize = true } })) {
+        zgui.setNextItemWidth(520);
+        _ = zgui.inputText("Image (.out, .hex)", .{ .buf = app.open_form.image[0..] });
+        zgui.setNextItemWidth(520);
+        _ = zgui.inputText("Board file (optional)", .{ .buf = app.open_form.board[0..] });
+        if (app.recent_count != 0) {
+            zgui.separator();
+            zgui.textUnformatted("Recent");
+            for (app.recent[0..app.recent_count], 0..) |entry, index| {
+                var label: [path_len + 32]u8 = undefined;
+                const image = std.mem.sliceTo(&entry.image, 0);
+                const board = std.mem.sliceTo(&entry.board, 0);
+                const text = std.fmt.bufPrintSentinel(&label, "{s}{s}{s}###recent{d}", .{ image, if (board.len != 0) "  +  " else "", board, index }, 0) catch continue;
+                if (zgui.selectable(text, .{})) app.open_form = entry;
+            }
+        }
+        zgui.separator();
+        if (zgui.button("Start", .{})) {
+            app.startRun(app.open_form);
+            zgui.closeCurrentPopup();
+        }
+        zgui.sameLine(.{});
+        if (zgui.button("Cancel", .{})) zgui.closeCurrentPopup();
+        zgui.endPopup();
+    }
+    if (zgui.beginPopupModal("Attach to a run", .{ .flags = .{ .always_auto_resize = true } })) {
+        zgui.textUnformatted("Debug port of a running emulator (c2kemu --dap <port>)");
+        _ = zgui.inputText("Port", .{ .buf = app.port_text[0..], .flags = .{ .chars_decimal = true } });
+        zgui.separator();
+        if (zgui.button("Attach", .{})) {
+            if (std.fmt.parseInt(u16, std.mem.sliceTo(&app.port_text, 0), 10)) |port| {
+                app.attach(port);
+                zgui.closeCurrentPopup();
+            } else |_| {}
+        }
+        zgui.sameLine(.{});
+        if (zgui.button("Cancel", .{})) zgui.closeCurrentPopup();
+        zgui.endPopup();
+    }
+}
+
+fn drawPanel(app: *App, panel: Panel) void {
+    const snap = &app.snapshot;
+    switch (panel) {
+        .source => zgui.textUnformatted("Source view: not implemented yet."),
+        .console => {
+            zgui.text("Run: {s}", .{runStateText(snap.state)});
+            if (snap.text().len != 0) {
+                // zgui.textWrapped does not build with Zig 0.17 (std.fmt.bufPrintZ is gone).
+                zgui.pushTextWrapPos(0);
+                zgui.textUnformatted(snap.text());
+                zgui.popTextWrapPos();
+            }
+        },
+        .plot => app.plots.draw(&app.session, snap),
+        .watch => zgui.textUnformatted("Watch panel: not implemented yet."),
+        .signals => app.browser.draw(&app.session, &app.plots),
+    }
+}
+
+fn drawLeaf(app: *App, index: usize, leaf: layout.Node.Leaf, rect: layout.Rect) void {
+    zgui.setNextWindowPos(.{ .x = rect.x, .y = rect.y, .cond = .always });
+    zgui.setNextWindowSize(.{ .w = rect.w, .h = rect.h, .cond = .always });
+    var id: [24]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&id, "##leaf{d}", .{index}, 0) catch return;
+    var flags = pinned_flags;
+    flags.no_scrollbar = false;
+    if (zgui.begin(name, .{ .flags = flags })) {
+        if (leaf.panel_count > 1) {
+            if (zgui.beginTabBar("##tabs", .{})) {
+                for (leaf.panels[0..leaf.panel_count]) |panel_id| {
+                    const panel: Panel = @enumFromInt(panel_id);
+                    const selected = app.startup_panel == panel and app.frame_count < 5;
+                    if (zgui.beginTabItem(panel.title(), .{ .flags = .{ .set_selected = selected } })) {
+                        drawPanel(app, panel);
+                        zgui.endTabItem();
+                    }
+                }
+                zgui.endTabBar();
+            }
+        } else if (leaf.activePanel()) |panel_id| {
+            const panel: Panel = @enumFromInt(panel_id);
+            zgui.textUnformatted(panel.title());
+            zgui.separator();
+            drawPanel(app, panel);
+        }
+    }
+    zgui.end();
+}
+
+/// Split bars live in one background window, behind the panels, so panel windows never cover them.
+fn drawBars(app: *App, area: layout.Rect) void {
+    zgui.setNextWindowPos(.{ .x = area.x, .y = area.y, .cond = .always });
+    zgui.setNextWindowSize(.{ .w = area.w, .h = area.h, .cond = .always });
+    zgui.pushStyleVar2f(.{ .idx = .window_padding, .v = .{ 0, 0 } });
+    defer zgui.popStyleVar(.{});
+    const flags: zgui.WindowFlags = .{
+        .no_title_bar = true,
+        .no_resize = true,
+        .no_move = true,
+        .no_collapse = true,
+        .no_saved_settings = true,
+        .no_scrollbar = true,
+        .no_scroll_with_mouse = true,
+        .no_background = true,
+        .no_bring_to_front_on_focus = true,
+        .no_nav_inputs = true,
+        .no_nav_focus = true,
+        .no_docking = true,
+    };
+    if (zgui.begin("##bars", .{ .flags = flags })) {
+        var released = true;
+        for (app.tree.nodes.items, 0..) |node, i| {
+            if (node != .split) continue;
+            const index: layout.NodeIndex = @intCast(i);
+            const bar = app.tree.barRect(index, &app.rects);
+            zgui.setCursorScreenPos(.{ bar.x, bar.y });
+            var id: [24]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&id, "##bar{d}", .{i}, 0) catch continue;
+            _ = zgui.invisibleButton(name, .{ .w = bar.w, .h = bar.h });
+            if (zgui.isItemHovered(.{}) or zgui.isItemActive()) {
+                zgui.setMouseCursor(if (node.split.axis == .horizontal) .resize_ew else .resize_ns);
+            }
+            if (zgui.isItemActive()) {
+                released = false;
+                app.dragging = index;
+            }
+        }
+        if (released) app.dragging = null;
+        if (app.dragging) |index| {
+            const mouse = zgui.getMousePos();
+            const split = app.tree.nodes.items[index].split;
+            app.tree.dragBar(index, if (split.axis == .horizontal) mouse[0] else mouse[1], &app.rects);
+        }
+    }
+    zgui.end();
+}
+
+fn frame(app: *App) void {
+    app.frame_count +|= 1;
+    const display = zgui.io.getDisplaySize();
+    app.snapshot = app.session.snapshot();
+    const area: layout.Rect = .{
+        .x = 0,
+        .y = top_bar_height,
+        .w = display[0],
+        .h = @max(display[1] - top_bar_height - status_bar_height, 0),
+    };
+    app.tree.solve(area, &app.rects);
+
+    drawBars(app, area);
+    for (app.tree.nodes.items, 0..) |node, i| {
+        if (node == .leaf) drawLeaf(app, i, node.leaf, app.rects[i]);
+    }
+    drawTopBar(app, display[0]);
+    drawStatusBar(app, display[0], display[1] - status_bar_height);
+    drawPopups(app);
+}
+
+/// Variables and plots asked for on the command line, once the run lists its sources.
+fn applyStartupPlots(app: *App, options: Options, plotted: *[max_plot_options]bool, variables_requested: *bool) void {
+    if (!app.session.active() or app.snapshot.signal_count == 0) return;
+    if (!variables_requested.*) {
+        variables_requested.* = true;
+        for (options.variables[0..options.variable_count]) |expression| app.session.watchVariable(expression);
+    }
+    for (options.plots[0..options.plot_count], 0..) |label, i| {
+        if (plotted[i]) continue;
+        var found: ?u16 = null;
+        {
+            app.session.data.lock();
+            defer app.session.data.unlock();
+            for (app.session.data.sources.items) |source| {
+                if (std.mem.eql(u8, source.label, label)) found = source.id;
+            }
+        }
+        if (found) |id| {
+            plotted[i] = true;
+            app.plots.addSignal(&app.session, id, null);
+        }
+    }
+}
+
+const synthetic_frames = 130;
+
+/// Fills the data with synthetic sources and plots them all: digital ones in one plot, analog in another.
+fn startSynthetic(app: *App, samples: usize) !void {
+    try synthetic.fill(&app.session.data, samples);
+    app.session.snapshot_state.state = .running;
+    app.session.snapshot_state.signal_count = synthetic.source_count;
+    for (0..synthetic.source_count) |i| {
+        const digital = i % 2 == 0;
+        // Digital first, then analog: two plots.
+        _ = digital;
+        app.plots.addSignal(&app.session, @intCast(i), null);
+    }
+    app.plots.following = false;
+    app.plots.x_min = 0;
+    app.plots.x_max = 1e12;
+    app.plots.cursor_ps = 600_000_000_000;
+    app.plots.cursor_set = true;
+}
+
+fn reportSynthetic(app: *App, frame_times: []const u64, build_times: []const u64, frame_cycles: []const u64) void {
+    var cycle_total: u64 = 0;
+    for (frame_cycles) |used| cycle_total += used;
+    var build_total: u64 = 0;
+    for (build_times) |ns| build_total += ns;
+    std.debug.print("ImGui frame build {d:.2} ms, render submission {d:.2} ms\n", .{
+        @as(f64, @floatFromInt(build_total)) / @as(f64, @floatFromInt(build_times.len)) / 1e6,
+        (@as(f64, @floatFromInt(blk: {
+            var all: u64 = 0;
+            for (frame_times) |ns| all += ns;
+            break :blk all;
+        })) - @as(f64, @floatFromInt(build_total))) / @as(f64, @floatFromInt(build_times.len)) / 1e6,
+    });
+    var total: u64 = 0;
+    var worst: u64 = 0;
+    for (frame_times) |ns| {
+        total += ns;
+        worst = @max(worst, ns);
+    }
+    const mean = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(frame_times.len)) / 1e6;
+    const data = &app.session.data;
+    var edge_text: [64]u8 = undefined;
+    const edge = if (data.histories.items[0]) |h|
+        (if (h.nearestEdge(synthetic.pulse_ps + 5_000)) |t| std.fmt.bufPrint(&edge_text, "{d} ps", .{t}) catch "?" else "none")
+    else
+        "none";
+    std.debug.print(
+        "synthetic: {d} traces, {d:.1} M samples held, {d:.2} GiB, plot {d:.0} px wide; frame mean {d:.2} ms, worst {d:.2} ms, {d:.2} M user cycles per frame; reduction {d:.2} ms; edge near the pulse {s}\n",
+        .{
+            synthetic.source_count,
+            @as(f64, @floatFromInt(app.plots.samples_held)) / 1e6,
+            @as(f64, @floatFromInt(app.plots.bytes_held)) / (1 << 30),
+            app.plots.content_width,
+            mean,
+            @as(f64, @floatFromInt(worst)) / 1e6,
+            @as(f64, @floatFromInt(cycle_total)) / @as(f64, @floatFromInt(frame_cycles.len)) / 1e6,
+            @as(f64, @floatFromInt(app.plots.reduction_ns)) / 1e6,
+            edge,
+        },
+    );
+}
+
+const Options = struct {
+    image: ?[]const u8 = null,
+    board: ?[]const u8 = null,
+    attach_port: ?u16 = null,
+    /// Runs as soon as the emulator is at its entry point.
+    run: bool = false,
+    /// Development aid: save a screenshot after a few frames and exit.
+    screenshot: ?[:0]const u8 = null,
+    /// Sources to plot once the run lists them, by label (`gpio.GPIO0`, or a variable expression).
+    plots: [max_plot_options][]const u8 = undefined,
+    plot_count: usize = 0,
+    /// Variables to watch at the start.
+    variables: [max_plot_options][]const u8 = undefined,
+    variable_count: usize = 0,
+    /// Measurement: plots synthetic sources of this many samples each, prints frame times and exits.
+    synthetic: ?usize = null,
+    /// Development aid: panel (`signals`, `watch`...) shown at start.
+    startup_panel: ?[]const u8 = null,
+    /// Measurement: plot width assumed for the number of points.
+    plot_width: ?f32 = null,
+    /// Measurement: time window of the synthetic run, in milliseconds.
+    range_ms: ?[2]f64 = null,
+};
+
+const max_plot_options = 16;
+
+fn parseOptions(args: []const [:0]const u8) !Options {
+    var options: Options = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--board") and i + 1 < args.len) {
+            i += 1;
+            options.board = args[i];
+        } else if (std.mem.eql(u8, arg, "--attach") and i + 1 < args.len) {
+            i += 1;
+            options.attach_port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--run")) {
+            options.run = true;
+        } else if (std.mem.eql(u8, arg, "--plot") and i + 1 < args.len and options.plot_count < max_plot_options) {
+            i += 1;
+            options.plots[options.plot_count] = args[i];
+            options.plot_count += 1;
+        } else if (std.mem.eql(u8, arg, "--var") and i + 1 < args.len and options.variable_count < max_plot_options) {
+            i += 1;
+            options.variables[options.variable_count] = args[i];
+            options.variable_count += 1;
+        } else if (std.mem.eql(u8, arg, "--select") and i + 1 < args.len) {
+            i += 1;
+            options.startup_panel = args[i];
+        } else if (std.mem.eql(u8, arg, "--plot-width") and i + 1 < args.len) {
+            i += 1;
+            options.plot_width = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--range-ms") and i + 2 < args.len) {
+            options.range_ms = .{ try std.fmt.parseFloat(f64, args[i + 1]), try std.fmt.parseFloat(f64, args[i + 2]) };
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--synthetic") and i + 1 < args.len) {
+            i += 1;
+            options.synthetic = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--screenshot") and i + 1 < args.len) {
+            i += 1;
+            options.screenshot = args[i];
+        } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
+            options.image = arg;
+        } else {
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--plot label]... [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            return error.InvalidArguments;
+        }
+    }
+    return options;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = std.heap.c_allocator;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const options = try parseOptions(args);
+
+    rl.setConfigFlags(.{ .window_resizable = true });
+    rl.initWindow(1280, 800, "c2kemu-ui");
+    defer rl.closeWindow();
+    rl.setTargetFPS(60);
+    rl.setExitKey(.null);
+
+    // ImGui context first, its raylib backend adopts it; reverse order at shutdown.
+    zgui.init(gpa);
+    defer zgui.deinit();
+    zgui.plot.init();
+    defer zgui.plot.deinit();
+    // Panel positions come from the layout, not from a settings file.
+    zgui.io.setIniFilename(null);
+    rlImGuiSetup(true);
+    theme.apply();
+    defer rlImGuiShutdown();
+
+    var app: App = .{
+        .gpa = gpa,
+        .session = .init(gpa, init.io, wake),
+        .plots = .init(gpa),
+        .browser = .init(gpa),
+        .tree = try layout.defaultTree(gpa, .{
+            .source = @intFromEnum(Panel.source),
+            .console = @intFromEnum(Panel.console),
+            .plot = @intFromEnum(Panel.plot),
+            .watch = @intFromEnum(Panel.watch),
+            .signals = @intFromEnum(Panel.signals),
+        }),
+    };
+    defer app.tree.deinit(gpa);
+    defer app.plots.deinit();
+    defer app.browser.deinit();
+    defer app.session.deinit();
+
+    if (options.attach_port) |port| {
+        app.attach(port);
+    } else if (options.image) |image| {
+        var entry: RunConfiguration = .{};
+        @memcpy(entry.image[0..@min(image.len, path_len)], image[0..@min(image.len, path_len)]);
+        if (options.board) |board| @memcpy(entry.board[0..@min(board.len, path_len)], board[0..@min(board.len, path_len)]);
+        app.open_form = entry;
+        app.startRun(entry);
+    }
+
+    if (options.startup_panel) |name| app.startup_panel = std.meta.stringToEnum(Panel, name);
+    app.plots.width_override = options.plot_width;
+    if (options.synthetic) |samples| try startSynthetic(&app, samples);
+    if (options.range_ms) |range| {
+        app.plots.x_min = range[0] * 1e9;
+        app.plots.x_max = range[1] * 1e9;
+    }
+    var counter = cycles.Counter.open();
+    defer counter.close();
+    var frame_cycles: [synthetic_frames]u64 = @splat(0);
+    var frame_times: [synthetic_frames]u64 = undefined;
+    var build_times: [synthetic_frames]u64 = undefined;
+    var plotted: [max_plot_options]bool = @splat(false);
+    var variables_requested = false;
+    var settle: u8 = settle_frames;
+    var last_generation: u64 = 0;
+    var frames: u32 = 0;
+    var started = false;
+    while (!rl.windowShouldClose()) {
+        // raylib's own event waiting does not sleep on Wayland (every swap queues a frame callback that
+        // wakes it at once), so the loop waits here, before drawing, and draws only after an event.
+        if (settle == 0 and app.snapshot.state != .running) glfwWaitEvents();
+        rl.beginDrawing();
+        rl.clearBackground(.{ .r = 11, .g = 12, .b = 16, .a = 255 });
+        const frame_start = std.Io.Clock.awake.now(init.io);
+        const cycles_before = counter.read() orelse 0;
+        if (options.synthetic != null) app.session.data.version += 1; // data keeps arriving: reduce at every frame
+        rlImGuiBegin();
+        frame(&app);
+        const build_ns: u64 = @intCast(frame_start.untilNow(init.io, .awake).toNanoseconds());
+        rlImGuiEnd();
+        if (options.synthetic != null and frames < synthetic_frames) {
+            frame_cycles[frames] = (counter.read() orelse 0) -| cycles_before;
+            frame_times[frames] = @intCast(frame_start.untilNow(init.io, .awake).toNanoseconds());
+            build_times[frames] = build_ns;
+        }
+        applyStartupPlots(&app, options, &plotted, &variables_requested);
+        if (options.run and !started and app.snapshot.state == .held) {
+            started = true;
+            app.session.command(.run);
+        }
+
+        const mouse_delta = rl.getMouseDelta();
+        const active = mouse_delta.x != 0 or mouse_delta.y != 0 or rl.getMouseWheelMove() != 0 or
+            rl.isMouseButtonDown(.left) or rl.isMouseButtonDown(.right) or rl.isWindowResized() or
+            app.snapshot.generation != last_generation or zgui.isAnyItemActive();
+        last_generation = app.snapshot.generation;
+        if (active) settle = settle_frames else if (settle > 0) settle -= 1;
+
+        frames += 1;
+        if (options.synthetic != null) {
+            if (frames == synthetic_frames) {
+                reportSynthetic(&app, frame_times[10..], build_times[10..], frame_cycles[10..]);
+                if (options.screenshot) |path| rl.takeScreenshot(path);
+                rl.endDrawing();
+                break;
+            }
+            rl.endDrawing();
+            continue;
+        }
+        if (options.screenshot) |path| {
+            // Once the run is linked and the picture stopped changing.
+            const linked = app.snapshot.state != .idle and app.snapshot.state != .connecting;
+            if (frames >= 30 and (settle == 0 or frames >= 240 and app.snapshot.state == .running) and (linked or options.image == null and options.attach_port == null)) {
+                rl.takeScreenshot(path);
+                rl.endDrawing();
+                break;
+            }
+        }
+        rl.endDrawing();
+    }
+}
