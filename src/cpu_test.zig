@@ -2645,18 +2645,22 @@ test "RPT loc16 || PREAD: count read from AR1, above the 8-bit range" {
 /// both end in the same state.
 fn expectKernelMatchesReference(code: []const u16, seed: u64, comptime setup: fn (*Bench, std.Random) anyerror!void) !void {
     var prng = std.Random.DefaultPrng.init(seed);
+    // Benches are built once and rewound per round: allocating a whole device
+    // memory dominates the cost of a round otherwise.
+    var pair: [2]*Bench = undefined;
+    for (&pair) |*slot| slot.* = try Bench.init(code);
+    defer for (pair) |bench| bench.deinit();
     for (0..200) |_| {
         const state = prng.random().int(u64);
-        var pair: [2]*Bench = undefined;
-        for (&pair, 0..) |*slot, k| {
-            slot.* = try Bench.init(code);
-            slot.*.cpu.rpt_kernels = k == 0;
+        for (pair, 0..) |bench, k| {
+            for (code, 0..) |word, offset| try bench.mem.write16(@intCast(code_base + offset), word);
+            bench.cpu = Cpu.init(&bench.mem, code_base);
+            bench.cpu.rpt_kernels = k == 0;
             var rng = std.Random.DefaultPrng.init(state);
-            try setup(slot.*, rng.random());
-            try slot.*.exec(1, 1);
-            _ = try slot.*.cpu.step();
+            try setup(bench, rng.random());
+            try bench.exec(1, 1);
+            _ = try bench.cpu.step();
         }
-        defer for (pair) |bench| bench.deinit();
         const kernel, const reference = .{ &pair[0].cpu, &pair[1].cpu };
         try t.expectEqual(reference.acc, kernel.acc);
         try t.expectEqual(reference.p, kernel.p);

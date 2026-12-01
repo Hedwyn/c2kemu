@@ -61,10 +61,16 @@ pub fn build(b: *std.Build) void {
 
     // Tests get their own module so that example binaries used as fixtures are not
     // importable from the library module.
+    const test_optimize = b.option(
+        std.builtin.OptimizeMode,
+        "test-optimize",
+        "Optimization mode of the library tests (default: ReleaseFast, the emulator loop is slow in Debug)",
+    ) orelse .fast;
+    const test_timing = b.option(bool, "test-timing", "Report the slowest library tests") orelse false;
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = test_optimize,
         .imports = &.{ plugin_api_import, host_can_backend_import },
     });
     test_mod.addAnonymousImport("led_blink_elf", .{
@@ -179,7 +185,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("examples/flash_blink/slot/flash_blink.hex"),
     });
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the library tests whose name contains this text") orelse &.{};
-    const mod_tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
+    const mod_tests = b.addTest(.{
+        .root_module = test_mod,
+        .filters = test_filters,
+        .test_runner = if (test_timing) .{ .path = b.path("tools/timed_test_runner.zig"), .mode = .simple } else null,
+    });
     const run_mod_tests = b.addRunArtifact(mod_tests);
     // Builds the test executable without running it, e.g. when cross-compiling.
     const test_build_step = b.step("test-build", "Build the test executable without running it");
