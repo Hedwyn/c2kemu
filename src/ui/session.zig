@@ -18,6 +18,7 @@ const protocol = emu.dap.protocol;
 const transport = emu.dap.transport;
 const watch_client = emu.data_backends.watch_client;
 const watch_data = @import("watch_data.zig");
+const console_log = @import("console_log.zig");
 
 pub const RunState = enum {
     /// No run.
@@ -139,6 +140,9 @@ pub const Session = struct {
     mutex: Io.Mutex = .init,
     snapshot_state: Snapshot = .{},
     write_mutex: Io.Mutex = .init,
+    /// Console lines (emulator output, typed expressions). Guarded by `log_mutex`.
+    log: console_log.Log,
+    log_mutex: Io.Mutex = .init,
     connection: ?*transport.Connection = null,
     sequence: u32 = 1,
     spawned: bool = false,
@@ -162,12 +166,13 @@ pub const Session = struct {
     answers: std.ArrayList(Answer) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, wake: *const fn () void) Session {
-        return .{ .gpa = gpa, .io = io, .wake = wake, .data = .init(gpa, io) };
+        return .{ .gpa = gpa, .io = io, .wake = wake, .data = .init(gpa, io), .log = .init(gpa) };
     }
 
     pub fn deinit(self: *Session) void {
         self.close();
         self.data.deinit();
+        self.log.deinit();
         self.clearPending();
         self.pending.deinit(self.gpa);
         self.answers.deinit(self.gpa);
@@ -290,6 +295,11 @@ pub const Session = struct {
         self.data.lock();
         self.data.clear();
         self.data.unlock();
+        {
+            self.log_mutex.lockUncancelable(self.io);
+            defer self.log_mutex.unlock(self.io);
+            self.log.clear();
+        }
         self.clearPending();
         self.mutex.lockUncancelable(self.io);
         const generation = self.snapshot_state.generation;
@@ -554,6 +564,13 @@ pub const Session = struct {
                 self.mutex.unlock(self.io);
                 self.setState(.held);
                 self.poll_once.store(true, .release);
+            } else if (std.mem.eql(u8, name, "output")) {
+                const body = object.get("body") orelse return;
+                if (body != .object) return;
+                const text = stringOf(body.object.get("output")) orelse return;
+                const category_name = stringOf(body.object.get("category")) orelse "console";
+                const category: console_log.Category = if (std.mem.eql(u8, category_name, "stdout")) .stdout else if (std.mem.eql(u8, category_name, "stderr")) .stderr else .console;
+                self.logLines(category, text);
             } else if (std.mem.eql(u8, name, "continued")) {
                 self.setState(.running);
             } else if (std.mem.eql(u8, name, "exited") or std.mem.eql(u8, name, "terminated")) {
@@ -593,6 +610,16 @@ pub const Session = struct {
                 }
             }
         }
+    }
+
+    /// Appends `text` to the console log (any thread).
+    pub fn logLines(self: *Session, category: console_log.Category, text: []const u8) void {
+        {
+            self.log_mutex.lockUncancelable(self.io);
+            defer self.log_mutex.unlock(self.io);
+            self.log.add(category, text);
+        }
+        self.wake();
     }
 
     fn takePending(self: *Session, seq: ?i64) ?Pending {

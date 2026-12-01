@@ -20,6 +20,7 @@ const plot_panel = @import("plot_panel.zig");
 const signal_browser = @import("signal_browser.zig");
 const watch_panel = @import("watch_panel.zig");
 const source_panel = @import("source_panel.zig");
+const console_panel = @import("console_panel.zig");
 const memory_panel = @import("memory_panel.zig");
 const call_stack_panel = @import("call_stack_panel.zig");
 const debug_state = @import("debug_state.zig");
@@ -115,6 +116,7 @@ const App = struct {
     source: source_panel.Panel,
     debug: debug_state.State,
     memory: memory_panel.Panel,
+    console: console_panel.Panel,
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -304,15 +306,7 @@ fn drawPanel(app: *App, panel: Panel) void {
     const snap = &app.snapshot;
     switch (panel) {
         .source => app.source.draw(&app.session, snap, &app.watches),
-        .console => {
-            zgui.text("Run: {s}", .{runStateText(snap.state)});
-            if (snap.text().len != 0) {
-                // zgui.textWrapped does not build with Zig 0.17 (std.fmt.bufPrintZ is gone).
-                zgui.pushTextWrapPos(0);
-                zgui.textUnformatted(snap.text());
-                zgui.popTextWrapPos();
-            }
-        },
+        .console => app.console.draw(&app.session, &app.debug, snap),
         .plot => app.plots.draw(&app.session, snap),
         .watch => app.watches.draw(.user, &app.session, &app.plots, snap),
         .locals => app.watches.draw(.locals, &app.session, &app.plots, snap),
@@ -410,6 +404,7 @@ fn frame(app: *App) void {
     app.watches.pump(&app.session, &app.plots, &app.snapshot);
     app.source.pump(&app.session, &app.snapshot);
     app.memory.pump(&app.session, &app.snapshot);
+    app.console.pump(&app.session);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -638,6 +633,7 @@ pub fn main(init: std.process.Init) !void {
         .watches = .init(gpa),
         .debug = .init(gpa),
         .memory = .init(gpa),
+        .console = .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, .{
             .source = @intFromEnum(Panel.source),
@@ -658,6 +654,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.browser.deinit();
     defer app.debug.deinit();
     defer app.memory.deinit();
+    defer app.console.deinit();
     app.source.bind(&app.debug);
     app.watches.bind(&app.debug);
     defer app.watches.deinit();
