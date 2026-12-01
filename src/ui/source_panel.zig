@@ -59,6 +59,8 @@ const Breakpoint = struct {
     enabled: bool = true,
     condition: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
     log_message: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    /// Hit condition (`N`, `>= N`, `% N`...).
+    hit_condition: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
     /// The debugger refused the line (no code) or moved it.
     verified: bool = true,
 
@@ -69,6 +71,27 @@ const Breakpoint = struct {
     fn logText(self: *const Breakpoint) []const u8 {
         return std.mem.sliceTo(&self.log_message, 0);
     }
+
+    fn hitText(self: *const Breakpoint) []const u8 {
+        return std.mem.sliceTo(&self.hit_condition, 0);
+    }
+};
+
+/// Breakpoint on a function name.
+const FunctionBreakpoint = struct {
+    name: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    enabled: bool = true,
+    condition: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    log_message: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    hit_condition: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    verified: bool = true,
+};
+
+/// Exception filters of the emulator (`setExceptionBreakpoints`).
+const exception_filters = [_]struct { filter: []const u8, label: [:0]const u8 }{
+    .{ .filter = "illegal_instruction", .label = "Illegal instruction" },
+    .{ .filter = "nmi", .label = "NMI" },
+    .{ .filter = "watchdog_reset", .label = "Watchdog reset" },
 };
 
 const File = struct {
@@ -108,7 +131,7 @@ const File = struct {
     }
 };
 
-const RequestKind = enum { stack, source_text, locations, breakpoints, listing, locate, hover, inline_value, instruction_breakpoints };
+const RequestKind = enum { stack, source_text, locations, breakpoints, listing, locate, hover, inline_value, instruction_breakpoints, function_breakpoints, exceptions };
 
 const Request = struct {
     kind: RequestKind,
@@ -208,6 +231,12 @@ pub const Panel = struct {
     listing_after: u32 = listing_after,
     /// Where the listing is centred; empty: the selected frame.
     listing_target: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    function_breakpoints: std.ArrayList(FunctionBreakpoint) = .empty,
+    function_breakpoints_dirty: bool = false,
+    function_input: [text_len:0]u8 = std.mem.zeroes([text_len:0]u8),
+    /// Exceptions to stop on, in the order of `exception_filters`.
+    exceptions: [exception_filters.len]bool = .{ true, false, false },
+    exceptions_dirty: bool = true,
     instruction_breakpoints: std.ArrayList(u32) = .empty,
     instruction_breakpoints_dirty: bool = false,
     temporary_address: ?u32 = null,
@@ -243,6 +272,7 @@ pub const Panel = struct {
         self.clearListing();
         self.listing_arena.deinit();
         self.instruction_breakpoints.deinit(self.gpa);
+        self.function_breakpoints.deinit(self.gpa);
     }
 
     // Files.
@@ -395,7 +425,7 @@ pub const Panel = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const Item = struct { line: u32, condition: ?[]const u8 = null, logMessage: ?[]const u8 = null };
+        const Item = struct { line: u32, condition: ?[]const u8 = null, hitCondition: ?[]const u8 = null, logMessage: ?[]const u8 = null };
         for (self.files.items) |file| {
             if (!file.breakpoints_dirty) continue;
             file.breakpoints_dirty = false;
@@ -405,9 +435,11 @@ pub const Panel = struct {
                 if (!breakpoint.enabled) continue;
                 const condition = breakpoint.conditionText();
                 const log_text = breakpoint.logText();
+                const hit_text = breakpoint.hitText();
                 items.append(arena, .{
                     .line = breakpoint.line,
                     .condition = if (condition.len > 0) condition else null,
+                    .hitCondition = if (hit_text.len > 0) hit_text else null,
                     .logMessage = if (log_text.len > 0) log_text else null,
                 }) catch return;
                 lines.append(self.gpa, breakpoint.line) catch return;
@@ -418,6 +450,33 @@ pub const Panel = struct {
             }
             const tag = self.track(.{ .kind = .breakpoints, .file = self.fileIndex(file), .lines = lines.toOwnedSlice(self.gpa) catch return });
             session.call("setBreakpoints", .{ .source = .{ .path = file.path }, .breakpoints = items.items }, tag);
+        }
+        if (self.function_breakpoints_dirty) {
+            self.function_breakpoints_dirty = false;
+            const Function = struct { name: []const u8, condition: ?[]const u8 = null, hitCondition: ?[]const u8 = null, logMessage: ?[]const u8 = null };
+            var functions: std.ArrayList(Function) = .empty;
+            for (self.function_breakpoints.items) |*function| {
+                const name = std.mem.sliceTo(&function.name, 0);
+                if (!function.enabled or name.len == 0) continue;
+                const condition = std.mem.sliceTo(&function.condition, 0);
+                const hit_text = std.mem.sliceTo(&function.hit_condition, 0);
+                const log_text = std.mem.sliceTo(&function.log_message, 0);
+                functions.append(arena, .{
+                    .name = name,
+                    .condition = if (condition.len > 0) condition else null,
+                    .hitCondition = if (hit_text.len > 0) hit_text else null,
+                    .logMessage = if (log_text.len > 0) log_text else null,
+                }) catch return;
+            }
+            const tag = self.track(.{ .kind = .function_breakpoints });
+            session.call("setFunctionBreakpoints", .{ .breakpoints = functions.items }, tag);
+        }
+        if (self.exceptions_dirty) {
+            self.exceptions_dirty = false;
+            var filters: std.ArrayList([]const u8) = .empty;
+            for (exception_filters, self.exceptions) |entry, on| if (on) filters.append(arena, entry.filter) catch return;
+            const tag = self.track(.{ .kind = .exceptions });
+            session.call("setExceptionBreakpoints", .{ .filters = filters.items }, tag);
         }
         if (self.instruction_breakpoints_dirty) {
             self.instruction_breakpoints_dirty = false;
@@ -660,6 +719,8 @@ pub const Panel = struct {
                 file.code_known = false;
             }
             self.instruction_breakpoints_dirty = self.instruction_breakpoints.items.len > 0;
+            self.function_breakpoints_dirty = self.function_breakpoints.items.len > 0;
+            self.exceptions_dirty = true;
             self.freeRequests();
         }
         const linked = snapshot.state == .held or snapshot.state == .running;
@@ -772,7 +833,7 @@ pub const Panel = struct {
                 value.name_len = request.word_len;
                 self.inline_values.append(self.gpa, value) catch {};
             },
-            .instruction_breakpoints => {},
+            .instruction_breakpoints, .function_breakpoints, .exceptions => {},
         }
     }
 
@@ -1310,6 +1371,92 @@ pub const Panel = struct {
         self.syncBreakpoints(session);
     }
 
+    /// Breakpoints panel: line, function and instruction breakpoints and the exceptions to stop on.
+    pub fn drawBreakpoints(self: *Panel, session: *Session) void {
+        zgui.textUnformatted("Exceptions");
+        for (exception_filters, &self.exceptions) |entry, *on| {
+            if (zgui.checkbox(entry.label, .{ .v = on })) self.exceptions_dirty = true;
+            zgui.sameLine(.{});
+        }
+        zgui.newLine();
+        zgui.separator();
+        zgui.setNextItemWidth(180);
+        const submitted = zgui.inputTextWithHint("##function", .{ .hint = "function name", .buf = self.function_input[0..], .flags = .{ .enter_returns_true = true } });
+        zgui.sameLine(.{});
+        if (zgui.button("Add function breakpoint", .{}) or submitted) {
+            if (self.function_input[0] != 0) {
+                self.function_breakpoints.append(self.gpa, .{ .name = self.function_input }) catch {};
+                self.function_breakpoints_dirty = true;
+                @memset(&self.function_input, 0);
+            }
+        }
+        zgui.separator();
+        if (!zgui.beginChild("##breakpoint_list", .{})) {
+            zgui.endChild();
+            return;
+        }
+        defer zgui.endChild();
+        var removed_function: ?usize = null;
+        for (self.function_breakpoints.items, 0..) |*function, index| {
+            zgui.pushIntId(@intCast(index));
+            defer zgui.popId();
+            var changed = false;
+            if (zgui.checkbox("##on", .{ .v = &function.enabled })) changed = true;
+            zgui.sameLine(.{});
+            say(palette.accent, "{s}()", .{std.mem.sliceTo(&function.name, 0)});
+            changed = drawOptions(&function.condition, &function.hit_condition, &function.log_message) or changed;
+            if (zgui.smallButton("Remove")) removed_function = index;
+            if (changed) self.function_breakpoints_dirty = true;
+        }
+        if (removed_function) |index| {
+            _ = self.function_breakpoints.orderedRemove(index);
+            self.function_breakpoints_dirty = true;
+        }
+        for (self.files.items) |file| {
+            var removed: ?u32 = null;
+            for (file.breakpoints.items) |*breakpoint| {
+                zgui.pushIntId(@intCast(breakpoint.line));
+                defer zgui.popId();
+                var changed = false;
+                if (zgui.checkbox("##on", .{ .v = &breakpoint.enabled })) changed = true;
+                zgui.sameLine(.{});
+                var label: [160:0]u8 = undefined;
+                const slash = std.mem.lastIndexOfScalar(u8, file.path, '/');
+                const text = std.fmt.bufPrintSentinel(&label, "{s}:{d}", .{ file.path[if (slash) |at| at + 1 else 0..], breakpoint.line }, 0) catch continue;
+                if (zgui.selectable(text, .{ .w = 200 })) self.navigate(session, file.path, breakpoint.line, true);
+                if (!breakpoint.verified) {
+                    zgui.sameLine(.{});
+                    say(palette.fault, "no code", .{});
+                }
+                changed = drawOptions(&breakpoint.condition, &breakpoint.hit_condition, &breakpoint.log_message) or changed;
+                if (zgui.smallButton("Remove")) removed = breakpoint.line;
+                if (changed) file.breakpoints_dirty = true;
+            }
+            if (removed) |line| self.toggleBreakpoint(file, line);
+        }
+        var removed_instruction: ?usize = null;
+        for (self.instruction_breakpoints.items, 0..) |address, index| {
+            zgui.pushIntId(@intCast(index));
+            defer zgui.popId();
+            say(null, "0x{x:0>6}", .{address});
+            zgui.sameLine(.{});
+            if (zgui.smallButton("Remove")) removed_instruction = index;
+        }
+        if (removed_instruction) |index| self.toggleInstructionBreakpoint(self.instruction_breakpoints.items[index]);
+    }
+
+    /// Condition, hit condition and log message inputs of one breakpoint; true when one changed.
+    fn drawOptions(condition: *[text_len:0]u8, hit_condition: *[text_len:0]u8, log_message: *[text_len:0]u8) bool {
+        var changed = false;
+        zgui.setNextItemWidth(260);
+        if (zgui.inputTextWithHint("##condition", .{ .hint = "condition (C expression)", .buf = condition[0..] })) changed = true;
+        zgui.setNextItemWidth(260);
+        if (zgui.inputTextWithHint("##hits", .{ .hint = "hit condition (N, >= N, % N)", .buf = hit_condition[0..] })) changed = true;
+        zgui.setNextItemWidth(260);
+        if (zgui.inputTextWithHint("##log", .{ .hint = "log message (makes a log point)", .buf = log_message[0..] })) changed = true;
+        return changed;
+    }
+
     fn drawMenus(self: *Panel, session: *Session, watches: *watch_panel.Watches) void {
         if (zgui.beginPopup("##line_menu", .{})) {
             defer zgui.endPopup();
@@ -1323,6 +1470,8 @@ pub const Panel = struct {
                 if (zgui.inputTextWithHint("##condition", .{ .hint = "condition (C expression)", .buf = breakpoint.condition[0..] })) changed = true;
                 zgui.setNextItemWidth(260);
                 if (zgui.inputTextWithHint("##log", .{ .hint = "log message (makes a log point)", .buf = breakpoint.log_message[0..] })) changed = true;
+                zgui.setNextItemWidth(260);
+                if (zgui.inputTextWithHint("##hits", .{ .hint = "hit condition (N, >= N, % N)", .buf = breakpoint.hit_condition[0..] })) changed = true;
                 if (changed) file.breakpoints_dirty = true;
                 if (zgui.menuItem("Remove breakpoint", .{})) self.toggleBreakpointAndSync(session, file, line);
             } else if (zgui.menuItem("Add breakpoint", .{})) self.toggleBreakpointAndSync(session, file, line);

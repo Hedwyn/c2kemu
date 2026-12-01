@@ -49,6 +49,7 @@ const Panel = enum(u8) {
     locals,
     registers,
     stack,
+    breakpoints,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -60,6 +61,7 @@ const Panel = enum(u8) {
             .locals => "Locals",
             .registers => "Registers",
             .stack => "Call stack",
+            .breakpoints => "Breakpoints",
         };
     }
 };
@@ -310,6 +312,7 @@ fn drawPanel(app: *App, panel: Panel) void {
         .locals => app.watches.draw(.locals, &app.session, &app.plots, snap),
         .registers => app.watches.draw(.registers, &app.session, &app.plots, snap),
         .stack => call_stack_panel.draw(&app.debug, snap),
+        .breakpoints => app.source.drawBreakpoints(&app.session),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -635,6 +638,7 @@ pub fn main(init: std.process.Init) !void {
             .locals = @intFromEnum(Panel.locals),
             .registers = @intFromEnum(Panel.registers),
             .stack = @intFromEnum(Panel.stack),
+            .breakpoints = @intFromEnum(Panel.breakpoints),
         }),
     };
     defer app.tree.deinit(gpa);
