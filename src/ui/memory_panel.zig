@@ -124,7 +124,7 @@ pub const Panel = struct {
     }
 
     fn track(self: *Panel, request: Request) u32 {
-        const tag = session_mod.debug_tag | (self.next_tag & ~(session_mod.debug_tag | session_mod.source_tag));
+        const tag = session_mod.debugTag(.memory, self.next_tag);
         self.next_tag +%= 1;
         self.requests.put(self.gpa, tag, request) catch {};
         return tag;
@@ -209,7 +209,7 @@ pub const Panel = struct {
     /// Once per frame, whether or not the panel is shown: answers, reads, breakpoints to send.
     pub fn pump(self: *Panel, session: *Session, snapshot: *const session_mod.Snapshot) void {
         self.answers.clearRetainingCapacity();
-        session.takeAnswers(&self.answers, .debug);
+        session.takeAnswers(&self.answers, .{ .debug = .memory });
         defer for (self.answers.items) |reply| session.freeAnswer(reply);
         var run: u64 = 0;
         {

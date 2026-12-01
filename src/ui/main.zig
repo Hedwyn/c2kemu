@@ -543,6 +543,8 @@ const Options = struct {
     source_mode: ?[]const u8 = null,
     /// Development aid: panel (`signals`, `watch`...) shown at start.
     startup_panel: ?[]const u8 = null,
+    /// Peripheral instance whose registers are shown at the start.
+    peripheral: ?[]const u8 = null,
     /// Measurement: plot width assumed for the number of points.
     plot_width: ?f32 = null,
     /// Measurement: time window of the synthetic run, in milliseconds.
@@ -583,6 +585,9 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, arg, "--source-mode") and i + 1 < args.len) {
             i += 1;
             options.source_mode = args[i];
+        } else if (std.mem.eql(u8, arg, "--peripheral") and i + 1 < args.len) {
+            i += 1;
+            options.peripheral = args[i];
         } else if (std.mem.eql(u8, arg, "--select") and i + 1 < args.len) {
             i += 1;
             options.startup_panel = args[i];
@@ -601,7 +606,7 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
             options.image = arg;
         } else {
-            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--peripheral instance] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -690,6 +695,7 @@ pub fn main(init: std.process.Init) !void {
         const line = std.fmt.parseInt(u32, text[colon + 1 ..], 10) catch continue;
         app.source.addBreakpoint(text[0..colon], line);
     }
+    if (options.peripheral) |name| app.peripherals.open_name = name;
     if (options.source_mode) |name| app.source.mode = std.meta.stringToEnum(source_panel.Mode, name) orelse .source;
     if (options.startup_panel) |name| app.startup_panel = std.meta.stringToEnum(Panel, name);
     app.plots.width_override = options.plot_width;

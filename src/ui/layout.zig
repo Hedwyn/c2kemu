@@ -186,7 +186,7 @@ pub fn defaultTree(gpa: std.mem.Allocator, panels: struct { source: u8, console:
     errdefer tree.deinit(gpa);
     const source = try tree.addLeaf(gpa, .init(&.{panels.source}));
     const console = try tree.addLeaf(gpa, .init(&.{ panels.stack, panels.breakpoints, panels.flow, panels.memory, panels.postmortem, panels.peripherals, panels.console }));
-    const left = try tree.addSplit(gpa, .vertical, 0.7, source, console);
+    const left = try tree.addSplit(gpa, .vertical, 0.55, source, console);
     const plot = try tree.addLeaf(gpa, .init(&.{panels.plot}));
     const watch = try tree.addLeaf(gpa, .init(&.{ panels.watch, panels.locals, panels.registers, panels.signals }));
     const right = try tree.addSplit(gpa, .vertical, 0.6, plot, watch);

@@ -34,6 +34,8 @@ pub const Panel = struct {
     instances: std.ArrayList(model.Instance) = .empty,
     instances_asked: bool = false,
     run_seen: u64 = std.math.maxInt(u64),
+    /// Instance opened as soon as it is known (`--peripheral`).
+    open_name: ?[]const u8 = null,
     filter: [filter_len:0]u8 = std.mem.zeroes([filter_len:0]u8),
     message: [96]u8 = undefined,
     message_len: u8 = 0,
@@ -50,7 +52,7 @@ pub const Panel = struct {
     }
 
     fn track(self: *Panel, request: Request) u32 {
-        const tag = session_mod.debug_tag | (self.next_tag & ~(session_mod.debug_tag | session_mod.source_tag));
+        const tag = session_mod.debugTag(.peripherals, self.next_tag);
         self.next_tag +%= 1;
         self.requests.put(self.gpa, tag, request) catch {};
         return tag;
@@ -65,7 +67,7 @@ pub const Panel = struct {
     /// Once per frame: answers, the instance list, values of the open instances at a new stop.
     pub fn pump(self: *Panel, session: *Session, snapshot: *const session_mod.Snapshot) void {
         self.answers.clearRetainingCapacity();
-        session.takeAnswers(&self.answers, .debug);
+        session.takeAnswers(&self.answers, .{ .debug = .peripherals });
         defer for (self.answers.items) |reply| session.freeAnswer(reply);
         var run: u64 = 0;
         {
@@ -86,7 +88,12 @@ pub const Panel = struct {
                 continue;
             }
             switch (found.kind) {
-                .instances => model.parseInstances(self.gpa, reply.text, &self.instances),
+                .instances => {
+                    model.parseInstances(self.gpa, reply.text, &self.instances);
+                    if (self.open_name) |name| for (self.instances.items) |*instance| {
+                        if (std.ascii.eqlIgnoreCase(instance.name, name)) instance.open = true;
+                    };
+                },
                 .registers => if (found.instance < self.instances.items.len) {
                     model.parseRegisters(self.gpa, reply.text, &self.instances.items[found.instance], found.stop);
                 },
@@ -133,6 +140,7 @@ pub const Panel = struct {
             if (!anyMatch(self.instances.items[index..end], filter)) continue;
             var label: [96:0]u8 = undefined;
             const kind_text = std.fmt.bufPrintSentinel(&label, "{s}", .{kind}, 0) catch continue;
+            if (self.open_name != null and anyOpen(self.instances.items[index..end])) zgui.setNextItemOpen(.{ .is_open = true, .cond = .once });
             if (!zgui.treeNode(kind_text)) {
                 for (self.instances.items[index..end]) |*instance| instance.open = false;
                 continue;
@@ -140,6 +148,11 @@ pub const Panel = struct {
             defer zgui.treePop();
             for (self.instances.items[index..end]) |*instance| self.drawInstance(instance, filter);
         }
+    }
+
+    fn anyOpen(list: []const model.Instance) bool {
+        for (list) |instance| if (instance.open) return true;
+        return false;
     }
 
     fn anyMatch(list: []const model.Instance, filter: []const u8) bool {
@@ -156,6 +169,7 @@ pub const Panel = struct {
         }
         var label: [128:0]u8 = undefined;
         const text = std.fmt.bufPrintSentinel(&label, "{s}  {s}", .{ instance.name, instance.base }, 0) catch return;
+        if (instance.open) zgui.setNextItemOpen(.{ .is_open = true, .cond = .once });
         instance.open = zgui.treeNode(text);
         if (!instance.open) return;
         defer zgui.treePop();

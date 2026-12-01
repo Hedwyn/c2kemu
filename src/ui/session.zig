@@ -123,15 +123,27 @@ const Pending = struct {
 
 /// Tag bit of the requests of the source view.
 pub const source_tag: u32 = 0x8000_0000;
-/// Tag bit of the requests of the debugger panels (memory grid...).
+/// Tag bit of the requests of the debugger panels (memory grid...); bits 26-27 tell which panel.
 pub const debug_tag: u32 = 0x4000_0000;
 
+/// Debugger panels that make requests of their own, each with its own answers.
+pub const DebugPanel = enum(u2) { memory, console, peripherals };
+
+/// A tag for a request of `panel`; `counter` makes it unique among the panel's requests.
+pub fn debugTag(panel: DebugPanel, counter: u32) u32 {
+    return debug_tag | (@as(u32, @intFromEnum(panel)) << 26) | (counter & 0x03ff_ffff);
+}
+
 /// Panels that share the answers of the emulator.
-pub const TagClass = enum { watch, source, debug };
+pub const TagClass = union(enum) {
+    watch,
+    source,
+    debug: DebugPanel,
+};
 
 fn tagClass(tag: u32) TagClass {
     if (tag & source_tag != 0) return .source;
-    if (tag & debug_tag != 0) return .debug;
+    if (tag & debug_tag != 0) return .{ .debug = @enumFromInt((tag >> 26) & 3) };
     return .watch;
 }
 
@@ -211,7 +223,7 @@ pub const Session = struct {
         defer self.mutex.unlock(self.io);
         var kept: usize = 0;
         for (self.answers.items) |answer| {
-            if (tagClass(answer.tag) == class) {
+            if (std.meta.eql(tagClass(answer.tag), class)) {
                 out.append(self.gpa, answer) catch self.gpa.free(answer.text);
             } else {
                 self.answers.items[kept] = answer;

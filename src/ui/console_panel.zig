@@ -46,7 +46,7 @@ pub const Panel = struct {
     }
 
     fn track(self: *Panel) u32 {
-        const tag = session_mod.debug_tag | (self.next_tag & ~(session_mod.debug_tag | session_mod.source_tag));
+        const tag = session_mod.debugTag(.console, self.next_tag);
         self.next_tag +%= 1;
         self.pending.put(self.gpa, tag, {}) catch {};
         return tag;
@@ -55,7 +55,7 @@ pub const Panel = struct {
     /// Once per frame: the answers of the evaluations go to the log.
     pub fn pump(self: *Panel, session: *Session) void {
         self.answers.clearRetainingCapacity();
-        session.takeAnswers(&self.answers, .debug);
+        session.takeAnswers(&self.answers, .{ .debug = .console });
         defer for (self.answers.items) |reply| session.freeAnswer(reply);
         for (self.answers.items) |reply| {
             if (self.pending.fetchRemove(reply.tag) == null) continue;
