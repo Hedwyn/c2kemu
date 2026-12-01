@@ -241,13 +241,34 @@ const DecodedEntry = struct {
     const invalid_pc = std.math.maxInt(u32);
 };
 
-/// Decode cache size, in entries (direct-mapped on the PC low bits).
-const decode_cache_len = 4096;
+/// Decode cache size, in entries (direct-mapped, see `cacheIndex`). A power of two.
+const decode_cache_len = 16384;
 
-/// Block cache size, in entries (direct-mapped on the PC low bits).
-const block_cache_len = 2048;
+/// Block cache size, in entries (direct-mapped, see `cacheIndex`). A power of two.
+const block_cache_len = 8192;
 /// Instructions of the block cache, shared by all blocks. The cache is flushed when full.
-const block_pool_len = 8192;
+const block_pool_len = 65536;
+
+/// Cache slot of `pc`: a multiplicative hash, so that code at a fixed distance
+/// (a RAM copy of flash code, power-of-two section layouts) does not share a slot
+/// and evict each other on every call, as the PC low bits alone would.
+inline fn cacheIndex(pc: Address, comptime len: u32) usize {
+    const shift: u5 = @intCast(@as(u32, 32) - @as(u32, std.math.log2_int(u32, len)));
+    const wide: u32 = pc;
+    return (wide *% 0x9E37_79B1) >> shift;
+}
+
+/// Block cache counters (cold paths), reported by `--stats`.
+pub const BlockStats = struct {
+    /// Blocks decoded.
+    builds: u64 = 0,
+    /// Of which replaced a block of the same PC made stale (page written, breakpoints changed).
+    stale: u64 = 0,
+    /// Of which replaced a block of another PC (conflict or capacity).
+    conflicts: u64 = 0,
+    /// Whole-pool flushes.
+    flushes: u64 = 0,
+};
 /// Longest block, in instructions.
 const block_max_len = 32;
 
@@ -449,6 +470,7 @@ pub const Cpu = struct {
     block_table: [block_cache_len]BlockEntry = @splat(.{}),
     block_pool: [block_pool_len]BlockOp = undefined,
     block_pool_used: u32 = 0,
+    block_stats: BlockStats = .{},
     /// `cycles` minus `mem.elapsed` while a block runs.
     clock_delta: u64 = 0,
     /// The error that ended the last block, when it returned `.failed`.
@@ -1105,7 +1127,7 @@ pub const Cpu = struct {
     /// `record`: taken control transfers go to the history.
     inline fn stepInline(self: *Cpu, comptime record: bool) Error!Event {
         const pc = self.pc;
-        const entry = &self.decode_cache[pc % decode_cache_len];
+        const entry = &self.decode_cache[cacheIndex(pc, decode_cache_len)];
         if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) try self.decode(entry, pc);
         self.instructions += 1;
         const instr = &entry.instr;
@@ -1829,7 +1851,7 @@ pub const Cpu = struct {
     /// The block starting at `pc`, decoded if needed. Null when the
     /// instruction at `pc` must be stepped.
     inline fn blockAt(self: *Cpu, pc: Address) ?[*]const BlockOp {
-        const entry = &self.block_table[pc % block_cache_len];
+        const entry = &self.block_table[cacheIndex(pc, block_cache_len)];
         if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) self.buildBlock(entry, pc);
         if (entry.len == 0) return null;
         return self.block_pool[entry.first..].ptr;
@@ -1837,12 +1859,13 @@ pub const Cpu = struct {
 
     /// Like `blockAt`, for a block that is already decoded and valid.
     inline fn cachedBlock(self: *Cpu, pc: Address) ?[*]const BlockOp {
-        const entry = &self.block_table[pc % block_cache_len];
+        const entry = &self.block_table[cacheIndex(pc, block_cache_len)];
         if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words] or entry.len == 0) return null;
         return self.block_pool[entry.first..].ptr;
     }
 
     fn flushBlocks(self: *Cpu) void {
+        self.block_stats.flushes += 1;
         self.block_table = @splat(.{});
         self.block_pool_used = 0;
     }
@@ -1851,6 +1874,10 @@ pub const Cpu = struct {
     /// the end of its page or `block_max_len` instructions into `entry`.
     fn buildBlock(self: *Cpu, entry: *BlockEntry, pc: Address) void {
         @branchHint(.unlikely);
+        self.block_stats.builds += 1;
+        if (entry.pc != BlockEntry.invalid_pc) {
+            if (entry.pc == pc) self.block_stats.stale += 1 else self.block_stats.conflicts += 1;
+        }
         // Code outside plain memory is not tracked: always stepped.
         const gen = self.mem.codeGeneration(pc) orelse {
             entry.* = .{};

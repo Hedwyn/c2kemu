@@ -112,6 +112,8 @@ pub const Stats = struct {
     reads: u64 = 0,
     /// Device register writes.
     writes: u64 = 0,
+    /// Writes to a page holding decoded code (its blocks become stale).
+    code_writes: u64 = 0,
 };
 
 /// Set of device indices.
@@ -1046,6 +1048,7 @@ pub const Memory = struct {
     fn codeWritten(self: *Memory, page: usize) void {
         @branchHint(.cold);
         self.exit_at = 0;
+        self.stats.code_writes += 1;
         self.page_gen[page] +%= 1;
         self.page_access[page] &= ~code_page;
         self.refreshAccess(page);

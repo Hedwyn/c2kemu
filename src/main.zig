@@ -814,6 +814,10 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             @as(f64, @floatFromInt(cpu.instructions)) / wall_s / 1e6,
             emulated_s / wall_s,
         });
+        const bs = cpu.block_stats;
+        try out.print("blocks: {d} built ({d} stale, {d} conflicts), {d} pool flushes, {d} code-page writes\n", .{
+            bs.builds, bs.stale, bs.conflicts, bs.flushes, cpu.mem.stats.code_writes,
+        });
     }
     for (bridges.items) |bridge| {
         bridge.lag_log.finish();
