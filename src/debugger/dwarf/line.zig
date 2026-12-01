@@ -165,6 +165,24 @@ pub const LineTable = struct {
         return addresses.toOwnedSlice(gpa);
     }
 
+    /// Lines of file `file` that have code, ascending, appended to `out` (one pass).
+    pub fn codeLines(self: LineTable, gpa: std.mem.Allocator, file: u32, out: *std.ArrayList(u32)) std.mem.Allocator.Error!void {
+        const first = out.items.len;
+        for (self.rows) |row| {
+            if (row.end_sequence or !row.is_stmt or row.file != file) continue;
+            try out.append(gpa, row.line);
+        }
+        std.mem.sort(u32, out.items[first..], {}, std.sort.asc(u32));
+        // Unique.
+        var kept = first;
+        for (out.items[first..]) |line| {
+            if (kept > first and out.items[kept - 1] == line) continue;
+            out.items[kept] = line;
+            kept += 1;
+        }
+        out.shrinkRetainingCapacity(kept);
+    }
+
     /// Smallest line at or after `line` of file `file` that has code, null
     /// when none does.
     pub fn nextLineWithCode(self: LineTable, file: u32, line: u32) ?u32 {

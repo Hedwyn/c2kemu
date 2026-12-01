@@ -19,6 +19,7 @@ const theme = @import("theme.zig");
 const plot_panel = @import("plot_panel.zig");
 const signal_browser = @import("signal_browser.zig");
 const watch_panel = @import("watch_panel.zig");
+const source_panel = @import("source_panel.zig");
 const synthetic = @import("synthetic.zig");
 const cycles = @import("cycles.zig");
 
@@ -100,6 +101,7 @@ const App = struct {
     plots: plot_panel.Panel,
     browser: signal_browser.Browser,
     watches: watch_panel.Watches,
+    source: source_panel.Panel,
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -288,7 +290,7 @@ fn drawPopups(app: *App) void {
 fn drawPanel(app: *App, panel: Panel) void {
     const snap = &app.snapshot;
     switch (panel) {
-        .source => zgui.textUnformatted("Source view: not implemented yet."),
+        .source => app.source.draw(&app.session, snap, &app.watches),
         .console => {
             zgui.text("Run: {s}", .{runStateText(snap.state)});
             if (snap.text().len != 0) {
@@ -389,6 +391,7 @@ fn frame(app: *App) void {
     const display = zgui.io.getDisplaySize();
     app.snapshot = app.session.snapshot();
     app.watches.pump(&app.session, &app.plots, &app.snapshot);
+    app.source.pump(&app.session, &app.snapshot);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -511,6 +514,11 @@ const Options = struct {
     watch_count: usize = 0,
     /// Measurement: plots synthetic sources of this many samples each, prints frame times and exits.
     synthetic: ?usize = null,
+    /// Breakpoints set at the start through the gutter code (`file:line`).
+    breakpoints: [max_plot_options][]const u8 = undefined,
+    breakpoint_count: usize = 0,
+    /// Source view mode at the start: `source`, `disassembly` or `mixed`.
+    source_mode: ?[]const u8 = null,
     /// Development aid: panel (`signals`, `watch`...) shown at start.
     startup_panel: ?[]const u8 = null,
     /// Measurement: plot width assumed for the number of points.
@@ -546,6 +554,13 @@ fn parseOptions(args: []const [:0]const u8) !Options {
             i += 1;
             options.watches[options.watch_count] = args[i];
             options.watch_count += 1;
+        } else if (std.mem.eql(u8, arg, "--break") and i + 1 < args.len and options.breakpoint_count < max_plot_options) {
+            i += 1;
+            options.breakpoints[options.breakpoint_count] = args[i];
+            options.breakpoint_count += 1;
+        } else if (std.mem.eql(u8, arg, "--source-mode") and i + 1 < args.len) {
+            i += 1;
+            options.source_mode = args[i];
         } else if (std.mem.eql(u8, arg, "--select") and i + 1 < args.len) {
             i += 1;
             options.startup_panel = args[i];
@@ -564,7 +579,7 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
             options.image = arg;
         } else {
-            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -603,6 +618,7 @@ pub fn main(init: std.process.Init) !void {
         .plots = .init(gpa),
         .browser = .init(gpa),
         .watches = .init(gpa),
+        .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, .{
             .source = @intFromEnum(Panel.source),
             .console = @intFromEnum(Panel.console),
@@ -617,6 +633,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.plots.deinit();
     defer app.browser.deinit();
     defer app.watches.deinit();
+    defer app.source.deinit();
     for (options.watches[0..options.watch_count]) |text| _ = app.watches.user().add(text);
     defer app.session.deinit();
 
@@ -630,6 +647,12 @@ pub fn main(init: std.process.Init) !void {
         app.startRun(entry);
     }
 
+    for (options.breakpoints[0..options.breakpoint_count]) |text| {
+        const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse continue;
+        const line = std.fmt.parseInt(u32, text[colon + 1 ..], 10) catch continue;
+        app.source.addBreakpoint(text[0..colon], line);
+    }
+    if (options.source_mode) |name| app.source.mode = std.meta.stringToEnum(source_panel.Mode, name) orelse .source;
     if (options.startup_panel) |name| app.startup_panel = std.meta.stringToEnum(Panel, name);
     app.plots.width_override = options.plot_width;
     if (options.synthetic) |samples| try startSynthetic(&app, samples);

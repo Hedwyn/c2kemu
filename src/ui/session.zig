@@ -44,6 +44,8 @@ pub const Figures = struct {
     subscribed: u32 = 0,
 };
 
+pub const StopReason = enum { other, entry, step, breakpoint, data_breakpoint, pause };
+
 pub const Snapshot = struct {
     state: RunState = .idle,
     figures: Figures = .{},
@@ -54,6 +56,8 @@ pub const Snapshot = struct {
     signal_count: u32 = 0,
     /// Stops reported by the run so far: values read at a stop are outdated when it changes.
     stops: u32 = 0,
+    /// Why the last stop happened.
+    stop_reason: StopReason = .other,
     /// False when the run mode sets the speed (paced, lockstep).
     speed_adjustable: bool = true,
     /// Text of the last failure or notice.
@@ -66,6 +70,22 @@ pub const Snapshot = struct {
         return self.message[0..self.message_len];
     }
 };
+
+fn stopReasonOf(body: ?json.Value) StopReason {
+    const object = if (body) |value| (if (value == .object) value.object else return .other) else return .other;
+    const reason = stringOf(object.get("reason")) orelse return .other;
+    const names = .{
+        .{ "entry", StopReason.entry },
+        .{ "step", StopReason.step },
+        .{ "breakpoint", StopReason.breakpoint },
+        .{ "function breakpoint", StopReason.breakpoint },
+        .{ "instruction breakpoint", StopReason.breakpoint },
+        .{ "data breakpoint", StopReason.data_breakpoint },
+        .{ "pause", StopReason.pause },
+    };
+    inline for (names) |pair| if (std.mem.eql(u8, reason, pair[0])) return pair[1];
+    return .other;
+}
 
 pub const Origin = union(enum) {
     /// Starts the emulator on an image, with an optional board file.
@@ -91,6 +111,9 @@ const Pending = struct {
     /// Variable watch: label of the source made for it (the text asked for).
     label: ?[]u8 = null,
 };
+
+/// Tag bit of the requests of the source view.
+pub const source_tag: u32 = 0x8000_0000;
 
 pub const Command = enum { run, pause, step_over, step_in, step_out, step_instruction, stop };
 
@@ -155,14 +178,21 @@ pub const Session = struct {
     }
 
     /// Moves the answers received since the last call to `out` (appended). The caller frees each `text` with
-    /// `freeAnswer`.
-    pub fn takeAnswers(self: *Session, out: *std.ArrayList(Answer)) void {
+    /// `freeAnswer`. Panels share the answers: the tags of the source view have `source_tag` set, the others do
+    /// not, and `source` tells which of the two is taken.
+    pub fn takeAnswers(self: *Session, out: *std.ArrayList(Answer), source: bool) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        out.appendSlice(self.gpa, self.answers.items) catch {
-            for (self.answers.items) |answer| self.gpa.free(answer.text);
-        };
-        self.answers.clearRetainingCapacity();
+        var kept: usize = 0;
+        for (self.answers.items) |answer| {
+            if ((answer.tag & source_tag != 0) == source) {
+                out.append(self.gpa, answer) catch self.gpa.free(answer.text);
+            } else {
+                self.answers.items[kept] = answer;
+                kept += 1;
+            }
+        }
+        self.answers.shrinkRetainingCapacity(kept);
     }
 
     pub fn freeAnswer(self: *Session, answer: Answer) void {
@@ -507,6 +537,7 @@ pub const Session = struct {
                 self.stop_pending.store(true, .release);
                 self.mutex.lockUncancelable(self.io);
                 self.snapshot_state.stops +%= 1;
+                self.snapshot_state.stop_reason = stopReasonOf(object.get("body"));
                 self.mutex.unlock(self.io);
                 self.setState(.held);
                 self.poll_once.store(true, .release);

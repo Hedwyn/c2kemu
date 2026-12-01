@@ -294,6 +294,8 @@ pub const Server = struct {
             .readMemory => self.readMemory(request),
             .writeMemory => self.writeMemory(request),
             .disassemble => self.disassemble(request),
+            .breakpointLocations => self.breakpointLocations(request),
+            .@"c2k/locate" => self.locateSymbol(request),
             .@"c2k/controlFlowHistory" => self.controlFlowHistory(request),
             .@"c2k/watch/open" => self.watchOpen(request),
             .@"c2k/watch/sources" => self.watchSources(request),
@@ -338,6 +340,8 @@ pub const Server = struct {
         readMemory,
         writeMemory,
         disassemble,
+        breakpointLocations,
+        @"c2k/locate",
         /// Custom request: the control-flow history (`--history`).
         @"c2k/controlFlowHistory",
         /// Custom requests: the live sample stream (`data_backends/watch.zig`).
@@ -387,6 +391,7 @@ pub const Server = struct {
             .supportsReadMemoryRequest = true,
             .supportsWriteMemoryRequest = true,
             .supportsDisassembleRequest = true,
+            .supportsBreakpointLocationsRequest = true,
             .supportsSetVariable = true,
             .supportsSetExpression = true,
             .supportsEvaluateForHovers = true,
@@ -1171,7 +1176,47 @@ pub const Server = struct {
             .count = @min(arguments.instructionCount, max_instructions),
         };
         target.inspect(&job);
-        self.respond(request, .{ .instructions = job.instructions orelse return self.fail(request, "out of memory") });
+        const decoded = job.instructions orelse return self.fail(request, "out of memory");
+        const located = arena.dupe(views.Instruction, decoded) catch return self.fail(request, "out of memory");
+        views.locate(arena, target.program, self.paths, located) catch return self.fail(request, "out of memory");
+        self.respond(request, .{ .instructions = located });
+    }
+
+    /// `breakpointLocations`: the lines of `source` from `line` to `endLine` that have code.
+    fn breakpointLocations(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { source: struct { path: ?[]const u8 = null } = .{}, line: u32 = 1, endLine: ?u32 = null };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const path = arguments.source.path orelse return self.fail(request, "source without a path");
+        const build_path = self.paths.toBuild(arena, path) catch return self.fail(request, "out of memory");
+        const index = target.program.findSource(build_path) orelse return self.respond(request, .{ .breakpoints = &[_]struct { line: u32 }{} });
+        const lines = target.program.codeLines(arena, index) catch return self.fail(request, "out of memory");
+        const last = arguments.endLine orelse std.math.maxInt(u32);
+        var list: std.ArrayList(struct { line: u32 }) = .empty;
+        for (lines) |line| {
+            if (line >= arguments.line and line <= last) list.append(arena, .{ .line = line }) catch return self.fail(request, "out of memory");
+        }
+        self.respond(request, .{ .breakpoints = list.items });
+    }
+
+    /// Custom request `c2k/locate` (`name`): the source position of a function, `{source, line}`, or a failure
+    /// when the program has no such function with line information.
+    fn locateSymbol(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { name: []const u8 };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        const function = target.program.findFunction(arguments.name) orelse return self.fail(request, "unknown function");
+        const where = target.program.locate(function.low_pc) orelse return self.fail(request, "function without line information");
+        const source_of = sources.sourceOf(arena, target.program, self.paths, where.source) catch return self.fail(request, "out of memory");
+        self.respond(request, .{ .source = source_of, .line = where.line });
     }
 
     /// Largest `disassemble` answer.

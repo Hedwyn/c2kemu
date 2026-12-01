@@ -320,6 +320,27 @@ pub const Program = struct {
         return best;
     }
 
+    /// Lines of `source` that have code, ascending. Caller frees.
+    pub fn codeLines(self: Program, gpa: std.mem.Allocator, source: u32) std.mem.Allocator.Error![]u32 {
+        var lines: std.ArrayList(u32) = .empty;
+        errdefer lines.deinit(gpa);
+        for (self.images) |image| {
+            for (image.file_sources, 0..) |file_source, file| {
+                if (file_source != source) continue;
+                try image.lines.codeLines(gpa, @intCast(file), &lines);
+            }
+        }
+        std.mem.sort(u32, lines.items, {}, std.sort.asc(u32));
+        var kept: usize = 0;
+        for (lines.items) |line| {
+            if (kept > 0 and lines.items[kept - 1] == line) continue;
+            lines.items[kept] = line;
+            kept += 1;
+        }
+        lines.shrinkRetainingCapacity(kept);
+        return lines.toOwnedSlice(gpa);
+    }
+
     /// Where a breakpoint on `line` of `source` lands: the line itself, or the
     /// next line with code when it has none (blank line, comment). Null when
     /// no line from `line` on has code. Caller frees `addresses`.

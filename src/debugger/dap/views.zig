@@ -251,7 +251,20 @@ pub const Instruction = struct {
     /// Function or label starting at this address.
     symbol: ?[]const u8 = null,
     presentationHint: ?[]const u8 = null,
+    /// Source line the instruction belongs to, when the program has line information for it.
+    location: ?sources.Source = null,
+    line: ?u32 = null,
 };
+
+/// Adds the source position of each instruction of `list` (editor paths).
+pub fn locate(arena: Allocator, program: *const Program, paths: sources.PathMap, list: []Instruction) Allocator.Error!void {
+    for (list) |*item| {
+        const addr = std.fmt.parseInt(u32, item.address[2..], 16) catch continue;
+        const where = program.locate(addr) orelse continue;
+        item.location = try sources.sourceOf(arena, program, paths, where.source);
+        item.line = where.line;
+    }
+}
 
 /// `count` instructions around `base`: from the `instruction_offset`-th
 /// instruction after it (before it when negative). Unmapped words read as
