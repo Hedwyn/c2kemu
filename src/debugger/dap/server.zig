@@ -47,6 +47,8 @@ const expression = @import("../expression.zig");
 const watch_stream = @import("../../data_backends/watch.zig");
 const live_watch = @import("../../live_watch.zig");
 const ui_inputs = @import("../../ui_inputs.zig");
+const ui_can = @import("../../ui_can.zig");
+const can_kcd = @import("../../can_db/kcd.zig");
 const live_resolve = @import("../live_resolve.zig");
 
 const Control = control_mod.Control;
@@ -102,6 +104,9 @@ pub const Server = struct {
     sampler: ?*live_watch.Sampler = null,
     /// Pins the UI drives (`c2k/inputs/*`), set by `attachInputs`.
     pin_inputs: ?*ui_inputs.Inputs = null,
+    /// CAN traffic and commands of the UI (`c2k/can/*`), set by `attachCan`.
+    can_ui: ?*ui_can.Ui = null,
+    can_wiring: ui_can.Wiring = .{},
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -314,6 +319,9 @@ pub const Server = struct {
             .@"c2k/watch/figures" => self.watchFigures(request),
             .@"c2k/inputs/list" => self.inputsList(request),
             .@"c2k/inputs/set" => self.inputsSet(request),
+            .@"c2k/can/list" => self.canList(request),
+            .@"c2k/can/frames" => self.canFrames(request),
+            .@"c2k/can/send" => self.canSend(request),
             .@"c2k/watch/variable" => self.watchVariable(request),
             .@"c2k/watch/removeVariable" => self.watchRemoveVariable(request),
             .stackTrace => self.stackTrace(request),
@@ -367,6 +375,10 @@ pub const Server = struct {
         /// Custom requests: pins driven by the UI (board file `[ui]`).
         @"c2k/inputs/list",
         @"c2k/inputs/set",
+        /// Custom requests: CAN traffic and commands of the UI (board file `[ui]`).
+        @"c2k/can/list",
+        @"c2k/can/frames",
+        @"c2k/can/send",
         @"c2k/watch/variable",
         @"c2k/watch/removeVariable",
         stackTrace,
@@ -1338,6 +1350,142 @@ pub const Server = struct {
         self.respond(request, .{});
     }
 
+    /// The run exposes the CAN buses of the UI to `c2k/can/*` requests until
+    /// `ended`. `wiring` outlives the run (board file data).
+    pub fn attachCan(self: *Server, can_ui: *ui_can.Ui, wiring: ui_can.Wiring) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.can_ui = can_ui;
+        self.can_wiring = wiring;
+    }
+
+    fn acquireCan(self: *Server, request: Request) ?*ui_can.Ui {
+        const can_ui: ?*ui_can.Ui = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            switch (self.phase) {
+                .started, .configured => {},
+                else => break :blk null,
+            }
+            const found = self.can_ui orelse break :blk null;
+            self.users += 1;
+            break :blk found;
+        };
+        return can_ui orelse {
+            self.fail(request, "no CAN buses: no run, none listed in the board file [ui] section, or a lockstep run");
+            return null;
+        };
+    }
+
+    /// Custom request `c2k/can/list`: the buses of the UI, in the order the
+    /// frame records number them. Each has `name` and `messages` from the
+    /// signal database (empty without one): `id`, `extended`, `name`,
+    /// `length`, `intervalMs` and `signals` (`name`, `start`, `length`,
+    /// `bigEndian`, `kind` (`unsigned`, `signed`, `float32`, `float64`),
+    /// `factor`, `offset`, `unit`, `min`, `max`, `labels` of `value`, `name`).
+    fn canList(self: *Server, request: Request) void {
+        const can_ui = self.acquireCan(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const SignalJson = struct { name: []const u8, start: u16, length: u8, bigEndian: bool, kind: []const u8, factor: f64, offset: f64, unit: []const u8, min: ?f64, max: ?f64, labels: []const can_kcd.Label };
+        const MessageJson = struct { id: u32, extended: bool, name: []const u8, length: u8, intervalMs: u32, signals: []const SignalJson };
+        const BusJson = struct { name: []const u8, messages: []const MessageJson };
+        const buses = arena.alloc(BusJson, can_ui.buses.items.len) catch return self.fail(request, "out of memory");
+        for (buses, can_ui.buses.items) |*out, entry| {
+            out.* = .{ .name = entry.name, .messages = &.{} };
+            const database = self.can_wiring.database orelse continue;
+            const bus = database.busFor(entry.name) orelse continue;
+            const messages = arena.alloc(MessageJson, bus.messages.len) catch return self.fail(request, "out of memory");
+            for (messages, bus.messages) |*message_out, message| {
+                const signals = arena.alloc(SignalJson, message.signals.len) catch return self.fail(request, "out of memory");
+                for (signals, message.signals) |*signal_out, signal| signal_out.* = .{
+                    .name = signal.name,
+                    .start = signal.start,
+                    .length = signal.length,
+                    .bigEndian = signal.big_endian,
+                    .kind = @tagName(signal.kind),
+                    .factor = signal.factor,
+                    .offset = signal.offset,
+                    .unit = signal.unit,
+                    .min = signal.min,
+                    .max = signal.max,
+                    .labels = signal.labels,
+                };
+                message_out.* = .{ .id = message.id, .extended = message.extended, .name = message.name, .length = message.length, .intervalMs = message.interval_ms, .signals = signals };
+            }
+            out.messages = messages;
+        }
+        self.respond(request, .{ .buses = buses });
+    }
+
+    /// Custom request `c2k/can/frames`: the frames numbered `since` and above
+    /// (0 from the start), at most `limit` (default 512). Answers `frames`
+    /// (`seq`, `timePs`, `bus` (index of `c2k/can/list`), `id`, `extended`,
+    /// `remote`, `fd`, `dlc`, `data` (hex), `direction` (`tx`: sent by the
+    /// device, `rx`: by another node), `acked`), `next` (the `since` of the
+    /// following request) and `lost` (frames the emulator no longer held).
+    fn canFrames(self: *Server, request: Request) void {
+        const can_ui = self.acquireCan(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Arguments = struct { since: u64 = 0, limit: u32 = 512 };
+        const arguments = self.argumentsOf(request, Arguments, arena) orelse return;
+        var records: std.ArrayList(ui_can.Record) = .empty;
+        const batch = can_ui.log.read(arena, arguments.since, @min(arguments.limit, 4096), &records) catch return self.fail(request, "out of memory");
+        const FrameJson = struct { seq: u64, timePs: u64, bus: u8, id: u32, extended: bool, remote: bool, fd: bool, dlc: u8, data: []const u8, direction: []const u8, acked: bool };
+        const frames = arena.alloc(FrameJson, records.items.len) catch return self.fail(request, "out of memory");
+        for (frames, records.items) |*out, record| {
+            const payload = record.frame.payload();
+            const hex = arena.alloc(u8, payload.len * 2) catch return self.fail(request, "out of memory");
+            for (payload, 0..) |byte, index| _ = std.fmt.bufPrint(hex[index * 2 ..][0..2], "{x:0>2}", .{byte}) catch unreachable;
+            out.* = .{
+                .seq = record.seq,
+                .timePs = record.ps,
+                .bus = record.bus,
+                .id = record.frame.id,
+                .extended = record.frame.extended,
+                .remote = record.frame.remote,
+                .fd = record.frame.fd,
+                .dlc = record.frame.dlc,
+                .data = hex,
+                .direction = @tagName(record.direction),
+                .acked = record.acked,
+            };
+        }
+        self.respond(request, .{ .frames = frames, .next = batch.next, .lost = batch.lost });
+    }
+
+    /// Custom request `c2k/can/send`: `bus` (name from `c2k/can/list`), `id`,
+    /// optional `extended`, `fd`, `remote` and `data` (hex, up to 8 bytes, 64 for FD).
+    /// The frame is sent by a node of the UI at the next run slice, and
+    /// again until some node acknowledges it.
+    fn canSend(self: *Server, request: Request) void {
+        const can_ui = self.acquireCan(request) orelse return;
+        defer self.release();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const Arguments = struct { bus: []const u8, id: u32, extended: bool = false, fd: bool = false, remote: bool = false, data: []const u8 = "" };
+        const arguments = self.argumentsOf(request, Arguments, arena_state.allocator()) orelse return;
+        if (arguments.id > (if (arguments.extended) @as(u32, 0x1FFF_FFFF) else 0x7FF)) return self.fail(request, "identifier out of range");
+        if (arguments.data.len % 2 != 0) return self.fail(request, "data: odd number of hex digits");
+        const length = arguments.data.len / 2;
+        if (length > (if (arguments.fd) @as(usize, 64) else 8)) return self.fail(request, "data: too long for the frame format");
+        var frame: ui_can.Frame = .{ .id = @intCast(arguments.id), .extended = arguments.extended, .fd = arguments.fd, .remote = arguments.remote };
+        for (0..length) |index| {
+            frame.data[index] = std.fmt.parseInt(u8, arguments.data[index * 2 ..][0..2], 16) catch return self.fail(request, "data: not hex digits");
+        }
+        frame.dlc = if (arguments.fd) (ui_can.Frame.fdDlc(length) orelse return self.fail(request, "data: too long")) else @intCast(length);
+        can_ui.send(arguments.bus, frame) catch |err| return self.fail(request, switch (err) {
+            error.UnknownBus => "unknown bus (c2k/can/list names them)",
+            error.QueueFull => "too many frames waiting: the bus does not take them (nobody acknowledges?)",
+        });
+        self.respond(request, .{});
+    }
+
     /// The run exposes `hub` to `c2k/watch/*` requests until `ended`.
     pub fn attachWatch(self: *Server, hub: *watch_stream.Hub, sampler: *live_watch.Sampler) void {
         self.mutex.lockUncancelable(self.io);
@@ -1954,6 +2102,7 @@ pub const Server = struct {
         self.hub = null;
         self.sampler = null;
         self.pin_inputs = null;
+        self.can_ui = null;
         if (self.phase != .closed) self.phase = .ended;
         self.changed.broadcast(self.io);
         // Requests under way finish with the run over (`Control.exit`

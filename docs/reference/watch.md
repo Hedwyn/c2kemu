@@ -55,6 +55,22 @@ Pins the board file hands to the front end (`[ui]`, see [Board file](board-file.
 A request for a pin another source owns, an unknown pin or a value outside `min` to `max`
 fails. The value applies at the start of the next run slice.
 
+## CAN
+
+Frames of the buses the board file hands to the front end (`[ui] can`; none in lockstep runs).
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/can/list` | | `buses`: in the order frame records number them, each `name` and `messages` from the signal database (empty without one): `id`, `extended`, `name`, `length`, `intervalMs`, `signals` (`name`, `start`, `length`, `bigEndian`, `kind` (`unsigned`, `signed`, `float32`, `float64`), `factor`, `offset`, `unit`, `min`, `max`, `labels` of `value`, `name`) |
+| `c2k/can/frames` | `since` (default 0), `limit` (default 512, at most 4096) | `frames`: `seq`, `timePs`, `bus` (index in `buses`), `id`, `extended`, `remote`, `fd`, `dlc`, `data` (hexadecimal), `direction` (`tx`: sent by the device, `rx`: by another node), `acked`; `next`: the `since` of the following request; `lost`: frames the emulator no longer held |
+| `c2k/can/send` | `bus` (name), `id`, `extended`, `fd`, `remote`, `data` (hexadecimal, up to 8 bytes, 64 for FD) | |
+
+A frame is listed when it ends on the bus, with the emulated time of its end; a frame nobody
+acknowledges is listed with `acked` false. The emulator keeps the last 16384 frames: a client
+polling less often than that fills up loses the oldest ones (`lost`). A frame to send is
+queued by a node of the front end at the start of the next run slice and sent again until some
+node acknowledges it; at most 32 wait.
+
 ## Variable watches
 
 Firmware variables are followed while the run goes on, as signals of the

@@ -178,6 +178,8 @@ label = "LED1"
 | Key | Type | Description |
 |---|---|---|
 | `inputs` | array of strings | pins the UI drives, named as in [`[lockstep]`](#lockstep): `analog.<pin>` (set in the quantity of the pin when it has an `[analog_scale]`, in volts otherwise) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]`, `[gpio]` or `[lockstep]`, nor a participant |
+| `can` | array of strings | CAN modules (`MCANA`, `CANA`, ...) the UI shows in its CAN panel and sends frames on, as one more node of their bus. Not available in lockstep runs |
+| `can_db` | string | signal database in KCD (Kayak XML) format, read with the board file (relative paths as for `[[can]]` scripts). The panel names and decodes the frames of its messages and builds frames from signal values. The `<Bus>` of the file named like the module is used, or the only bus of the file. Needs `can` |
 
 The UI sets a value at any time; the emulator applies it at the start of its next run slice,
 stamped with the emulated time reached then (a value set while the run is stopped applies

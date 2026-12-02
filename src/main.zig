@@ -352,6 +352,20 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         }
     }
     defer can_network.finishLogs(io) catch {};
+    // CAN buses of the UI of a debug session (board file `[ui]`). Not in a
+    // lockstep run: the master owns the timeline and the traffic.
+    var ui_can_state: emu.ui_can.Ui = undefined;
+    var ui_can_active = false;
+    defer if (ui_can_active) ui_can_state.deinit();
+    if (session.dap != null and lockstep_spec == null) if (board) |b| if (b.ui_can.buses.len != 0) {
+        ui_can_state = try .init(std.heap.smp_allocator, io);
+        ui_can_active = true;
+        for (b.ui_can.buses) |name| {
+            const link = try can_network.link(&periph, name, .{ .bit_rate = b.canBitRate(name) });
+            // The controller of the device is the first node of its bus.
+            try ui_can_state.connect(&link.bus, 0);
+        }
+    };
     var bridges: std.ArrayList(*CanBridge) = .empty;
     defer for (bridges.items) |bridge| bridge.host.close();
     if (options.can) |text| {
@@ -688,6 +702,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .lockstep = if (lockstep_active) &lockstep_session else null,
         .watch = if (watch_active) &watch_hub else null,
         .pin_inputs = if (pin_inputs_active) &pin_inputs else null,
+        .can_ui = if (ui_can_active) &ui_can_state else null,
         .sampler = if (session.dap != null) &live_sampler else null,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
@@ -744,6 +759,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.attachDevice(&device.peripherals);
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         if (pin_inputs_active) server.attachInputs(&pin_inputs);
+        if (ui_can_active) server.attachCan(&ui_can_state, board.?.ui_can);
         server.started(&control, &program);
         session.started = true;
     }
@@ -1042,6 +1058,8 @@ const Run = struct {
     sampler: ?*emu.live_watch.Sampler = null,
     /// Pins the UI drives: its requests are applied between slices.
     pin_inputs: ?*emu.ui_inputs.Inputs = null,
+    /// CAN frames the UI sends: moved onto the bus between slices.
+    can_ui: ?*emu.ui_can.Ui = null,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -1073,6 +1091,7 @@ const Run = struct {
             // Applied by the CPU at the end of the next instruction.
             self.resets.apply(self.time.nowPs(), self.reset_controller);
             if (self.pin_inputs) |pins| if (pins.drain(self.time.nowPs())) self.gpio_inputs.refreshLive(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() });
+            if (self.can_ui) |can_ui| if (can_ui.drain(self.time.nowPs())) self.mem.requestSync();
             self.gpio_inputs.apply(.{ .cycle = cpu.cycles, .ps = self.time.nowPs() }, self.gpio);
             var slice_end = cpu.cycles +| slice_cycles;
             if (self.pacer != null) slice_end = @min(slice_end, self.time.cycleAt(self.time.nowPs() + self.paced_slice_ps));

@@ -17,7 +17,9 @@
 //    one-shot, outputs forced low, with no software in the path;
 //  - GPIO8 is an active-low interlock sampled by the ISR: asserted, the duty is
 //    forced to 0 until it is released;
-//  - the main loop sends a telemetry frame on CANA every 10 ms.
+//  - the main loop sends a telemetry frame on CANA every 10 ms and takes the
+//    current setpoint from a command frame (0x110, 0.1 A, 16 bits little
+//    endian).
 //
 // @date: 18.11.2026
 // @author: Baptiste Pestourie
@@ -61,6 +63,9 @@
 #define CAN_BIT_TQ          20U
 #define CAN_TELEMETRY_ID    0x200U
 #define CAN_TELEMETRY_OBJ   1U
+#define CAN_COMMAND_ID      0x110U
+#define CAN_COMMAND_OBJ     2U
+#define SETPOINT_MAX_DA     130U            // 13 A, below the trip level
 #define TELEMETRY_PERIODS   500U            // 10 ms
 
 #define SETTINGS_MAGIC      0xC0DEU
@@ -633,7 +638,30 @@ static void initCan(void)
     CAN_setupMessageObject(CANA_BASE, CAN_TELEMETRY_OBJ, CAN_TELEMETRY_ID,
                            CAN_MSG_FRAME_STD, CAN_MSG_OBJ_TYPE_TX, 0U,
                            CAN_MSG_OBJ_NO_FLAGS, 8U);
+    CAN_setupMessageObject(CANA_BASE, CAN_COMMAND_OBJ, CAN_COMMAND_ID,
+                           CAN_MSG_FRAME_STD, CAN_MSG_OBJ_TYPE_RX, 0U,
+                           CAN_MSG_OBJ_NO_FLAGS, 2U);
     CAN_startModule(CANA_BASE);
+}
+
+// Command frame: current setpoint (0.1 A, 16 bits, little endian), applied
+// until the next command; kept within the safe range.
+static void receiveCommand(void)
+{
+    uint16_t data[8];
+    uint32_t id;
+    CAN_MsgFrameType type;
+    uint16_t setpoint;
+
+    if((CAN_getNewDataFlags(CANA_BASE) & (1UL << (CAN_COMMAND_OBJ - 1U))) == 0U)
+    {
+        return;
+    }
+    if(CAN_readMessageWithID(CANA_BASE, CAN_COMMAND_OBJ, &type, &id, data))
+    {
+        setpoint = (data[0] & 0xFFU) | ((data[1] & 0xFFU) << 8);
+        settings.setpoint_dA = (setpoint > SETPOINT_MAX_DA) ? SETPOINT_MAX_DA : setpoint;
+    }
 }
 
 // Frame: current (0.01 A, signed), duty (1/1000), state, boot count, counter.
@@ -711,6 +739,7 @@ void main(void)
 
     for(;;)
     {
+        receiveCommand();
         if(isr_count - last_telemetry >= TELEMETRY_PERIODS || state == STATE_FAULT)
         {
             last_telemetry = isr_count;

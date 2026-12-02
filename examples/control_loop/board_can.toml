@@ -1,0 +1,37 @@
+# Closed loop on the buck plant (as board_plant.toml), with CANA shown in the UI
+# CAN panel: the telemetry frames of the device, decoded with control_loop.kcd,
+# and a setpoint command sent from the panel (Setpoint, 0x110, 0.1 A) that the
+# regulated current follows. A script sends one command at 30 ms, before any
+# sent by hand.
+#
+#   c2kemu-ui examples/control_loop/f28004x/control_loop.out --board examples/control_loop/board_can.toml --run
+preset = "LAUNCHXL-F280049C"
+
+[analog]
+A2 = { source = "plugin", model = "buck_plant", params = { quantity = "sense", r_mohm = 1200, trace = "buck_plant.vcd" } }
+A3 = { source = "plugin", model = "buck_plant", params = { quantity = "vout" } }
+A4 = { source = "plugin", model = "buck_plant", params = { quantity = "il1" } }
+
+[ui]
+can = ["CANA"]
+can_db = "examples/control_loop/control_loop.kcd"
+
+[[can]]
+bus = "CANA"
+bit_rate = 500_000
+script = "examples/control_loop/setpoint.log"
+
+[gpio]
+GPIO8 = 1
+
+[[participant]]
+bus = "gpio"
+role = "tap"
+pins = ["GPIO0", "GPIO2", "GPIO4"]
+model = "buck_plant"
+
+[[participant]]
+bus = "i2c.I2CA"
+address = 0x50
+model = "eeprom_24xx"
+params = { part = "24LC256" }

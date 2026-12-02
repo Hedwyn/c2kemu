@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- CAN messages of control_loop on CANA: a setpoint command from the host, the telemetry frame of the device. -->
+<NetworkDefinition xmlns="http://kayak.2codeornot2code.org/1.0">
+  <Document name="control_loop" version="1"/>
+  <Node id="1" name="control_loop"/>
+  <Node id="2" name="host"/>
+  <Bus name="CANA">
+    <Message id="0x110" name="Setpoint" length="2">
+      <Producer><NodeRef id="2"/></Producer>
+      <Signal name="current" offset="0" length="16" endianess="little">
+        <Value type="unsigned" slope="0.1" intercept="0" unit="A" min="0" max="13"/>
+      </Signal>
+    </Message>
+    <Message id="0x200" name="Telemetry" length="8" interval="10">
+      <Producer><NodeRef id="1"/></Producer>
+      <Signal name="current" offset="0" length="16" endianess="little">
+        <Value type="signed" slope="0.01" intercept="0" unit="A"/>
+      </Signal>
+      <Signal name="duty" offset="16" length="16" endianess="little">
+        <Value type="unsigned" slope="0.001" intercept="0"/>
+      </Signal>
+      <Signal name="state" offset="32" length="8">
+        <LabelSet>
+          <Label value="0" name="Init"/>
+          <Label value="1" name="Run"/>
+          <Label value="2" name="Interlock"/>
+          <Label value="3" name="Tripped"/>
+          <Label value="4" name="Fault"/>
+        </LabelSet>
+      </Signal>
+      <Signal name="boot_count" offset="40" length="8"/>
+      <Signal name="counter" offset="48" length="16" endianess="little"/>
+    </Message>
+  </Bus>
+</NetworkDefinition>

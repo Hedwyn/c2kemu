@@ -1,0 +1,2 @@
+# Setpoint command at 30 ms: 5 A (50 x 0.1 A, 16 bits little endian).
+(0000000000.030000) can0 110#3200

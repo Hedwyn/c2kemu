@@ -62,7 +62,7 @@ zig-out/bin/c2kemu examples/control_loop/f28004x/control_loop.out \
 
 Expected:
 
-* the PWM starts at about 20.4 ms, after the EEPROM write cycle and the
+* the PWM starts at about 20.7 ms, after the EEPROM write cycle and the
   self-test;
 * `marker.controlIsr` pulses every 20 us (19.97 to 20.03 us: the interrupt
   latency varies with the instruction under way); `cpu.int_depth` shows the ISR
@@ -79,6 +79,12 @@ Expected:
 over a socket (`docs/tutorials/co-simulation.md`). `board_fmu_sync.toml` and
 `plant/BuckPlantSync.mo` give the same loop a synchronous half bridge (low gates,
 current reversal, dead-time conduction; `docs/how-to/synchronous-plant.md`).
+
+`board_can.toml` closes the loop on the plant and opens CANA in the UI CAN panel
+(`c2kemu-ui ... --board examples/control_loop/board_can.toml --run`): the telemetry
+frame (0x200) is decoded with `control_loop.kcd`, a script sends a 5 A setpoint
+command (0x110, 0.1 A, 16 bits little endian) at 30 ms, and the panel sends others
+that the regulated current follows.
 
 A button on GPIO8 replaces the constant interlock level (see the tutorial for
 the board file): the outputs of the three phases stop within two periods of

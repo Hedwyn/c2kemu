@@ -24,6 +24,7 @@ const source_panel = @import("source_panel.zig");
 const peripheral_panel = @import("peripheral_panel.zig");
 const input_panel = @import("input_panel.zig");
 const board_panel = @import("board_panel.zig");
+const can_panel = @import("can_panel.zig");
 const console_panel = @import("console_panel.zig");
 const memory_panel = @import("memory_panel.zig");
 const call_stack_panel = @import("call_stack_panel.zig");
@@ -62,6 +63,7 @@ const Panel = enum(u8) {
     peripherals,
     inputs,
     board,
+    can,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -80,6 +82,7 @@ const Panel = enum(u8) {
             .peripherals => "Peripherals",
             .inputs => "Inputs",
             .board => "Board",
+            .can => "CAN",
         };
     }
 };
@@ -111,6 +114,7 @@ fn panelIds() layout.PanelIds {
         .peripherals = @intFromEnum(Panel.peripherals),
         .inputs = @intFromEnum(Panel.inputs),
         .board = @intFromEnum(Panel.board),
+        .can = @intFromEnum(Panel.can),
     };
 }
 
@@ -119,14 +123,14 @@ const view_groups = [_]struct { title: [:0]const u8, panels: []const Panel }{
     .{ .title = "Code", .panels = &.{ .source, .flow, .postmortem } },
     .{ .title = "Data", .panels = &.{ .watch, .signals, .locals, .registers, .memory, .peripherals } },
     .{ .title = "Run", .panels = &.{ .console, .breakpoints, .stack } },
-    .{ .title = "Co-simulation", .panels = &.{ .plot, .inputs, .board } },
+    .{ .title = "Co-simulation", .panels = &.{ .plot, .inputs, .board, .can } },
 };
 
 /// Panels of the default tab group of `panel`, tried when a re-enabled panel has no remembered neighbour.
 fn defaultGroup(panel: Panel) []const Panel {
     return switch (panel) {
         .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console => &.{ .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console },
-        .watch, .locals, .registers, .signals, .inputs, .board => &.{ .watch, .locals, .registers, .signals, .inputs, .board },
+        .watch, .locals, .registers, .signals, .inputs, .board, .can => &.{ .watch, .locals, .registers, .signals, .inputs, .board, .can },
         .source, .plot => &.{},
     };
 }
@@ -187,6 +191,7 @@ const App = struct {
     peripherals: peripheral_panel.Panel,
     inputs: input_panel.Panel,
     board: board_panel.Panel = .{},
+    can: can_panel.Panel,
     /// Per panel, a panel that shared its group when it was hidden: where it goes back to.
     peers: [panel_count]?u8 = @splat(null),
     view_change: ?ViewChange = null,
@@ -473,6 +478,7 @@ fn drawPanel(app: *App, panel: Panel) void {
         .peripherals => app.peripherals.draw(),
         .inputs => app.inputs.draw(&app.session),
         .board => app.board.draw(&app.inputs, &app.session),
+        .can => app.can.draw(&app.session),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -570,6 +576,7 @@ fn frame(app: *App) void {
     app.console.pump(&app.session);
     app.peripherals.pump(&app.session, &app.snapshot);
     app.inputs.pump(&app.session, &app.snapshot);
+    app.can.pump(&app.session, &app.snapshot);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -811,6 +818,7 @@ pub fn main(init: std.process.Init) !void {
         .console = .init(gpa),
         .peripherals = .init(gpa),
         .inputs = .init(gpa),
+        .can = try .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, panelIds()),
     };
@@ -822,6 +830,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.console.deinit();
     defer app.peripherals.deinit();
     defer app.inputs.deinit();
+    defer app.can.deinit();
     app.source.bind(&app.debug);
     app.watches.bind(&app.debug);
     defer app.watches.deinit();

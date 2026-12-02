@@ -76,6 +76,8 @@
 //!
 //! [ui]                             # pins the UI of a debug session drives (one source per pin)
 //! inputs = ["analog.A2", "gpio.GPIO8"]
+//! can = ["MCANA"]                  # CAN buses the UI shows and sends on
+//! can_db = "commands.kcd"          # signal database (KCD) naming and decoding the frames
 //!
 //! [[component]]                    # a part of the board the UI draws
 //! kind = "led"                     # led, button (drives its pin) or segment7 (pins a to g, then dp)
@@ -110,6 +112,8 @@ const devid = @import("../devid.zig");
 const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
 const ui_inputs = @import("../ui_inputs.zig");
+const ui_can = @import("../ui_can.zig");
+const can_kcd = @import("../can_db/kcd.zig");
 const can_scripted = @import("../vbus/can/scripted.zig");
 const can_bus = @import("../vbus/can/bus.zig");
 
@@ -203,6 +207,8 @@ pub const Board = struct {
     lockstep: lockstep.Wiring = .{},
     /// What the UI of a debug session drives (`[ui]`).
     ui: ui_inputs.Wiring = .{},
+    /// CAN buses and signal database of the UI (`[ui]`).
+    ui_can: ui_can.Wiring = .{},
     /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
     can_nodes: []const CanNode = &.{},
     can_taps: []const CanTap = &.{},
@@ -357,7 +363,7 @@ pub const Board = struct {
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
         if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
-        if (try root.subTable("ui")) |table| try self.addUi(table, diag);
+        if (try root.subTable("ui")) |table| try self.addUi(table, registry, diag);
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
@@ -593,7 +599,7 @@ pub const Board = struct {
 
     /// Reads the `[ui]` section: the inputs become stimuli of their pins, fed
     /// by the UI of a debug session.
-    fn addUi(self: *Board, table: *toml.Table, diag: *Diagnostic) !void {
+    fn addUi(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
         const arena = self.arena.allocator();
         const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "ui" };
         var slots: std.ArrayList(ui_inputs.Slot) = .empty;
@@ -635,6 +641,7 @@ pub const Board = struct {
                 }
             }
         }
+        try self.addUiCan(table, registry, diag);
         try fields.finish();
         if (added.items.len != 0) {
             const merged = try arena.alloc(analog_mod.Entry, self.analog.entries.len + added.items.len);
@@ -643,6 +650,39 @@ pub const Board = struct {
             self.analog.entries = merged;
         }
         self.ui = .{ .slots = slots.items };
+    }
+
+    /// Reads the CAN keys of `[ui]`: `can` (modules) and `can_db` (KCD file).
+    fn addUiCan(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
+        const arena = self.arena.allocator();
+        var buses: std.ArrayList([]const u8) = .empty;
+        if (table.get("can")) |entry| {
+            for (try self.nameList(entry, "ui.can", diag)) |name| {
+                const module = self.canModuleName(name) orelse
+                    return diag.fail(entry.line, "ui.can: unknown CAN module '{s}' (CAN modules: {f})", .{ name, CanModuleList{ .device = self.device } });
+                for (buses.items) |other| {
+                    if (std.mem.eql(u8, other, module)) return diag.fail(entry.line, "ui.can: '{s}' listed twice", .{name});
+                }
+                try buses.append(arena, module);
+            }
+        }
+        var database: ?*const can_kcd.Database = null;
+        if (table.get("can_db")) |entry| {
+            const path = switch (entry.value) {
+                .string => |text| text,
+                else => return diag.fail(entry.line, "ui.can_db: expected a file name", .{}),
+            };
+            if (buses.items.len == 0) return diag.fail(entry.line, "ui.can_db: needs 'can' (the buses it describes)", .{});
+            const files = registry.files orelse return diag.fail(entry.line, "ui.can_db: files are not available here", .{});
+            const text = files.read(arena, path) catch |err|
+                return diag.fail(entry.line, "ui.can_db: {s}: {t}", .{ path, err });
+            const parsed = try arena.create(can_kcd.Database);
+            var error_line: usize = 0;
+            parsed.* = can_kcd.Database.parse(arena, text, &error_line) catch |err|
+                return diag.fail(entry.line, "ui.can_db: {s}, line {d}: {t}", .{ path, error_line, err });
+            database = parsed;
+        }
+        self.ui_can = .{ .buses = buses.items, .database = database };
     }
 
     /// Reads the `[[component]]` entries: parts the UI draws. A button gets
@@ -1419,6 +1459,7 @@ const TestScripts = struct {
 
     fn read(_: *anyopaque, _: Allocator, path: []const u8) anyerror![]const u8 {
         if (std.mem.eql(u8, path, "keep.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#02\n";
+        if (std.mem.eql(u8, path, "ui.kcd")) return "<NetworkDefinition><Bus name=\"CANA\"><Message id=\"0x110\" length=\"2\"><Signal name=\"x\" offset=\"0\" length=\"8\"/></Message></Bus></NetworkDefinition>";
         if (std.mem.eql(u8, path, "bad.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#0\n";
         return error.FileNotFound;
     }
@@ -1775,6 +1816,28 @@ test "ui section: inputs are stimuli of their pins, the others are listed read-o
     const input = board.ui.slots[0].driver.analog;
     try input.push(10, 8_000_000, 0, 100);
     try testing.expectEqual(@as(i64, 2_500_000), board.analog.pinMicrovolts("A2", 50));
+}
+
+test "ui section: CAN buses and database" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[ui]
+        \\can = ["CANA"]
+        \\can_db = "ui.kcd"
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(@as(usize, 1), board.ui_can.buses.len);
+    const database = board.ui_can.database.?;
+    try testing.expect(database.busFor("CANA").?.find(0x110, false) != null);
+}
+
+test "ui section: rejected CAN entries" {
+    const head = "preset = 'LAUNCHXL-F280049C'\n";
+    try expectRejected(head ++ "[ui]\ncan = ['MCANZ']\n", 3, "ui.can: unknown CAN module 'MCANZ' (CAN modules: CANA, CANB)");
+    try expectRejected(head ++ "[ui]\ncan = ['CANA', 'CANA']\n", 3, "ui.can: 'CANA' listed twice");
+    try expectRejected(head ++ "[ui]\ncan_db = 'ui.kcd'\n", 3, "ui.can_db: needs 'can' (the buses it describes)");
+    try expectRejected(head ++ "[ui]\ncan = ['CANA']\ncan_db = 'nope.kcd'\n", 4, "ui.can_db: nope.kcd: FileNotFound");
 }
 
 test "ui section: rejected entries" {

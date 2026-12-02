@@ -565,6 +565,15 @@ pub fn build(b: *std.Build) void {
         }) }));
         test_step.dependOn(&ui_tests.step);
     }
+    // UI models that use the emulator library.
+    for ([_][]const u8{"src/ui/can_model.zig"}) |ui_test_file| {
+        const ui_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(ui_test_file),
+            .target = target,
+            .imports = &.{.{ .name = "c2kemu", .module = mod }},
+        }) }));
+        test_step.dependOn(&ui_tests.step);
+    }
     test_step.dependOn(&run_audit_tests.step);
     test_step.dependOn(&run_sweep_tests.step);
     test_step.dependOn(&run_semantic_tests.step);

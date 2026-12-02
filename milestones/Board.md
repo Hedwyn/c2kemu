@@ -12,7 +12,7 @@ kanban-plugin: board
 - [ ] Watch panel follow-ups of [[M16.5 Watch panel and view rules]]: no UI test clicks, edits or drags (checked by screenshots of the startup state only), watches and rules are not saved with the layout ([[M16.8 Layout persistence and commands]]), no "Add to watch" on plot trace chips, arrays show their first 64 elements only #M16
 - [ ] Live variable sampling follow-ups of [[M16.2 Live variable sampling]]: cost of a `trigger` hit (about 5.9 k host cycles: block exit, one slow-path instruction, re-entry; a hit inline in the decoded block would make 50 kHz ISRs nearly free), VCD export writes late plugin events at the last timestamp (the stream sorts them), `buck_plant.c` publishes no signals, trigger samples are not taken while single-stepping through the address, write-watch streaming stays in the UI backlog #M16
 - [ ] Watch stream follow-ups of [[M16.1 Watch protocol]]: attach in FMU runs (`src/fmu` has no DAP path), value of a signal at subscription time mid-run (last value per signal on the bus) #M16
-- [ ] UI follow-ups of [[M16 Debugger and co-simulation UI]]: write-watch streaming of firmware variables (watched page on the slow memory path, one stream record per write, no halt), XY plots, bus decode lanes (I2C, SPI, CAN), DBC decoding in the CAN log, per-line hit counts / cycle heat map in the source view, web build (zgui needs the emsdk sysroot headers, emulator link over WebSocket), time cursor driving reverse execution once it exists (not for FMU runs) #M16 #later
+- [ ] UI follow-ups of [[M16 Debugger and co-simulation UI]]: write-watch streaming of firmware variables (watched page on the slow memory path, one stream record per write, no halt), XY plots, bus decode lanes (I2C, SPI, CAN), DBC decoding in the CAN log (KCD done in [[M16.11 CAN log and command panel]]), per-line hit counts / cycle heat map in the source view, web build (zgui needs the emsdk sysroot headers, emulator link over WebSocket), time cursor driving reverse execution once it exists (not for FMU runs) #M16 #later
 - [ ] F28004x: older drivers read the ADC offset trims at 0x70594 on every part, outside the 0x400-word OTP of F280041 (unmapped read); check on hardware what the one-bank parts return there and model it #later
 - [ ] control_loop: the current loop (kp 0.02 / A, ki 0.0005 / A per period, tuned for 1.2 ohm and 470 uF) oscillates and trips the overcurrent comparator when the synchronous stage reverses with a small inductance or capacitor (22 to 47 uH at 1 to 3 ohm, 100 uF at 10 ohm; `docs/how-to/synchronous-plant.md`); check whether the sampling at the counter zero or the gains cause it #M11
 - [ ] [[M15.3 Application start state]]: out of scope for now (user responsibility), demo implementation on branch `feat/start-state` #M15
@@ -109,11 +109,11 @@ kanban-plugin: board
 
 - [ ] [[M16 Debugger and co-simulation UI]] #M16
 - [ ] [[M16.6 Source view]] #M16
+- [ ] CAN panel follow-ups of [[M16.11 CAN log and command panel]]: DBC databases, big endian signal position of KCD files unchecked against files from other tools (read as the most significant bit, DBC style; the format text speaks of the least significant bit), `c2k/can/send` answers success before the frame is moved to the node and drops it when the node queue is full, multiplexed signals skipped, FD frames sent but not exercised, resend from a log row #M16
 - [ ] Source view follow-ups of [[M16.6 Source view]]: no click-driven test (checked by screenshots; gutter path exercised through `--break`), DWARF overlay limited to go-to-definition of functions (`c2k/locate`; no colouring of globals/locals/enums, no go-to for variables), disassembly coloured by the assembly lexer instead of decoder operands, no FreeType rasterizer, run to cursor and frame selection not exercised by hand, find highlights only the current match #M16
 - [ ] [[M16.7 Debugger panels]] #M16
 - [ ] [[M16.8 Layout persistence and commands]] #M16
 - [ ] [[M16.10 Peripheral register bitfields]] #M16
-- [ ] [[M16.11 CAN log and command panel]] #M16
 - [ ] [[M16.12 View menu and panel visibility]] #M16
 - [ ] [[M15 Firmware bring-up robustness]] #M15
 - [ ] FMI FMU: check the control_loop buck plant FMU against the M14.5 plugin plant (same parameters as `examples/control_loop/plant/BuckPlant.mo`: `r_mohm = 1000`, `dcr_mohm = 10` for the plugin, regulated output within the step latency; R = 1 ohm puts the steady duty at 1/3, where the ePWM3 pulse of the Backlog item shows) #M14
@@ -136,6 +136,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M16.11 CAN log and command panel]] #M16
 - [ ] [[M16.9 Co-simulation panels]] #M16
 - [ ] [[M15.17 Example plant initial state]] #M15
 - [ ] [[M14.6 Co-simulation tutorial]] #M14
