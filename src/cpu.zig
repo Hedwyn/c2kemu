@@ -245,8 +245,11 @@ const DecodedEntry = struct {
 /// Decode cache size, in entries (direct-mapped, see `cacheIndex`). A power of two.
 const decode_cache_len = 16384;
 
-/// Block cache size, in entries (direct-mapped, see `cacheIndex`). A power of two.
-const block_cache_len = 8192;
+/// Block cache size, in entries (direct-mapped, see `cacheIndex`). A power of
+/// two. Blocks also start where execution resumes after an interrupt or a
+/// device sync, mid-way through others: a busy application needs tens of
+/// thousands of entries, or blocks keep evicting each other.
+const block_cache_len = 65536;
 /// Instructions of the block cache, shared by all blocks. The cache is flushed when full.
 const block_pool_len = 65536;
 
@@ -1217,6 +1220,14 @@ pub const Cpu = struct {
         };
     }
 
+    /// The instruction at `pc`, through the decode cache: blocks are rebuilt
+    /// far more often than their code changes (block cache conflicts).
+    fn cachedInstructionAt(self: *Cpu, pc: Address) Error!Instruction {
+        const entry = &self.decode_cache[cacheIndex(pc, decode_cache_len)];
+        if (entry.pc != pc or entry.gen != self.page_gens[pc / memory.page_words]) try self.decode(entry, pc);
+        return entry.instr;
+    }
+
     /// The instruction at `pc`: a `.breakpoint` one at a debugger breakpoint, a
     /// `.hook` one at a hooked address, an illegal
     /// instruction trap (ITRAP0 of the same size) for an extension the device
@@ -1921,7 +1932,7 @@ pub const Cpu = struct {
         var ended = false;
         var after_prefix = false;
         while (len < block_max_len and !ended) {
-            const instr = self.decodeAt(at) catch break;
+            const instr = self.cachedInstructionAt(at) catch break;
             // IDLE may wait in place: always stepped (`executeIdle`).
             if (instr.op == .idle) break;
             // Only the generation of the first page is tracked.
@@ -1953,7 +1964,7 @@ pub const Cpu = struct {
         if (instr.op != .rpt_imm8 and instr.op != .rpt_loc16) return false;
         const following = at +% 1;
         if (following % memory.page_words == 0) return false;
-        const next = self.decodeAt(following) catch return false;
+        const next = self.cachedInstructionAt(following) catch return false;
         const spans_pages = next.size == 2 and (following +% 1) % memory.page_words == 0;
         return !spans_pages and next.op.repeatable();
     }

@@ -2072,6 +2072,25 @@ test "run follows code rewritten between slices and an invalid opcode stops it" 
     try t.expectEqual(6, b.cpu.instructions);
 }
 
+test "a block chained to a block of another page follows code rewritten there" {
+    // LB 0x8040, to ADDB ACC,#1 ; ESTOP0 on another page.
+    var b = try Bench.init(&.{ 0x0040, 0x8040 });
+    defer b.deinit();
+    try b.wr(0x8040, 0x0901);
+    try b.wr(0x8041, 0x7625);
+    // From the second run on, the LB block chains to its target.
+    for (1..4) |count| {
+        b.cpu.pc = code_base;
+        try t.expectEqual(.software_breakpoint, try b.cpu.run(1_000_000));
+        try t.expectEqual(count, b.cpu.acc);
+    }
+    // SUBB ACC,#1: only the target page changes, the LB block stays.
+    try b.wr(0x8040, 0x1901);
+    b.cpu.pc = code_base;
+    try t.expectEqual(.software_breakpoint, try b.cpu.run(1_000_000));
+    try t.expectEqual(2, b.cpu.acc);
+}
+
 test "SB 8bitOffset,COND" {
     // SB 2,UNC ; - ; SB -2,EQ (taken) ; SB 1,NEQ (not taken)
     var b = try Bench.init(&.{ 0x6F02, 0x0000, 0x7700, 0x6000 });
