@@ -11,6 +11,10 @@ differs from the above, the tag prevails:
   - include/c2k_plugin.h and include/c2k_plugin.zig (the plugin API) are
     licensed under MIT, so that plugins can include them freely.
   - Files under examples/ are not covered by the LGPL. See examples/NOTICE.
+  - src/ti_rts_code.zig (test data, not compiled into the emulator) holds
+    machine code of TI compiler run-time support routines, under
+    BSD-3-Clause (Texas Instruments) and SunPro (Sun Microsystems); the
+    notices are in the file.
 
 Plugin exception
 ----------------

@@ -56,70 +56,64 @@ pub const Routine = enum {
     logf,
 };
 
-/// Code of the TI run-time support library (COFF ABI). Null words are not
-/// compared: they hold the absolute address of another routine.
-const ull_cmp_code = [_]?u16{ 0x28AC, 0xFFFF, 0x0F42, 0x6003, 0xA9A9, 0x0F44, 0x56B1, 0x00AC, 0x56B6, 0x01AC, 0x92AC, 0x7620 };
-
-const ull_mod_code = [_]?u16{
-    0xD500, 0xA0BD, 0xA0BD, 0xA0BD, 0xA0BD, 0xA0BD, 0xA0BD, 0x8AA9, 0xA9A5, 0x0F50, 0x6003, 0xA9A9, 0x0F52, 0x6111, 0x680E,
-    0x0650, 0x6110, 0x0650, 0x1E4A, 0x0652, 0x1E4C, 0xA8A9, null,   null,   0x0646, 0xA348, 0xFE8C, 0x0006, 0xA8A9, 0x6FFD,
-    0x5633, 0x6FFB, 0x0200, 0xA8AB, 0xF61F, 0x5617, 0x0052, 0xA0AB, 0xF61F, 0x5617, 0x0052, 0xFF5A, 0x0200, 0x6FEF,
+/// Signature of a routine of the TI run-time support library (COFF ABI):
+/// hashes of its code, so that the emulator holds none of TI's code (the
+/// tests have it, `ti_rts_code.zig`). A different compiler version may
+/// compile a routine differently: it is then not recognised, and interpreted.
+const Signature = struct {
+    /// Words of code.
+    len: u16,
+    /// Hash of the first two words: rejects most addresses at once.
+    prefix: u64,
+    /// Hash of all the words, those of `wildcards` taken as zero.
+    digest: u64,
+    /// Words not compared: the absolute address of another routine, paths
+    /// left to the interpreter whatever they hold.
+    wildcards: []const WordRange = &.{},
 };
-/// Index in `ull_mod_code` of the `LCR MAINDIV` instruction.
+
+pub const WordRange = struct { start: u16, len: u16 };
+
+/// Longest routine with a signature, in words.
+const max_signature_len = 299;
+
+/// Hash of the first two of `words`, as in `Signature.prefix`.
+pub fn prefixOf(words: *const [2]u16) u64 {
+    const bytes: [2]u16 = .{ std.mem.nativeToLittle(u16, words[0]), std.mem.nativeToLittle(u16, words[1]) };
+    return std.hash.Wyhash.hash(0, std.mem.asBytes(&bytes));
+}
+
+/// Hash of `words` with those of `wildcards` taken as zero, as in `Signature.digest`.
+pub fn digestOf(words: []const u16, wildcards: []const WordRange) u64 {
+    var buffer: [max_signature_len]u16 = undefined;
+    const masked = buffer[0..words.len];
+    for (masked, words) |*out, word| out.* = std.mem.nativeToLittle(u16, word);
+    for (wildcards) |range| @memset(masked[range.start..][0..range.len], 0);
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(masked));
+}
+
+const ull_cmp_signature: Signature = .{ .len = 12, .prefix = 0x2BAC_FEF3_F94B_28C2, .digest = 0x3887_F061_547E_B906 };
+
+/// `ULL$$MOD`: its `LCR MAINDIV` (`ull_mod_lcr`) not compared.
+const ull_mod_signature: Signature = .{ .len = 44, .prefix = 0xB8BE_D388_62C7_A977, .digest = 0xC5A4_A7B9_E5ED_7044, .wildcards = &.{.{ .start = ull_mod_lcr, .len = 2 }} };
+/// Index in `ULL$$MOD` of the `LCR MAINDIV` instruction.
 const ull_mod_lcr = 22;
 
-const maindiv_code = [_]?u16{
-    0xD03F, 0x565E, 0x565E, 0x640E, 0x5635, 0x5652, 0x21A5, 0x5635, 0x5652, 0x22A8, 0x93A0, 0x9FAC, 0x9FA5, 0x97A0, 0x2AA8,
-    0x56A0, 0xD881, 0x56A0, 0x8AA9, 0xA9A5, 0x064A, 0xFF53, 0x1E4A, 0xFF5A, 0x0648, 0xFF53, 0x1E48, 0x0F4C, 0x6003, 0xA9A9,
-    0x0F4E, 0x680A, 0x0648, 0x565D, 0x004E, 0x5654, 0x004C, 0x1E48, 0xA94A, 0x3B08, 0x6F03, 0x0648, 0x2908, 0x0646, 0xFF53,
-    0x1E46, 0x0644, 0xFF53, 0x1E44, 0xA8A9, 0xA0AB, 0x0008, 0xFFDE, 0x0006,
-};
+const maindiv_signature: Signature = .{ .len = 54, .prefix = 0x4462_0977_3BF2_CC45, .digest = 0x42D7_9CB7_C645_5024 };
 
-const fs_div_code = [_]?u16{
-    0x3ABD, 0xB2BD, 0xAABD, 0xA2BD, 0xFE02, 0x2901, 0xBFA9, 0x0F12, 0xFF58, 0x615B, 0x5CA8, 0x917F, 0x08A8, 0x0080, 0x1E42,
-    0x93A4, 0xFFD6, 0x5CA8, 0xBFA9, 0x0F16, 0x6167, 0x5DA8, 0x917F, 0x08A8, 0x0080, 0x59A8, 0x58A9, 0x93A5, 0xFFD6, 0x5DA8,
-    0x93A4, 0x71A5, 0x18A8, 0x0100, 0x97A6, 0x18A4, 0x00FF, 0x18A5, 0x00FF, 0xDC7F, 0x92A4, 0x9EA5, 0x96A7, 0x644D, 0x08A9,
-    0xFF01, 0x623E, 0x93A1, 0x92A0, 0xFF36, 0x59A8, 0x58A9, 0x0642, 0xFF35, 0xF60E, 0x1FA1, 0x5BA9, 0x01A3, 0xF60A, 0x1FA1,
-    0x562D, 0x04A2, 0x2DA3, 0x36A0, 0xFF40, 0xF60B, 0x1FA1, 0xFF33, 0x9B00, 0xFF30, 0xFF54, 0x0CA2, 0x95A3, 0xFF40, 0x08A7,
-    0x0001, 0xF61F, 0xFF77, 0x0920, 0xFF40, 0x08A7, 0x0001, 0xF61F, 0xFF77, 0xFF5A, 0x92A7, 0x6522, 0x08A9, 0xFF01, 0x6313,
-    0xA9A9, 0xFF46, 0x917F, 0x5BA8, 0x5AA9, 0x25A6, 0x95A7, 0xFF96, 0x0CA2, 0x95A3, 0xBDA9, 0x0F12, 0xFE82, 0x82BE, 0x86BE,
-    0x8BBE, 0x8EBE, 0x0006, 0x9B00, 0xFF57, 0x08A8, 0xFF7F, 0xFF5A, 0x93A6, 0x60F2, 0x28A8, 0x8000, 0x71AA, 0x92AB, 0x6FED,
-    0xFF20, 0x0000, 0x6FEA, 0xFF5A, 0x93A4, 0x18A8, 0x0100, 0xFF96, 0x5CA8, 0xA9A9, 0x08A8, 0xFF7F, 0x1CA8, 0x8000, 0xCBA4,
-    0x6FDD,
-};
+const fs_div_signature: Signature = .{ .len = 136, .prefix = 0x56B2_3321_1319_F278, .digest = 0x286F_5EDA_71D7_8450 };
 
 /// `logf`: only the words of the paths run natively are compared, the others
-/// (special operands, |x - 1| small) are interpreted whatever they hold. Null
-/// words also stand for the `LCR FS$$DIV` and the paths' gaps.
-const logf_code = logf_head ++ @as([28]?u16, @splat(null)) ++ logf_body ++ @as([62]?u16, @splat(null)) ++ logf_tail;
+/// (special operands, |x - 1| small) are interpreted whatever they hold; the
+/// `LCR FS$$DIV` (`logf_lcr`) is not compared either.
+const logf_signature: Signature = .{ .len = 299, .prefix = 0x24A3_3259_2FFD_DAEF, .digest = 0x0C70_DF83_6848_1730, .wildcards = &.{
+    .{ .start = 18, .len = 28 },
+    .{ .start = 52, .len = 4 },
+    .{ .start = logf_lcr, .len = 2 },
+    .{ .start = 225, .len = 62 },
+} };
 
-/// Entry, up to the branch to the positive normal operands.
-const logf_head = [_]?u16{
-    0xB2BD, 0xAABD, 0xE203, 0x04BD, 0xE203, 0x05BD, 0xE203, 0x06BD, 0xE203, 0x07BD, 0xFE02, 0xBFA6, 0x0F12, 0x9A00, 0x9B80,
-    0x86A6, 0x0FA6, 0x651D,
-};
-
-/// Positive normal operands: reduction, division, polynomial, the four ways
-/// to combine it with the exponent.
-const logf_body = [_]?u16{
-    0xD100, 0x9A00, 0x28A8, 0x7F80, 0x0FA2, 0x6205, null,   null,   null,   null,   0xAAAB, 0xAAA9, 0x28AC, 0x0017, 0x18AA,
-    0x007F, 0x5610, 0x07A1, 0x197F, 0x8BA9, 0x28A9, 0xFB20, 0x9B4A, 0x07AB, 0x1EA6, 0x5610, 0x9B00, 0x9001, 0x5601, 0x00A1,
-    0x06A6, 0x9180, 0x9000, 0x1CA8, 0x3F80, 0xCAAB, 0xCBAA, 0xBDA9, 0x0F12, 0x8F00, 0xC000, 0xA9A2, 0xA9A9, 0xFF1F, 0x0001,
-    0xE8AF, 0xE004, 0x917F, 0x0FA4, 0xFFE4, 0x0082, 0xE890, 0x0021, 0xE6CF, 0x0020, null,   null,   0xE801, 0xF957, 0xE80D,
-    0x5557, 0xE801, 0xF48A, 0xE700, 0x0005, 0xAAA9, 0x8F30, 0xA3D0, 0xE80F, 0x4F72, 0xE700, 0x016B, 0xBDA1, 0x0F16, 0x03A4,
-    0xE700, 0x00D6, 0x8F35, 0xC288, 0xE801, 0xF3C2, 0xA8AB, 0xE80C, 0xF132, 0xE710, 0x01F6, 0x565D, 0x00A2, 0xE689, 0x0009,
-    0xE700, 0x00D7, 0xCAAB, 0xE700, 0x01AD, 0xE801, 0xF666, 0xE80E, 0x709E, 0xE710, 0x01F2, 0xCBAA, 0xE700, 0x009A, 0xFF58,
-    0xE710, 0x0153, 0x6528, 0xE84F, 0xC022, 0xB2A9, 0xE700, 0x00A2, 0x6116, 0xE710, 0x009D, 0xE801, 0xB8BB, 0xE801, 0xF98F,
-    0xE700, 0x0140, 0xE80F, 0xBE8B, 0xE700, 0x005D, 0xE80B, 0x8C07, 0xE710, 0x0140, 0xE700, 0x0079, 0xE720, 0x0010, 0x6F21,
-    0xE710, 0x0099, 0x7700, 0xE700, 0x0040, 0x7700, 0xE720, 0x0010, 0x7700, 0xE720, 0x0020, 0x6F5F, 0xB2A9, 0x6119, 0xE720,
-    0x00E5, 0xE801, 0xB8BA, 0xE801, 0xF98B, 0xE80F, 0xBE8A, 0xE700, 0x0140, 0xE700, 0x0052, 0xE80B, 0x8C03, 0xE720, 0x0080,
-    0xE700, 0x0059, 0xE720, 0x0100, 0x7700, 0xE720, 0x0008, 0x6F45, 0xE720, 0x00E1, 0x7700, 0xE700, 0x0040, 0x6FDE,
-};
-
-/// Return.
-const logf_tail = [_]?u16{ 0xFE82, 0xE2AF, 0x07BE, 0xE2AF, 0x06BE, 0xE2AF, 0x05BE, 0xE2AF, 0x04BE, 0x86BE, 0x8BBE, 0x0006 };
-
-/// Index in `logf_code` of the `LCR FS$$DIV` instruction.
+/// Index in `logf` of the `LCR FS$$DIV` instruction.
 const logf_lcr = 101;
 
 /// Most pages a matched routine and the routines it calls span: `logf` (299
@@ -182,22 +176,20 @@ pub const Matches = struct {
 
 /// The routine whose code starts at `pc`, null when there is none.
 pub fn match(mem: *Memory, pc: Address) ?Match {
+    // Hashed once for all signatures: most addresses fail there.
+    const prefix = prefixAt(mem, pc) orelse return null;
     var found: Match = .{ .pc = pc };
     found.routine = blk: {
-        if (codeAt(mem, &found, pc, &ull_cmp_code)) break :blk .ull_cmp;
+        if (signatureAt(mem, &found, pc, prefix, &ull_cmp_signature)) break :blk .ull_cmp;
         found.page_count = 0;
-        if (codeAt(mem, &found, pc, &fs_div_code)) break :blk .fs_div;
+        if (signatureAt(mem, &found, pc, prefix, &fs_div_signature)) break :blk .fs_div;
         found.page_count = 0;
-        if (codeAt(mem, &found, pc, &logf_code)) {
-            if (lcrTarget(mem, pc + logf_lcr)) |target| {
-                if (codeAt(mem, &found, target, &fs_div_code)) break :blk .logf;
-            }
+        if (signatureAt(mem, &found, pc, prefix, &logf_signature)) {
+            if (calleeAt(mem, &found, pc + logf_lcr, &fs_div_signature)) break :blk .logf;
         }
         found.page_count = 0;
-        if (codeAt(mem, &found, pc, &ull_mod_code)) {
-            if (lcrTarget(mem, pc + ull_mod_lcr)) |target| {
-                if (codeAt(mem, &found, target, &maindiv_code)) break :blk .ull_mod;
-            }
+        if (signatureAt(mem, &found, pc, prefix, &ull_mod_signature)) {
+            if (calleeAt(mem, &found, pc + ull_mod_lcr, &maindiv_signature)) break :blk .ull_mod;
         }
         return null;
     };
@@ -211,16 +203,28 @@ fn lcrTarget(mem: *const Memory, addr: Address) ?Address {
     return @intCast(@as(u32, lcr_hi & 0x3F) << 16 | mem.words[addr + 1]);
 }
 
-/// Whether `code` is at `addr` in plain memory; its pages are added to `found`.
-fn codeAt(mem: *Memory, found: *Match, addr: Address, code: []const ?u16) bool {
-    if (@as(usize, addr) + code.len > memory.address_space_words) return false;
-    // First word before the page lookups: most addresses fail there.
-    if (mem.codeGeneration(addr) == null or mem.words[addr] != code[0].?) return false;
-    if (!found.addPages(mem, addr, code.len)) return false;
-    for (code[1..], mem.words[addr + 1 ..][0 .. code.len - 1]) |expected, word| {
-        if (expected) |w| if (w != word) return false;
-    }
-    return true;
+/// `prefixOf` the words at `addr`, null when they are not plain memory.
+fn prefixAt(mem: *Memory, addr: Address) ?u64 {
+    if (@as(usize, addr) + 2 > memory.address_space_words) return null;
+    if (mem.codeGeneration(addr) == null) return null;
+    return prefixOf(mem.words[addr..][0..2]);
+}
+
+/// Whether the routine of `signature` is at `addr` in plain memory, the words
+/// there hashing to `prefix`; its pages are added to `found`.
+fn signatureAt(mem: *Memory, found: *Match, addr: Address, prefix: u64, signature: *const Signature) bool {
+    if (prefix != signature.prefix) return false;
+    if (@as(usize, addr) + signature.len > memory.address_space_words) return false;
+    if (!found.addPages(mem, addr, signature.len)) return false;
+    return digestOf(mem.words[addr..][0..signature.len], signature.wildcards) == signature.digest;
+}
+
+/// Whether the `LCR` at `lcr` calls the routine of `signature`; its pages are
+/// added to `found`.
+fn calleeAt(mem: *Memory, found: *Match, lcr: Address, signature: *const Signature) bool {
+    const target = lcrTarget(mem, lcr) orelse return false;
+    const prefix = prefixAt(mem, target) orelse return false;
+    return signatureAt(mem, found, target, prefix, signature);
 }
 
 pub const Span = struct { start: Address, len: usize };
@@ -228,15 +232,15 @@ pub const Span = struct { start: Address, len: usize };
 /// Code of `found`'s routine and of the routine it calls (empty if none).
 pub fn spans(found: *const Match, mem: *const Memory) [2]Span {
     return switch (found.routine) {
-        .ull_cmp => .{ .{ .start = found.pc, .len = ull_cmp_code.len }, .{ .start = found.pc, .len = 0 } },
-        .fs_div => .{ .{ .start = found.pc, .len = fs_div_code.len }, .{ .start = found.pc, .len = 0 } },
+        .ull_cmp => .{ .{ .start = found.pc, .len = ull_cmp_signature.len }, .{ .start = found.pc, .len = 0 } },
+        .fs_div => .{ .{ .start = found.pc, .len = fs_div_signature.len }, .{ .start = found.pc, .len = 0 } },
         .ull_mod => .{
-            .{ .start = found.pc, .len = ull_mod_code.len },
-            .{ .start = lcrTarget(mem, found.pc + ull_mod_lcr).?, .len = maindiv_code.len },
+            .{ .start = found.pc, .len = ull_mod_signature.len },
+            .{ .start = lcrTarget(mem, found.pc + ull_mod_lcr).?, .len = maindiv_signature.len },
         },
         .logf => .{
-            .{ .start = found.pc, .len = logf_code.len },
-            .{ .start = lcrTarget(mem, found.pc + logf_lcr).?, .len = fs_div_code.len },
+            .{ .start = found.pc, .len = logf_signature.len },
+            .{ .start = lcrTarget(mem, found.pc + logf_lcr).?, .len = fs_div_signature.len },
         },
     };
 }
@@ -392,6 +396,8 @@ fn ullMod(cpu: *Cpu, budget: u64) Error!?Result {
 // state after the return must be the same.
 
 const testing = std.testing;
+/// The routines' code, TI's (test data, under TI's license).
+const ti_code = @import("ti_rts_code.zig");
 const test_device = &@import("device/root.zig").f28p65x;
 
 /// The caller: FFC or LCR to the routine, then ESTOP0.
@@ -438,10 +444,10 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
     mem.* = try Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
     const code: []const ?u16 = switch (routine) {
-        .ull_cmp => &ull_cmp_code,
-        .ull_mod => &ull_mod_code,
-        .fs_div => &fs_div_code,
-        .logf => &logf_code,
+        .ull_cmp => &ti_code.ull_cmp,
+        .ull_mod => &ti_code.ull_mod,
+        .fs_div => &ti_code.fs_div,
+        .logf => &ti_code.logf,
     };
     for (code, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word orelse 0);
     switch (routine) {
@@ -451,8 +457,8 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
             try mem.write16(caller_at + 1, @truncate(routine_at));
         },
         .logf => {
-            const fs_div_at: Address = routine_at + logf_code.len;
-            for (fs_div_code, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
+            const fs_div_at: Address = routine_at + ti_code.logf.len;
+            for (ti_code.fs_div, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
             try mem.write16(routine_at + logf_lcr, 0x7640 | @as(u16, @intCast(fs_div_at >> 16)));
             try mem.write16(routine_at + logf_lcr + 1, @truncate(fs_div_at));
             // LCR #routine
@@ -465,8 +471,8 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
             try mem.write16(caller_at + 1, @truncate(routine_at));
         },
         .ull_mod => {
-            const maindiv_at: Address = routine_at + ull_mod_code.len;
-            for (maindiv_code, 0..) |word, k| try mem.write16(@intCast(maindiv_at + k), word.?);
+            const maindiv_at: Address = routine_at + ti_code.ull_mod.len;
+            for (ti_code.maindiv, 0..) |word, k| try mem.write16(@intCast(maindiv_at + k), word.?);
             try mem.write16(routine_at + ull_mod_lcr, 0x7640 | @as(u16, @intCast(maindiv_at >> 16)));
             try mem.write16(routine_at + ull_mod_lcr + 1, @truncate(maindiv_at));
             // LCR #routine
@@ -616,11 +622,11 @@ test "a routine written over decodes again" {
     defer testing.allocator.destroy(mem);
     mem.* = try Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
-    for (ull_cmp_code, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word.?);
+    for (ti_code.ull_cmp, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word.?);
     const found = match(mem, routine_at).?;
     try testing.expectEqual(Routine.ull_cmp, found.routine);
     try testing.expect(found.current(mem.page_gen));
-    try mem.write16(routine_at + ull_cmp_code.len - 1, 0x0000);
+    try mem.write16(routine_at + ti_code.ull_cmp.len - 1, 0x0000);
     try testing.expect(!found.current(mem.page_gen));
     try testing.expectEqual(null, match(mem, routine_at));
 }
@@ -632,7 +638,7 @@ fn floatBits(exponent: u32, mantissa: u32) u32 {
 
 /// Whether `logf` runs natively from `setup`. When it does not, checks that
 /// it left the CPU and the stack as they were: those operands take the paths
-/// whose code `logf_code` does not hold, so the test image cannot run them.
+/// whose code `ti_code.logf` does not hold, so the test image cannot run them.
 fn logfRunsNatively(setup: Setup) !bool {
     const mem = try testing.allocator.create(Memory);
     defer testing.allocator.destroy(mem);
@@ -706,22 +712,45 @@ test "logf: written over, in its code or in FS$$DIV's, decodes again" {
     defer testing.allocator.destroy(mem);
     mem.* = try Memory.init(testing.allocator, test_device.regions);
     defer mem.deinit(testing.allocator);
-    const fs_div_at: Address = routine_at + logf_code.len + 0x100;
-    for (logf_code, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word orelse 0);
-    for (fs_div_code, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
+    const fs_div_at: Address = routine_at + ti_code.logf.len + 0x100;
+    for (ti_code.logf, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word orelse 0);
+    for (ti_code.fs_div, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
     try mem.write16(routine_at + logf_lcr, 0x7640 | @as(u16, @intCast(fs_div_at >> 16)));
     try mem.write16(routine_at + logf_lcr + 1, @truncate(fs_div_at));
     var found = match(mem, routine_at).?;
     try testing.expectEqual(Routine.logf, found.routine);
     try testing.expect(found.current(mem.page_gen));
     // A word of a path left to the interpreter: same routine once decoded again.
-    try mem.write16(routine_at + logf_head.len, 0x1234);
+    try mem.write16(routine_at + ti_code.logf_head.len, 0x1234);
     try testing.expect(!found.current(mem.page_gen));
     found = match(mem, routine_at).?;
     try testing.expectEqual(Routine.logf, found.routine);
-    try mem.write16(fs_div_at + fs_div_code.len - 1, 0x0000);
+    try mem.write16(fs_div_at + ti_code.fs_div.len - 1, 0x0000);
     try testing.expect(!found.current(mem.page_gen));
     try testing.expectEqual(null, match(mem, routine_at));
+}
+
+/// Checks `signature` against `code`: length, wildcards on the null words, hashes.
+fn expectSignature(signature: *const Signature, code: []const ?u16) !void {
+    try testing.expectEqual(code.len, signature.len);
+    var words: [max_signature_len]u16 = undefined;
+    for (words[0..code.len], code, 0..) |*word, expected, k| {
+        const wildcard = for (signature.wildcards) |range| {
+            if (k >= range.start and k < range.start + range.len) break true;
+        } else false;
+        try testing.expectEqual(expected == null, wildcard);
+        word.* = expected orelse 0;
+    }
+    try testing.expectEqual(prefixOf(words[0..2]), signature.prefix);
+    try testing.expectEqual(digestOf(words[0..code.len], signature.wildcards), signature.digest);
+}
+
+test "signatures hash the routines' code" {
+    try expectSignature(&ull_cmp_signature, &ti_code.ull_cmp);
+    try expectSignature(&ull_mod_signature, &ti_code.ull_mod);
+    try expectSignature(&maindiv_signature, &ti_code.maindiv);
+    try expectSignature(&fs_div_signature, &ti_code.fs_div);
+    try expectSignature(&logf_signature, &ti_code.logf);
 }
 
 /// `FS$$DIV` without a zero operand nor an exponent out of range: the

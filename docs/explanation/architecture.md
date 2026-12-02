@@ -60,7 +60,9 @@ return value of the C28x calling convention.
 Compiler run-time support routines (64-bit integer compare and modulo, float
 division) are frequent in firmware that keeps 64-bit timestamps, as is the
 math library's float logarithm in some control loops. They are
-recognised by their code, so hex images without symbols benefit too, and run
+recognised by hashes of their code (the emulator holds none of TI's code), so
+hex images without symbols benefit too, and routines compiled differently by
+another compiler version are simply interpreted. Recognised routines run
 natively: same results, registers, flags, stack words and cycle count as the
 interpreted routine. A call runs natively only when no device change can fall
 within it, so interrupts are taken at the same cycles either way. They are
