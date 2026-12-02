@@ -70,10 +70,17 @@ the emulator: the same image runs on a LaunchPad.
 ## 2. Build it
 
 ```
-make -C examples/mcan_echo
+make can-echo
 ```
 
-This produces `examples/mcan_echo/mcan_echo.out`.
+This builds the emulator and `examples/mcan_echo/mcan_echo.out`.
+
+??? note "What the recipe runs"
+
+    ```
+    make -C examples/mcan_echo
+    zig build -Doptimize=ReleaseFast
+    ```
 
 ## 3. Create the host side of the bus
 

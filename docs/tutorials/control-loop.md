@@ -66,18 +66,20 @@ with a model of the power stage.
 ## 2. Build it
 
 ```
-make -C examples/control_loop DEVICE=f28004x
+make control-loop
 ```
 
-This produces `examples/control_loop/f28004x/control_loop.out`.
+This builds the firmware, `examples/control_loop/f28004x/control_loop.out`, and
+the emulator with the two plugins the firmware needs: the EEPROM, and a button
+for the interlock.
 
-The firmware needs two plugins in the emulator: the EEPROM, and a button for
-the interlock.
+??? note "What the recipe runs"
 
-```
-zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
-    -Dplugin=plugins/test/button.c
-```
+    ```
+    make -C examples/control_loop DEVICE=f28004x
+    zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
+        -Dplugin=plugins/test/button.c
+    ```
 
 ## 3. Describe the board
 

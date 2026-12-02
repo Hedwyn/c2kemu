@@ -86,11 +86,18 @@ several times slower in this run, as the model is queried up to 100 times as oft
 ## 3. Build and describe the board
 
 ```
-make -C examples/control_loop DEVICE=f28004x
-zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
-    -Dplugin=plugins/examples/buck_plant.zig
+make closed-loop-plant
 zig-out/bin/c2kemu --list_plugins
 ```
+
+??? note "What the recipe runs"
+
+    ```
+    make -C examples/control_loop DEVICE=f28004x
+    zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
+        -Dplugin=plugins/examples/buck_plant.zig -Dplugin=plugins/examples/buck_plant.c
+    ```
+
 
 `--list_plugins` shows `buck_plant` with the roles `analog input` and `pin tap`.
 `examples/control_loop/board_plant.toml` puts it on the board:
@@ -182,14 +189,26 @@ does not balance the phases.
 ### Watch it live in the UI
 
 The [native UI](../how-to/ui.md) plots the same run while it goes on, with no
-waveform file. Build it next to the emulator (`zig build ui`; the emulator
-with the plugins of this tutorial must be the `c2kemu` beside it) and start it
-on the board file:
+waveform file. One recipe builds the firmware, the emulator with the plugins of
+this tutorial and the UI next to it, then starts the UI on the board file:
 
 ```
-zig-out/bin/c2kemu-ui examples/control_loop/f28004x/control_loop.out \
-    --board examples/control_loop/board_plant.toml
+make closed-loop-plant-ui
 ```
+
+??? note "What the recipe runs"
+
+    ```
+    make -C examples/control_loop DEVICE=f28004x
+    zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
+        -Dplugin=plugins/examples/buck_plant.zig -Dplugin=plugins/examples/buck_plant.c \
+        install ui
+    zig-out/bin/c2kemu-ui examples/control_loop/f28004x/control_loop.out \
+        --board examples/control_loop/board_plant.toml
+    ```
+
+    The emulator the UI starts is the `c2kemu` installed beside it, so it must
+    be built with the plugins of the board file.
 
 Run it, then in the Signals panel double-click `gpio.GPIO0`, `gpio.GPIO2` and
 `gpio.GPIO4` (the three gates, on a digital plot), then `buck_plant.il1_mA`,

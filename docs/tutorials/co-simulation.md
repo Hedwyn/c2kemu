@@ -6,14 +6,22 @@ runs the same converter model in another program, which owns emulated time and
 steps the device: first a short Python master over a socket, then an FMI
 co-simulation with FMPy and a plant exported from OpenModelica.
 
-Before starting, the setup of the previous tutorials: the
-[emulator is built](../getting-started/install.md) with the EEPROM plugin and
-`control_loop` is compiled (`examples/control_loop/f28004x/control_loop.out`).
-All commands run from the repository root.
+Before starting, [the TI toolchain is installed](../getting-started/toolchain.md).
+The recipe below builds `control_loop`
+(`examples/control_loop/f28004x/control_loop.out`) and the emulator with the
+EEPROM and plant plugins. All commands run from the repository root.
 
 ```
-zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig
+make co-simulation
 ```
+
+??? note "What the recipe runs"
+
+    ```
+    make -C examples/control_loop DEVICE=f28004x
+    zig build -Doptimize=ReleaseFast -Dplugin=plugins/eeprom_24xx/eeprom_24xx.zig \
+        -Dplugin=plugins/examples/buck_plant.zig -Dplugin=plugins/examples/buck_plant.c
+    ```
 
 ## 1. Lockstep
 

@@ -69,11 +69,18 @@ Nothing in it is specific to the emulator: the same image runs on the board.
 ## 2. Build it
 
 ```
-make -C examples/led_blink
+make led-blink
 ```
 
-This produces `examples/led_blink/led_blink.out`, the executable a debug
-probe would load into the device.
+This builds the emulator and `examples/led_blink/led_blink.out`, the
+executable a debug probe would load into the device.
+
+??? note "What the recipe runs"
+
+    ```
+    make -C examples/led_blink
+    zig build -Doptimize=ReleaseFast
+    ```
 
 ## 3. Run it
 
