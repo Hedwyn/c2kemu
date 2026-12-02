@@ -145,16 +145,14 @@ pub const Analog = struct {
     /// `time_ps`, in microvolts.
     pub fn microvolts(self: *const Analog, adc: u8, channel: u8, time_ps: u64) i64 {
         var token: [4]u8 = undefined;
-        const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return idle_uv;
-        return self.pinMicrovolts(name, time_ps);
+        return self.pinMicrovolts(channelName(&token, adc, channel), time_ps);
     }
 
     /// Whether conversions of channel `channel` of ADC `adc` stop the run
     /// (`Entry.sample_stop`).
     pub fn stopsSampling(self: *const Analog, adc: u8, channel: u8) bool {
         var token: [4]u8 = undefined;
-        const name = std.fmt.bufPrint(&token, "{c}{d}", .{ 'A' + adc, channel }) catch return false;
-        const entry = self.find(name) orelse return false;
+        const entry = self.find(channelName(&token, adc, channel)) orelse return false;
         return entry.sample_stop;
     }
 
@@ -185,6 +183,23 @@ pub const Analog = struct {
         return @as(i64, @intCast(hash.final() % span)) - peak_uv;
     }
 };
+
+/// Name of channel `channel` of ADC `adc` (0 = A), as pins are named (`B6`),
+/// written into `token`. Formatted by hand: called on every conversion.
+fn channelName(token: *[4]u8, adc: u8, channel: u8) []const u8 {
+    token[0] = 'A' + adc;
+    var len: usize = 1;
+    if (channel >= 100) {
+        token[len] = '0' + channel / 100;
+        len += 1;
+    }
+    if (channel >= 10) {
+        token[len] = '0' + channel / 10 % 10;
+        len += 1;
+    }
+    token[len] = '0' + channel % 10;
+    return token[0 .. len + 1];
+}
 
 /// Whether `name` (`B6`) is a member of the `/`-separated pin group `group`.
 pub fn memberOf(group: []const u8, name: []const u8) bool {
@@ -279,6 +294,17 @@ const testing = std.testing;
 test "unconnected pins sit at mid-scale" {
     const analog: Analog = .{};
     try testing.expectEqual(idle_uv, analog.microvolts(0, 3, 0));
+}
+
+test "channel names: letter of the ADC, then the channel number" {
+    for (0..4) |adc| {
+        for (0..256) |channel| {
+            var token: [4]u8 = undefined;
+            var expected: [4]u8 = undefined;
+            const name = channelName(&token, @intCast(adc), @intCast(channel));
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{c}{d}", .{ 'A' + @as(u8, @intCast(adc)), channel }), name);
+        }
+    }
 }
 
 test "a stimulus on a pin group applies to every channel of the group" {

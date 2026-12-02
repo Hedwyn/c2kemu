@@ -42,6 +42,8 @@ kanban-plugin: board
 - [ ] Flash wait states, prefetch and cache timing #later
 - [ ] Throughput follow-ups of [[M7.8 Production application throughput]]: `Cpu` holds the decode cache, block table and block pool inline (~5.2 MB on the main thread stack since [[M7.9 Block cache rebuild cost]]: any growth overflows the 8 MB stack with a bare SIGSEGV); move them to the heap; 0.5 M block conflicts per 20 s remain (blocks starting mid-way through others after interrupts and device syncs); native EABI variants (`__c28xabi_cmpull`, `__c28xabi_modull`, `__c28xabi_divull`) for EABI firmware; `MAINDIV` (64-bit divisor) natively #M7
 - [ ] [[M7.10 Fused instruction pairs]]: dropped at the go/no-go gate (top 32 pairs fused: 0.6 % host cycles on the application phase, gate 3 %), reverted #M7
+- [ ] [[M7.12 Per-instruction CPU state]]: no redesign; state stores and `exit_at` check are 8–11 % of host cycles but cost little to remove (store reorder 0 %, `cpu.mem` hoisted 0 % over 5 rounds, probe without `elapsed` / `cycles` stores 2.7 %), reverted; handler entry / dispatch ~15 %, bodies ~25–36 %, devices ~19 %, block rebuilds ~6 % #M7
+- [ ] Device timing follow-ups of [[M7.13 Interrupt entry and device timing]]: ePWM bank event loop (3 % of host cycles, cost per event, recomputes every module's next event at each one); ADC `nextEvent` scans (2.6 %); `syncDevices` bookkeeping (1.9 %); interrupt entry itself < 1 % #M7
 - [ ] CLI: no option can be added to `src/main.zig`: zig_easy_cli's `emitHelp` loops options x fields at compile time and exceeds the 1000 backward-branch quota with one more option (no `@setEvalBranchQuota` there); fix upstream or group options #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
 - [ ] Production bootloader acceptance run: flash an application over CAN and check it persists (`--flash_image`) and is started on the next run #M6
@@ -153,6 +155,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M7.13 Interrupt entry and device timing]] #M7
 - [x] [[M7.11 Native logf]] #M7
 - [x] [[M7.9 Block cache rebuild cost]] #M7
 - [x] [[M7.8 Production application throughput]] #M7

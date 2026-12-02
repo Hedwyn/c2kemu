@@ -21,6 +21,9 @@ pub const TimeBase = struct {
     cycles: *const u64,
     /// SYSCLK frequency of the current segment.
     hz: u64,
+    /// SYSCLK period in picoseconds when it is a whole number (200 MHz: 5000),
+    /// 0 otherwise; set with `hz`.
+    ps_per_cycle: u64,
     /// Cycle count and time at the start of the current segment.
     start_cycle: u64,
     start_ps: u64 = 0,
@@ -29,7 +32,12 @@ pub const TimeBase = struct {
 
     /// Time 0 is the current cycle count, running at `hz`.
     pub fn init(cycles: *const u64, hz: u64) TimeBase {
-        return .{ .cycles = cycles, .hz = hz, .start_cycle = cycles.* };
+        return .{ .cycles = cycles, .hz = hz, .ps_per_cycle = wholePeriodPs(hz), .start_cycle = cycles.* };
+    }
+
+    fn wholePeriodPs(hz: u64) u64 {
+        if (hz == 0 or ps_per_s % hz != 0) return 0;
+        return ps_per_s / hz;
     }
 
     /// Time at cycle count `cycle`, which must be within the current segment.
@@ -39,7 +47,14 @@ pub const TimeBase = struct {
         std.debug.assert(cycle >= self.start_cycle);
         // No SYSCLK: the CPU would be halted, time does not advance in cycles.
         if (self.hz == 0) return self.start_ps;
-        const elapsed = @as(u128, cycle - self.start_cycle) * ps_per_s / self.hz;
+        const cycles = cycle - self.start_cycle;
+        // Whole picoseconds per cycle (SYSCLK of 200 MHz, 100 MHz...): the
+        // same result without a division, called by devices on hot paths
+        // (ADC samples, interrupt traces).
+        if (self.ps_per_cycle != 0) {
+            if (std.math.mul(u64, cycles, self.ps_per_cycle)) |elapsed| return self.start_ps + elapsed else |_| {}
+        }
+        const elapsed = @as(u128, cycles) * ps_per_s / self.hz;
         return self.start_ps + @as(u64, @intCast(elapsed));
     }
 
@@ -67,6 +82,7 @@ pub const TimeBase = struct {
         self.start_ps = self.psAt(cycle);
         self.start_cycle = cycle;
         self.hz = hz;
+        self.ps_per_cycle = wholePeriodPs(hz);
         self.segment_count += 1;
     }
 };
@@ -133,6 +149,29 @@ test "no overflow over long segments" {
     // One day.
     cycles = 86_400 * 200_000_000;
     try testing.expectEqual(86_400 * ps_per_s, time.nowPs());
+}
+
+test "whole and fractional picoseconds per cycle give the 128-bit quotient" {
+    var cycles: u64 = 0;
+    for ([_]u64{ 200_000_000, 100_000_000, 120_000_000, 1, 3, 7_000_000_000_000 }) |hz| {
+        var time: TimeBase = .init(&cycles, hz);
+        time.start_ps = 17;
+        for ([_]u64{ 0, 1, 199_999_999, 200_000_001, 86_400 * 200_000_000, std.math.maxInt(u64) / ps_per_s + 1 }) |cycle| {
+            const elapsed = @as(u128, cycle) * ps_per_s / hz;
+            if (elapsed > std.math.maxInt(u64) - 17) continue;
+            try testing.expectEqual(17 + @as(u64, @intCast(elapsed)), time.psAt(cycle));
+        }
+    }
+    // Whole, then fractional, then whole again across segments.
+    var time: TimeBase = .init(&cycles, 200_000_000);
+    cycles = 1000;
+    time.setFrequency(120_000_000);
+    try testing.expectEqual(5_000_000, time.start_ps);
+    cycles = 1003;
+    try testing.expectEqual(5_000_000 + 3 * ps_per_s / 120_000_000, time.nowPs());
+    time.setFrequency(100_000_000);
+    cycles = 1005;
+    try testing.expectEqual(5_025_000 + 2 * 10_000, time.nowPs());
 }
 
 test "seconds format" {

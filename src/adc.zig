@@ -227,6 +227,10 @@ pub const Adc = struct {
     /// SOCs whose channel stops the run where its conversion begins
     /// (`stoppingSocs`), kept up to date with the registers.
     stopping: u16 = 0,
+    /// `timers_wanted` and `stopping` are to be found again at the next
+    /// write: they only change with the SOC control registers, but out of
+    /// reset they are cleared without looking at the registers.
+    soc_config_stale: bool = true,
     /// Instant being processed by `advanceTo`.
     horizon: u64 = 0,
 
@@ -276,8 +280,16 @@ pub const Adc = struct {
             self.regs.set("SOCOVFCLR1", 0);
         }
         if (self.regs.get("CTL1") & ctl1_adcpwdnz == 0) self.abort();
-        self.timers_wanted = self.wantedTimers();
-        self.stopping = self.stoppingSocs();
+        // Every write goes through here, flag clears from interrupt handlers
+        // included: the SOC configuration is only looked at again when the
+        // write reaches it.
+        const soc_first = Regs.offsetOf(soc_names[0]);
+        const soc_end = Regs.offsetOf(soc_names[soc_count - 1]) + 2;
+        if (self.soc_config_stale or (offset < soc_end and offset + width.words() > soc_first)) {
+            self.soc_config_stale = false;
+            self.timers_wanted = self.wantedTimers();
+            self.stopping = self.stoppingSocs();
+        }
         self.refresh();
     }
 
@@ -864,6 +876,30 @@ test "a stopping pin asks the run to return when its conversion begins, others d
     try testing.expect(mem.run_stop);
     // The master has until the end of the sample window (S+H of 15 cycles).
     try testing.expectEqual(f.adc.now + 15, mem.run_stop_deadline);
+}
+
+test "SOC configuration found again on SOC writes, and on the first write after a reset" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    f.inputs = .{ .entries = &.{.{ .pin = "A3", .source = .{ .constant = 825_000 }, .sample_stop = true }} };
+    f.setUp();
+    try testing.expectEqual(0, f.adc.timers_wanted);
+    // SOC0 on channel 3 (stopping), triggered by CPU timer 1; SOC1 by timer 0.
+    f.setSoc(0, 3, 14, 2);
+    f.setSoc(1, 4, 14, 1);
+    try testing.expectEqual(0b011, f.adc.timers_wanted);
+    try testing.expectEqual(0b1, f.adc.stopping);
+    f.poke("INTFLGCLR", 1);
+    try testing.expectEqual(0b011, f.adc.timers_wanted);
+    try testing.expectEqual(0b1, f.adc.stopping);
+    // Cleared by the reset; the next write, whatever the register, looks at
+    // the SOCs again (channel 0 for all: not a stopping pin).
+    f.adc.reset(.power_on);
+    try testing.expectEqual(0, f.adc.timers_wanted);
+    f.inputs = .{ .entries = &.{.{ .pin = "A0", .source = .{ .constant = 825_000 }, .sample_stop = true }} };
+    f.poke("INTFLGCLR", 1);
+    try testing.expectEqual(0, f.adc.timers_wanted);
+    try testing.expectEqual(0xFFFF, f.adc.stopping);
 }
 
 test "unconnected input converts to mid-scale" {
