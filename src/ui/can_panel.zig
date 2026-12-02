@@ -32,6 +32,7 @@ fn z(name: []const u8) [:0]const u8 {
 pub const Panel = struct {
     gpa: std.mem.Allocator,
     rows: model.Rows,
+    groups: model.Groups = .{},
     catalog: ?model.Catalog = null,
     answers: std.ArrayList(session_mod.Answer) = .empty,
     /// Indices into `rows` that pass the filter, rebuilt when rows or filter change.
@@ -40,7 +41,6 @@ pub const Panel = struct {
     shown_filter_hash: u64 = 0,
     filter: model.Filter = .{},
     paused: bool = false,
-    following: bool = true,
     list_tag: u32 = 0,
     frames_tag: u32 = 0,
     next_tag: u32 = 1,
@@ -68,6 +68,7 @@ pub const Panel = struct {
 
     pub fn deinit(self: *Panel) void {
         self.rows.deinit(self.gpa);
+        self.groups.deinit(self.gpa);
         if (self.catalog) |*catalog| catalog.deinit();
         self.answers.deinit(self.gpa);
         self.shown.deinit(self.gpa);
@@ -87,6 +88,7 @@ pub const Panel = struct {
 
     fn reset(self: *Panel) void {
         self.rows.clear();
+        self.groups.clear();
         if (self.catalog) |*catalog| catalog.deinit();
         self.catalog = null;
         self.asked = false;
@@ -125,7 +127,7 @@ pub const Panel = struct {
                 if (self.catalog) |*old| old.deinit();
                 self.catalog = model.parseList(self.gpa, reply.text);
             } else if (reply.tag == self.frames_tag) {
-                if (model.parseFrames(self.gpa, reply.text, &self.rows)) |batch| {
+                if (model.parseFrames(self.gpa, reply.text, &self.rows, &self.groups)) |batch| {
                     self.next_seq = batch.next;
                     self.lost += batch.lost;
                 }
@@ -157,13 +159,13 @@ pub const Panel = struct {
 
     fn refreshShown(self: *Panel) void {
         const hash = self.filterHash();
-        if (self.shown_generation == self.rows.generation and self.shown_filter_hash == hash) return;
-        self.shown_generation = self.rows.generation;
+        if (self.shown_generation == self.groups.generation and self.shown_filter_hash == hash) return;
+        self.shown_generation = self.groups.generation;
         self.shown_filter_hash = hash;
         self.shown.clearRetainingCapacity();
         const known: ?*const model.Catalog = if (self.catalog) |*catalog| catalog else null;
-        for (0..self.rows.count) |index| {
-            if (self.filter.matches(known, self.rows.at(index))) self.shown.append(self.gpa, @intCast(index)) catch return;
+        for (self.groups.items.items, 0..) |group, index| {
+            if (self.filter.matches(known, &group.last)) self.shown.append(self.gpa, @intCast(index)) catch return;
         }
     }
 
@@ -185,10 +187,9 @@ pub const Panel = struct {
         zgui.sameLine(.{});
         if (zgui.button("Clear", .{})) {
             self.rows.clear();
+            self.groups.clear();
             self.lost = 0;
         }
-        zgui.sameLine(.{});
-        _ = zgui.checkbox("Follow", .{ .v = &self.following });
         zgui.sameLine(.{});
         zgui.setNextItemWidth(140);
         _ = zgui.inputTextWithHint("##can_filter", .{ .hint = "filter: id or name", .buf = self.filter.text[0..] });
@@ -215,7 +216,7 @@ pub const Panel = struct {
             }
         }
         zgui.sameLine(.{});
-        zgui.textColored(palette.text_disabled, "{d} frames", .{self.rows.count});
+        zgui.textColored(palette.text_disabled, "{d} ids", .{self.groups.items.items.len});
         if (self.lost != 0) {
             zgui.sameLine(.{});
             zgui.textColored(palette.fault, "{d} lost", .{self.lost});
@@ -225,39 +226,43 @@ pub const Panel = struct {
 
     fn drawLog(self: *Panel, catalog: *const model.Catalog) void {
         self.refreshShown();
-        if (!zgui.beginTable("##can_frames", .{ .column = 7, .flags = .{ .row_bg = true, .scroll_y = true, .resizable = true, .sizing = .fixed_fit } })) return;
+        if (!zgui.beginTable("##can_frames", .{ .column = 9, .flags = .{ .row_bg = true, .scroll_y = true, .resizable = true, .sizing = .fixed_fit } })) return;
         defer zgui.endTable();
         zgui.tableSetupScrollFreeze(0, 1);
-        zgui.tableSetupColumn("Time (ms)", .{ .init_width_or_height = 90 });
+        zgui.tableSetupColumn("Time (ms)", .{ .init_width_or_height = 110 });
         zgui.tableSetupColumn("Bus", .{ .init_width_or_height = 60 });
         zgui.tableSetupColumn("Dir", .{ .init_width_or_height = 36 });
         zgui.tableSetupColumn("ID", .{ .init_width_or_height = 90 });
         zgui.tableSetupColumn("Len", .{ .init_width_or_height = 32 });
         zgui.tableSetupColumn("Data", .{ .init_width_or_height = 210 });
+        zgui.tableSetupColumn("Count", .{ .init_width_or_height = 60 });
+        zgui.tableSetupColumn("Period (ms)", .{ .init_width_or_height = 80 });
         zgui.tableSetupColumn("Decoded", .{ .init_width_or_height = 300 });
         zgui.tableHeadersRow();
-        const at_end = zgui.getScrollY() >= zgui.getScrollMaxY() - 1;
-        var clipper = zgui.ListClipper.init();
-        clipper.begin(@intCast(self.shown.items.len), zgui.getTextLineHeightWithSpacing());
-        while (clipper.step()) {
-            var index: usize = @intCast(clipper.DisplayStart);
-            while (index < @as(usize, @intCast(clipper.DisplayEnd))) : (index += 1) {
-                const row = self.rows.at(self.shown.items[index]);
-                self.drawRow(catalog, row);
-            }
+        // Expanded groups make rows of unequal number: no clipping, but their frames are capped.
+        for (self.shown.items) |group_index| {
+            const group = &self.groups.items.items[group_index];
+            self.drawGroup(catalog, group, group_index);
+            if (group.expanded) self.drawFrames(catalog, group);
         }
-        clipper.end();
-        if (self.following and at_end) zgui.setScrollHereY(.{ .center_y_ratio = 1 });
     }
 
-    fn drawRow(self: *Panel, catalog: *const model.Catalog, row: *const model.Row) void {
+    fn rowColor(row: *const model.Row) [4]f32 {
+        return if (!row.acked) palette.fault else if (row.direction == .tx) palette.accent else palette.text;
+    }
+
+    fn drawGroup(self: *Panel, catalog: *const model.Catalog, group: *model.Group, index: usize) void {
         _ = self;
+        const row = &group.last;
         var buffer: [320]u8 = undefined;
-        const color = if (!row.acked) palette.fault else if (row.direction == .tx) palette.accent else palette.text;
-        zgui.pushStyleColor4f(.{ .idx = .text, .c = color });
+        zgui.pushStyleColor4f(.{ .idx = .text, .c = rowColor(row) });
         defer zgui.popStyleColor(.{});
+        zgui.pushIntId(@intCast(index));
+        defer zgui.popId();
         zgui.tableNextRow(.{});
         _ = zgui.tableNextColumn();
+        if (zgui.smallButton(if (group.expanded) "v" else ">")) group.expanded = !group.expanded;
+        zgui.sameLine(.{});
         zgui.text("{d:.3}", .{@as(f64, @floatFromInt(row.ps)) / 1e9});
         _ = zgui.tableNextColumn();
         zgui.textUnformatted(if (row.bus < catalog.buses.len) catalog.buses[row.bus].name else "?");
@@ -270,10 +275,48 @@ pub const Panel = struct {
         _ = zgui.tableNextColumn();
         zgui.textUnformatted(model.formatData(buffer[16..208], row));
         _ = zgui.tableNextColumn();
-        if (!row.acked) {
-            zgui.textUnformatted("no acknowledge");
-        } else {
-            zgui.textUnformatted(model.decode(buffer[208..320], catalog, row));
+        zgui.text("{d}", .{group.count});
+        _ = zgui.tableNextColumn();
+        if (group.periodPs()) |period| zgui.text("{d:.3}", .{@as(f64, @floatFromInt(period)) / 1e9}) else zgui.textUnformatted("-");
+        _ = zgui.tableNextColumn();
+        zgui.textUnformatted(if (row.acked) model.decode(buffer[208..320], catalog, row) else "no acknowledge");
+    }
+
+    /// The frames of an expanded group still in the ring, newest first.
+    fn drawFrames(self: *Panel, catalog: *const model.Catalog, group: *const model.Group) void {
+        const limit = 200;
+        var shown: usize = 0;
+        var index = self.rows.count;
+        while (index > 0 and shown < limit) {
+            index -= 1;
+            const row = self.rows.at(index);
+            if (!group.contains(row)) continue;
+            shown += 1;
+            var buffer: [320]u8 = undefined;
+            zgui.pushStyleColor4f(.{ .idx = .text, .c = rowColor(row) });
+            defer zgui.popStyleColor(.{});
+            zgui.tableNextRow(.{});
+            _ = zgui.tableNextColumn();
+            zgui.indent(.{ .indent_w = 24 });
+            zgui.text("{d:.3}", .{@as(f64, @floatFromInt(row.ps)) / 1e9});
+            zgui.unindent(.{ .indent_w = 24 });
+            _ = zgui.tableNextColumn();
+            _ = zgui.tableNextColumn();
+            zgui.textUnformatted(@tagName(row.direction));
+            _ = zgui.tableNextColumn();
+            _ = zgui.tableNextColumn();
+            zgui.text("{d}", .{row.len});
+            _ = zgui.tableNextColumn();
+            zgui.textUnformatted(model.formatData(buffer[16..208], row));
+            _ = zgui.tableNextColumn();
+            _ = zgui.tableNextColumn();
+            _ = zgui.tableNextColumn();
+            zgui.textUnformatted(if (row.acked) model.decode(buffer[208..320], catalog, row) else "no acknowledge");
+        }
+        if (shown == limit) {
+            zgui.tableNextRow(.{});
+            _ = zgui.tableNextColumn();
+            zgui.textColored(palette.text_disabled, "  last {d} frames", .{limit});
         }
     }
 

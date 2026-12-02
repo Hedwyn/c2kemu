@@ -73,6 +73,70 @@ pub const Rows = struct {
     }
 };
 
+/// Every frame seen for one identifier on one bus: the last one, how many, and
+/// since when.
+pub const Group = struct {
+    bus: u8,
+    id: u32,
+    extended: bool,
+    count: u64,
+    first_ps: u64,
+    last: Row,
+    /// Drawing state: the individual frames are listed.
+    expanded: bool = false,
+
+    pub fn contains(self: *const Group, row: *const Row) bool {
+        return self.bus == row.bus and self.id == row.id and self.extended == row.extended;
+    }
+
+    /// Average time between two frames, null before the second one.
+    pub fn periodPs(self: *const Group) ?u64 {
+        if (self.count < 2) return null;
+        return (self.last.ps - self.first_ps) / (self.count - 1);
+    }
+
+    fn before(a: Group, b: Group) bool {
+        if (a.bus != b.bus) return a.bus < b.bus;
+        if (a.id != b.id) return a.id < b.id;
+        return !a.extended and b.extended;
+    }
+};
+
+/// The groups of a log, ordered by bus and identifier. Unlike `Rows` they keep
+/// their totals however many frames the ring has dropped.
+pub const Groups = struct {
+    items: std.ArrayList(Group) = .empty,
+    /// Changes whenever a frame is added or the groups are cleared.
+    generation: u64 = 0,
+
+    pub fn deinit(self: *Groups, gpa: std.mem.Allocator) void {
+        self.items.deinit(gpa);
+    }
+
+    pub fn clear(self: *Groups) void {
+        self.items.clearRetainingCapacity();
+        self.generation +%= 1;
+    }
+
+    pub fn add(self: *Groups, gpa: std.mem.Allocator, row: Row) !void {
+        self.generation +%= 1;
+        const probe: Group = .{ .bus = row.bus, .id = row.id, .extended = row.extended, .count = 1, .first_ps = row.ps, .last = row };
+        var low: usize = 0;
+        var high: usize = self.items.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (Group.before(self.items.items[middle], probe)) low = middle + 1 else high = middle;
+        }
+        if (low < self.items.items.len and self.items.items[low].contains(&row)) {
+            const group = &self.items.items[low];
+            group.count += 1;
+            group.last = row;
+            return;
+        }
+        try self.items.insert(gpa, low, probe);
+    }
+};
+
 /// Buses and messages the emulator lists, in its bus order. Every name is
 /// followed by a zero byte, so that the panel hands it to ImGui as it is.
 pub const Catalog = struct {
@@ -201,9 +265,9 @@ fn build(arena: std.mem.Allocator, bus_items: []const json.Value) ![]const kcd.B
 
 pub const Batch = struct { next: u64, lost: u64 };
 
-/// Adds the frames of a `c2k/can/frames` body to `rows`; null when it is not
+/// Adds the frames of a `c2k/can/frames` body to `rows` and `groups`; null when it is not
 /// one.
-pub fn parseFrames(gpa: std.mem.Allocator, body: []const u8, rows: *Rows) ?Batch {
+pub fn parseFrames(gpa: std.mem.Allocator, body: []const u8, rows: *Rows, groups: *Groups) ?Batch {
     const parsed = json.parseFromSlice(json.Value, gpa, body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -231,6 +295,7 @@ pub fn parseFrames(gpa: std.mem.Allocator, body: []const u8, rows: *Rows) ?Batch
         for (0..size) |index| row.data[index] = std.fmt.parseInt(u8, hex[index * 2 ..][0..2], 16) catch 0;
         row.len = @intCast(size);
         rows.push(row);
+        groups.add(gpa, row) catch {};
     }
     return .{ .next = integer(u64, object, "next"), .lost = integer(u64, object, "lost") };
 }
@@ -344,20 +409,22 @@ test "parseList reads messages, signals and labels" {
     try testing.expect(parseList(testing.allocator, "{}") == null);
 }
 
-fn testRows() !Rows {
+fn testRows(groups: *Groups) !Rows {
     var rows: Rows = try .init(testing.allocator, 4);
     errdefer rows.deinit(testing.allocator);
     const batch = parseFrames(testing.allocator,
         \\{"frames":[{"seq":7,"timePs":1500000000,"bus":0,"id":272,"extended":false,"remote":false,"fd":false,"dlc":4,"data":"b0ff0100","direction":"rx","acked":true},
         \\{"seq":8,"timePs":2000000000,"bus":0,"id":273,"extended":false,"remote":false,"fd":false,"dlc":1,"data":"aa","direction":"tx","acked":false}],"next":9,"lost":2}
-    , &rows).?;
+    , &rows, groups).?;
     try testing.expectEqual(9, batch.next);
     try testing.expectEqual(2, batch.lost);
     return rows;
 }
 
 test "parseFrames fills rows" {
-    var rows = try testRows();
+    var groups: Groups = .{};
+    defer groups.deinit(testing.allocator);
+    var rows = try testRows(&groups);
     defer rows.deinit(testing.allocator);
     try testing.expectEqual(2, rows.count);
     try testing.expectEqual(Direction.tx, rows.at(1).direction);
@@ -385,7 +452,9 @@ test "rows keep the most recent frames" {
 test "decode names the message and the signals" {
     var catalog = parseList(testing.allocator, sample_list).?;
     defer catalog.deinit();
-    var rows = try testRows();
+    var groups: Groups = .{};
+    defer groups.deinit(testing.allocator);
+    var rows = try testRows(&groups);
     defer rows.deinit(testing.allocator);
     var buffer: [128]u8 = undefined;
     try testing.expectEqualStrings("Setpoint  current=-8.000 A  mode=Run", decode(&buffer, &catalog, rows.at(0)));
@@ -401,7 +470,9 @@ test "decode names the message and the signals" {
 test "filter on identifier, name, direction and bus" {
     var catalog = parseList(testing.allocator, sample_list).?;
     defer catalog.deinit();
-    var rows = try testRows();
+    var groups: Groups = .{};
+    defer groups.deinit(testing.allocator);
+    var rows = try testRows(&groups);
     defer rows.deinit(testing.allocator);
     var filter: Filter = .{};
     try testing.expect(filter.matches(&catalog, rows.at(0)));
@@ -427,4 +498,24 @@ test "compose packs the values of a message" {
     var data: [kcd.max_data_len]u8 = undefined;
     const length = compose(message, &.{ -8.0, 1 }, &data);
     try testing.expectEqualSlices(u8, &.{ 0xB0, 0xFF, 0x01, 0x00 }, data[0..length]);
+}
+
+test "groups count frames per identifier and estimate the period" {
+    var groups: Groups = .{};
+    defer groups.deinit(testing.allocator);
+    var row: Row = undefined;
+    row.bus = 0;
+    row.extended = false;
+    for ([_]struct { u32, u64 }{ .{ 0x200, 1000 }, .{ 0x110, 1500 }, .{ 0x200, 3000 }, .{ 0x200, 5000 } }) |entry| {
+        row.id = entry[0];
+        row.ps = entry[1];
+        try groups.add(testing.allocator, row);
+    }
+    try testing.expectEqual(2, groups.items.items.len);
+    try testing.expectEqual(0x110, groups.items.items[0].id);
+    try testing.expectEqual(@as(?u64, null), groups.items.items[0].periodPs());
+    const busy = &groups.items.items[1];
+    try testing.expectEqual(3, busy.count);
+    try testing.expectEqual(5000, busy.last.ps);
+    try testing.expectEqual(@as(?u64, 2000), busy.periodPs());
 }
