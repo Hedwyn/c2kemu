@@ -178,10 +178,123 @@ pub const Tree = struct {
         const size_first = std.math.clamp(pointer - origin - self.bar / 2, min_first, free - min_second);
         split.ratio = size_first / free;
     }
+
+    /// Index of the leaf holding `panel`, if any.
+    pub fn findPanel(self: *const Tree, panel: u8) ?NodeIndex {
+        for (self.nodes.items, 0..) |node, i| switch (node) {
+            .leaf => |leaf| for (leaf.panels[0..leaf.panel_count]) |id| {
+                if (id == panel) return @intCast(i);
+            },
+            .split => {},
+        };
+        return null;
+    }
+
+    fn findParent(self: *const Tree, index: NodeIndex) ?NodeIndex {
+        for (self.nodes.items, 0..) |node, i| switch (node) {
+            .split => |split| if (split.first == index or split.second == index) return @intCast(i),
+            .leaf => {},
+        };
+        return null;
+    }
+
+    /// Takes `panel` out of its tab group. An emptied group disappears and its
+    /// sibling takes the space of the parent split; the last group of the tree
+    /// stays, empty. Returns the leaf the panel sat in (index valid before the
+    /// call only) or null when the panel was not in the tree.
+    pub fn removePanel(self: *Tree, gpa: std.mem.Allocator, panel: u8) !?NodeIndex {
+        const index = self.findPanel(panel) orelse return null;
+        const leaf = &self.nodes.items[index].leaf;
+        const position = std.mem.indexOfScalar(u8, leaf.panels[0..leaf.panel_count], panel).?;
+        std.mem.copyForwards(u8, leaf.panels[position .. leaf.panel_count - 1], leaf.panels[position + 1 .. leaf.panel_count]);
+        leaf.panel_count -= 1;
+        if (position < leaf.active) leaf.active -= 1;
+        if (leaf.panel_count > 0) {
+            leaf.active = @min(leaf.active, leaf.panel_count - 1);
+            return index;
+        }
+        leaf.active = 0;
+        const parent_index = self.findParent(index) orelse return index;
+        const parent = self.nodes.items[parent_index].split;
+        const sibling = if (parent.first == index) parent.second else parent.first;
+        if (self.findParent(parent_index)) |grand_index| {
+            const grand = &self.nodes.items[grand_index].split;
+            if (grand.first == parent_index) grand.first = sibling else grand.second = sibling;
+        } else self.root = sibling;
+        try self.compact(gpa);
+        return index;
+    }
+
+    /// Puts `panel` at `target` and makes it the active tab of its group. A
+    /// full tab group falls back to a new group along the bottom edge. Returns
+    /// the leaf now holding the panel.
+    pub fn insertPanel(self: *Tree, gpa: std.mem.Allocator, panel: u8, target: Target) !NodeIndex {
+        switch (target) {
+            .leaf => |index| {
+                const leaf = &self.nodes.items[index].leaf;
+                if (leaf.panel_count < max_tabs) {
+                    leaf.panels[leaf.panel_count] = panel;
+                    leaf.active = leaf.panel_count;
+                    leaf.panel_count += 1;
+                    return index;
+                }
+                return self.insertPanel(gpa, panel, .{ .edge = .bottom });
+            },
+            .edge => |edge| {
+                const lone = try self.addLeaf(gpa, .init(&.{panel}));
+                const old_root = self.root;
+                const horizontal = edge == .left or edge == .right;
+                const new_first = edge == .left or edge == .top;
+                const ratio: f32 = if (new_first) 0.3 else 0.7;
+                self.root = if (new_first)
+                    try self.addSplit(gpa, if (horizontal) .horizontal else .vertical, ratio, lone, old_root)
+                else
+                    try self.addSplit(gpa, if (horizontal) .horizontal else .vertical, ratio, old_root, lone);
+                return lone;
+            },
+        }
+    }
+
+    /// Rebuilds the node list from the root, dropping nodes no longer reachable.
+    fn compact(self: *Tree, gpa: std.mem.Allocator) !void {
+        var fresh: std.ArrayList(Node) = .empty;
+        errdefer fresh.deinit(gpa);
+        const root = try self.copyNode(gpa, &fresh, self.root);
+        self.nodes.deinit(gpa);
+        self.nodes = fresh;
+        self.root = root;
+    }
+
+    fn copyNode(self: *const Tree, gpa: std.mem.Allocator, out: *std.ArrayList(Node), index: NodeIndex) !NodeIndex {
+        const slot: NodeIndex = @intCast(out.items.len);
+        try out.append(gpa, self.nodes.items[index]);
+        switch (self.nodes.items[index]) {
+            .leaf => {},
+            .split => |split| {
+                const first = try self.copyNode(gpa, out, split.first);
+                const second = try self.copyNode(gpa, out, split.second);
+                out.items[slot].split.first = first;
+                out.items[slot].split.second = second;
+            },
+        }
+        return slot;
+    }
+};
+
+pub const Edge = enum { left, right, top, bottom };
+
+/// Where `Tree.insertPanel` puts a panel.
+pub const Target = union(enum) {
+    /// Into an existing tab group.
+    leaf: NodeIndex,
+    /// Alone in a new group along an edge of the whole window.
+    edge: Edge,
 };
 
 /// Default arrangement: source and console (with the call stack) on the left, plots on the right over a group of watches and signals.
-pub fn defaultTree(gpa: std.mem.Allocator, panels: struct { source: u8, console: u8, plot: u8, watch: u8, locals: u8, registers: u8, signals: u8, stack: u8, breakpoints: u8, flow: u8, memory: u8, postmortem: u8, peripherals: u8, inputs: u8, board: u8 }) !Tree {
+pub const PanelIds = struct { source: u8, console: u8, plot: u8, watch: u8, locals: u8, registers: u8, signals: u8, stack: u8, breakpoints: u8, flow: u8, memory: u8, postmortem: u8, peripherals: u8, inputs: u8, board: u8 };
+
+pub fn defaultTree(gpa: std.mem.Allocator, panels: PanelIds) !Tree {
     var tree: Tree = .{};
     errdefer tree.deinit(gpa);
     const source = try tree.addLeaf(gpa, .init(&.{panels.source}));
@@ -295,4 +408,73 @@ test "minimum size adds up along the axis" {
     const min = tree.minSize(tree.root);
     try testing.expectApproxEqAbs(120 + tree.bar + 120, min.w, 0.01);
     try testing.expectApproxEqAbs(80 + tree.bar + 80, min.h, 0.01);
+}
+
+test "removing the last panel of a group collapses its split" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    const before = tree.nodes.items.len;
+    _ = try tree.removePanel(testing.allocator, 2); // plot: alone in its group
+    try testing.expectEqual(before - 2, tree.nodes.items.len);
+    try testing.expectEqual(@as(?NodeIndex, null), tree.findPanel(2));
+    var rects: [16]Rect = undefined;
+    const area: Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    tree.solve(area, &rects);
+    try expectTiled(&tree, &rects, area);
+    // Every other panel is still in the tree.
+    for ([_]u8{ 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }) |panel| try testing.expect(tree.findPanel(panel) != null);
+}
+
+test "removing a tab keeps the group and the active tab" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    const index = tree.findPanel(3).?;
+    tree.nodes.items[index].leaf.active = 2;
+    _ = try tree.removePanel(testing.allocator, 3);
+    const leaf = tree.nodes.items[tree.findPanel(5).?].leaf;
+    try testing.expectEqual(@as(u8, 5), leaf.panel_count);
+    try testing.expectEqual(@as(u8, 1), leaf.active);
+    try testing.expectEqual(@as(?NodeIndex, null), try tree.removePanel(testing.allocator, 3));
+}
+
+test "the last group of the tree stays empty" {
+    var tree: Tree = .{};
+    defer tree.deinit(testing.allocator);
+    tree.root = try tree.addLeaf(testing.allocator, .init(&.{0}));
+    _ = try tree.removePanel(testing.allocator, 0);
+    try testing.expectEqual(@as(usize, 1), tree.nodes.items.len);
+    try testing.expectEqual(@as(u8, 0), tree.nodes.items[0].leaf.panel_count);
+    _ = try tree.insertPanel(testing.allocator, 0, .{ .leaf = 0 });
+    try testing.expectEqual(@as(?NodeIndex, 0), tree.findPanel(0));
+}
+
+test "insert into a group or along an edge" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    _ = try tree.removePanel(testing.allocator, 2);
+    const group = tree.findPanel(3).?;
+    _ = try tree.insertPanel(testing.allocator, 2, .{ .leaf = group });
+    const leaf = tree.nodes.items[tree.findPanel(2).?].leaf;
+    try testing.expectEqual(@as(u8, 2), leaf.activePanel().?);
+    _ = try tree.removePanel(testing.allocator, 2);
+    _ = try tree.insertPanel(testing.allocator, 2, .{ .edge = .right });
+    var rects: [16]Rect = undefined;
+    const area: Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 800 };
+    tree.solve(area, &rects);
+    try expectTiled(&tree, &rects, area);
+    try testing.expect(rects[tree.findPanel(2).?].x > 500);
+}
+
+test "a full group falls back to an edge" {
+    var tree = try testTree();
+    defer tree.deinit(testing.allocator);
+    const group = tree.findPanel(1).?; // 7 tabs
+    _ = try tree.removePanel(testing.allocator, 2);
+    _ = try tree.insertPanel(testing.allocator, 2, .{ .leaf = tree.findPanel(1).? });
+    _ = try tree.removePanel(testing.allocator, 3);
+    const full = tree.findPanel(1).?;
+    try testing.expectEqual(@as(u8, 8), tree.nodes.items[full].leaf.panel_count);
+    _ = try tree.insertPanel(testing.allocator, 3, .{ .leaf = full });
+    try testing.expect(tree.findPanel(3).? != full);
+    _ = group;
 }

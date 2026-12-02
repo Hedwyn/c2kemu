@@ -92,6 +92,53 @@ const panel_names = blk: {
     break :blk names;
 };
 
+const panel_count = panel_names.len;
+
+fn panelIds() layout.PanelIds {
+    return .{
+        .source = @intFromEnum(Panel.source),
+        .console = @intFromEnum(Panel.console),
+        .plot = @intFromEnum(Panel.plot),
+        .watch = @intFromEnum(Panel.watch),
+        .signals = @intFromEnum(Panel.signals),
+        .locals = @intFromEnum(Panel.locals),
+        .registers = @intFromEnum(Panel.registers),
+        .stack = @intFromEnum(Panel.stack),
+        .breakpoints = @intFromEnum(Panel.breakpoints),
+        .flow = @intFromEnum(Panel.flow),
+        .memory = @intFromEnum(Panel.memory),
+        .postmortem = @intFromEnum(Panel.postmortem),
+        .peripherals = @intFromEnum(Panel.peripherals),
+        .inputs = @intFromEnum(Panel.inputs),
+        .board = @intFromEnum(Panel.board),
+    };
+}
+
+/// Entries of the View menu.
+const view_groups = [_]struct { title: [:0]const u8, panels: []const Panel }{
+    .{ .title = "Code", .panels = &.{ .source, .flow, .postmortem } },
+    .{ .title = "Data", .panels = &.{ .watch, .signals, .locals, .registers, .memory, .peripherals } },
+    .{ .title = "Run", .panels = &.{ .console, .breakpoints, .stack } },
+    .{ .title = "Co-simulation", .panels = &.{ .plot, .inputs, .board } },
+};
+
+/// Panels of the default tab group of `panel`, tried when a re-enabled panel has no remembered neighbour.
+fn defaultGroup(panel: Panel) []const Panel {
+    return switch (panel) {
+        .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console => &.{ .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console },
+        .watch, .locals, .registers, .signals, .inputs, .board => &.{ .watch, .locals, .registers, .signals, .inputs, .board },
+        .source, .plot => &.{},
+    };
+}
+
+/// A change of the visible panels, applied between frames: the tree is walked while panels are drawn.
+const ViewChange = union(enum) {
+    show: Panel,
+    hide: Panel,
+    show_all,
+    reset,
+};
+
 const top_bar_height: f32 = 44;
 const status_bar_height: f32 = 26;
 /// Frames still drawn after the last input, for hover and pinned positions to settle.
@@ -140,6 +187,66 @@ const App = struct {
     peripherals: peripheral_panel.Panel,
     inputs: input_panel.Panel,
     board: board_panel.Panel = .{},
+    /// Per panel, a panel that shared its group when it was hidden: where it goes back to.
+    peers: [panel_count]?u8 = @splat(null),
+    view_change: ?ViewChange = null,
+
+    fn isShown(self: *const App, panel: Panel) bool {
+        return self.tree.findPanel(@intFromEnum(panel)) != null;
+    }
+
+    fn hidePanel(self: *App, panel: Panel) void {
+        const id = @intFromEnum(panel);
+        const index = self.tree.findPanel(id) orelse return;
+        const leaf = self.tree.nodes.items[index].leaf;
+        self.peers[id] = null;
+        for (leaf.panels[0..leaf.panel_count]) |other| {
+            if (other != id) {
+                self.peers[id] = other;
+                break;
+            }
+        }
+        _ = self.tree.removePanel(self.gpa, id) catch {};
+    }
+
+    fn showPanel(self: *App, panel: Panel) void {
+        const id = @intFromEnum(panel);
+        if (self.isShown(panel)) return;
+        // Each edge insertion adds two nodes to a tree solved into a fixed rectangle table.
+        if (self.tree.nodes.items.len + 2 > self.rects.len) return;
+        const target: layout.Target = target: {
+            if (self.peers[id]) |peer| {
+                if (self.tree.findPanel(peer)) |index| break :target .{ .leaf = index };
+            }
+            for (defaultGroup(panel)) |other| {
+                if (self.tree.findPanel(@intFromEnum(other))) |index| break :target .{ .leaf = index };
+            }
+            break :target .{ .edge = switch (panel) {
+                .source => .left,
+                .plot => .right,
+                else => .bottom,
+            } };
+        };
+        _ = self.tree.insertPanel(self.gpa, id, target) catch {};
+    }
+
+    fn resetLayout(self: *App) void {
+        const fresh = layout.defaultTree(self.gpa, panelIds()) catch return;
+        self.tree.deinit(self.gpa);
+        self.tree = fresh;
+        self.peers = @splat(null);
+    }
+
+    fn applyViewChange(self: *App) void {
+        const change = self.view_change orelse return;
+        self.view_change = null;
+        switch (change) {
+            .show => |panel| self.showPanel(panel),
+            .hide => |panel| self.hidePanel(panel),
+            .show_all => for (view_groups) |group| for (group.panels) |panel| self.showPanel(panel),
+            .reset => self.resetLayout(),
+        }
+    }
 
     fn remember(self: *App, entry: RunConfiguration) void {
         const image = std.mem.sliceTo(&entry.image, 0);
@@ -205,6 +312,8 @@ fn drawTopBar(app: *App, width: f32) void {
         if (zgui.button("Open...", .{})) app.open_requested = true;
         zgui.sameLine(.{});
         if (zgui.button("Attach...", .{})) app.attach_requested = true;
+        zgui.sameLine(.{});
+        drawViewMenu(app);
         zgui.sameLine(.{ .spacing = 24 });
 
         zgui.beginDisabled(.{ .disabled = !held });
@@ -251,6 +360,28 @@ fn drawTopBar(app: *App, width: f32) void {
         zgui.endDisabled();
     }
     zgui.end();
+}
+
+/// Button opening the list of panels, one checkbox each.
+fn drawViewMenu(app: *App) void {
+    if (zgui.button("View", .{})) zgui.openPopup("##view", .{});
+    if (!zgui.beginPopup("##view", .{})) return;
+    for (view_groups, 0..) |group, group_index| {
+        if (group_index != 0) zgui.separator();
+        zgui.textUnformatted(group.title);
+        for (group.panels) |panel| {
+            var shown = app.isShown(panel);
+            var label: [48]u8 = undefined;
+            const text = std.fmt.bufPrintSentinel(&label, "{s}##view{d}", .{ panel.title(), @intFromEnum(panel) }, 0) catch continue;
+            if (zgui.checkbox(text, .{ .v = &shown })) {
+                app.view_change = if (shown) .{ .show = panel } else .{ .hide = panel };
+            }
+        }
+    }
+    zgui.separator();
+    if (zgui.selectable("Show all", .{})) app.view_change = .show_all;
+    if (zgui.selectable("Reset layout", .{})) app.view_change = .reset;
+    zgui.endPopup();
 }
 
 fn drawStatusBar(app: *App, width: f32, y: f32) void {
@@ -359,16 +490,20 @@ fn drawLeaf(app: *App, index: usize, leaf: layout.Node.Leaf, rect: layout.Rect) 
                 for (leaf.panels[0..leaf.panel_count]) |panel_id| {
                     const panel: Panel = @enumFromInt(panel_id);
                     const selected = app.startup_panel == panel and app.frame_count < 5;
-                    if (zgui.beginTabItem(panel.title(), .{ .flags = .{ .set_selected = selected } })) {
+                    var open = true;
+                    if (zgui.beginTabItem(panel.title(), .{ .p_open = &open, .flags = .{ .set_selected = selected } })) {
                         drawPanel(app, panel);
                         zgui.endTabItem();
                     }
+                    if (!open) app.view_change = .{ .hide = panel };
                 }
                 zgui.endTabBar();
             }
         } else if (leaf.activePanel()) |panel_id| {
             const panel: Panel = @enumFromInt(panel_id);
             zgui.textUnformatted(panel.title());
+            zgui.sameLine(.{ .spacing = 12 });
+            if (zgui.smallButton("x##close")) app.view_change = .{ .hide = panel };
             zgui.separator();
             drawPanel(app, panel);
         }
@@ -426,6 +561,7 @@ fn drawBars(app: *App, area: layout.Rect) void {
 
 fn frame(app: *App) void {
     app.frame_count +|= 1;
+    app.applyViewChange();
     const display = zgui.io.getDisplaySize();
     app.snapshot = app.session.snapshot();
     app.watches.pump(&app.session, &app.plots, &app.snapshot);
@@ -676,23 +812,7 @@ pub fn main(init: std.process.Init) !void {
         .peripherals = .init(gpa),
         .inputs = .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
-        .tree = try layout.defaultTree(gpa, .{
-            .source = @intFromEnum(Panel.source),
-            .console = @intFromEnum(Panel.console),
-            .plot = @intFromEnum(Panel.plot),
-            .watch = @intFromEnum(Panel.watch),
-            .signals = @intFromEnum(Panel.signals),
-            .locals = @intFromEnum(Panel.locals),
-            .registers = @intFromEnum(Panel.registers),
-            .stack = @intFromEnum(Panel.stack),
-            .breakpoints = @intFromEnum(Panel.breakpoints),
-            .flow = @intFromEnum(Panel.flow),
-            .memory = @intFromEnum(Panel.memory),
-            .postmortem = @intFromEnum(Panel.postmortem),
-            .peripherals = @intFromEnum(Panel.peripherals),
-            .inputs = @intFromEnum(Panel.inputs),
-            .board = @intFromEnum(Panel.board),
-        }),
+        .tree = try layout.defaultTree(gpa, panelIds()),
     };
     defer app.tree.deinit(gpa);
     defer app.plots.deinit();
