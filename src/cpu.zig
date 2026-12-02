@@ -751,7 +751,7 @@ pub const Cpu = struct {
     /// Unsigned 32-bit add/subtract (ADDUL, SUBUL): N, Z, C, V as for signed
     /// operations, but the overflow counter counts carries (incremented) and
     /// borrows (decremented) instead of signed overflows, and OVM has no effect.
-    fn addSubUnsigned32(self: *Cpu, a: u32, b: u32, subtract: bool) u32 {
+    pub fn addSubUnsigned32(self: *Cpu, a: u32, b: u32, subtract: bool) u32 {
         const wide: i64 = if (subtract)
             @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b))
         else
@@ -3977,7 +3977,7 @@ pub const Cpu = struct {
 
     /// Flags set by moves into RaH with UNCF: NF/ZF from the float view (zero
     /// exponent counts as zero), NI/ZI from the integer view.
-    fn setFpuMoveFlags(self: *Cpu, v: u32) void {
+    pub fn setFpuMoveFlags(self: *Cpu, v: u32) void {
         const zero_exp = v & 0x7F80_0000 == 0;
         self.stf.zf = zero_exp;
         self.stf.nf = !zero_exp and v & 0x8000_0000 != 0;
@@ -4355,7 +4355,7 @@ pub const Cpu = struct {
         return bits;
     }
 
-    fn arithF32(self: *Cpu, comptime op: enum { add, sub, mul }, a: f32, b: f32) u32 {
+    pub fn arithF32(self: *Cpu, comptime op: enum { add, sub, mul }, a: f32, b: f32) u32 {
         const wa: f64 = a;
         const wb: f64 = b;
         return switch (op) {
@@ -4374,7 +4374,7 @@ pub const Cpu = struct {
     ///
     /// SPRUHS1 does not say what invalid operations (inf - inf, 0 * inf)
     /// return: modelled as +inf, as the FPU never generates a NaN.
-    fn finishF32(self: *Cpu, nearest: f32, wide: f64) u32 {
+    pub fn finishF32(self: *Cpu, nearest: f32, wide: f64) u32 {
         if (std.math.isNan(wide)) return 0x7F80_0000;
         const sign: u32 = @as(u32, @bitCast(nearest)) & 0x8000_0000;
         const overflow = !std.math.isInf(wide) and
@@ -4447,7 +4447,7 @@ fn idivStep(comptime T: type, rem: *T, num: *T, den: T) void {
     num.* = num.* << 1 | @intFromBool(bit);
 }
 
-fn fpuOperand(bits: u32) f32 {
+pub fn fpuOperand(bits: u32) f32 {
     const exponent = bits & 0x7F80_0000;
     const v = if (exponent == 0)
         bits & 0x8000_0000
@@ -4513,6 +4513,6 @@ fn doubleHi(imm: u32) f64 {
 }
 
 /// Float whose upper 16 bits are `imm` (the #16FHi immediate form).
-fn floatHi(imm: u32) f32 {
+pub fn floatHi(imm: u32) f32 {
     return fpuOperand(imm << 16);
 }

@@ -3,7 +3,13 @@
 //! The TI compiler calls library routines for operations the CPU has no
 //! instruction for: 64-bit integer compare and modulo, software float
 //! division. Firmware that keeps 64-bit timestamps calls them all the time, and
-//! interpreting them costs a large share of the emulation time.
+//! interpreting them costs a large share of the emulation time. The float
+//! logarithm of the math library (FPU32 code) is run natively too: control
+//! firmware may call it at its loop rate.
+//!
+//! Float results come from the CPU's own FPU operations, applied in the order
+//! of the code: rounding, flushed denormals and STF flags are those of the
+//! interpreted instructions, never those of host arithmetic.
 //!
 //! The routines are recognised by their code, not by their symbol: images
 //! loaded from hex files have no symbols. When decoding reaches the entry point
@@ -44,6 +50,10 @@ pub const Routine = enum {
     /// `FS$$DIV`: float division R0H / R1H into R0H, in integer arithmetic
     /// (SUBCU, MPYU, NORM): not the FPU's rounding, hence not `a / b` on the host.
     fs_div,
+    /// `logf` (`log` too, as double is float in the COFF ABI): natural
+    /// logarithm of R0H into R0H, FPU32 code calling `FS$$DIV` once. Run with
+    /// the CPU's own FPU operations, in the order of the code.
+    logf,
 };
 
 /// Code of the TI run-time support library (COFF ABI). Null words are not
@@ -78,8 +88,43 @@ const fs_div_code = [_]?u16{
     0x6FDD,
 };
 
-/// Most pages a matched routine and the routines it calls span.
-const max_pages = 4;
+/// `logf`: only the words of the paths run natively are compared, the others
+/// (special operands, |x - 1| small) are interpreted whatever they hold. Null
+/// words also stand for the `LCR FS$$DIV` and the paths' gaps.
+const logf_code = logf_head ++ @as([28]?u16, @splat(null)) ++ logf_body ++ @as([62]?u16, @splat(null)) ++ logf_tail;
+
+/// Entry, up to the branch to the positive normal operands.
+const logf_head = [_]?u16{
+    0xB2BD, 0xAABD, 0xE203, 0x04BD, 0xE203, 0x05BD, 0xE203, 0x06BD, 0xE203, 0x07BD, 0xFE02, 0xBFA6, 0x0F12, 0x9A00, 0x9B80,
+    0x86A6, 0x0FA6, 0x651D,
+};
+
+/// Positive normal operands: reduction, division, polynomial, the four ways
+/// to combine it with the exponent.
+const logf_body = [_]?u16{
+    0xD100, 0x9A00, 0x28A8, 0x7F80, 0x0FA2, 0x6205, null,   null,   null,   null,   0xAAAB, 0xAAA9, 0x28AC, 0x0017, 0x18AA,
+    0x007F, 0x5610, 0x07A1, 0x197F, 0x8BA9, 0x28A9, 0xFB20, 0x9B4A, 0x07AB, 0x1EA6, 0x5610, 0x9B00, 0x9001, 0x5601, 0x00A1,
+    0x06A6, 0x9180, 0x9000, 0x1CA8, 0x3F80, 0xCAAB, 0xCBAA, 0xBDA9, 0x0F12, 0x8F00, 0xC000, 0xA9A2, 0xA9A9, 0xFF1F, 0x0001,
+    0xE8AF, 0xE004, 0x917F, 0x0FA4, 0xFFE4, 0x0082, 0xE890, 0x0021, 0xE6CF, 0x0020, null,   null,   0xE801, 0xF957, 0xE80D,
+    0x5557, 0xE801, 0xF48A, 0xE700, 0x0005, 0xAAA9, 0x8F30, 0xA3D0, 0xE80F, 0x4F72, 0xE700, 0x016B, 0xBDA1, 0x0F16, 0x03A4,
+    0xE700, 0x00D6, 0x8F35, 0xC288, 0xE801, 0xF3C2, 0xA8AB, 0xE80C, 0xF132, 0xE710, 0x01F6, 0x565D, 0x00A2, 0xE689, 0x0009,
+    0xE700, 0x00D7, 0xCAAB, 0xE700, 0x01AD, 0xE801, 0xF666, 0xE80E, 0x709E, 0xE710, 0x01F2, 0xCBAA, 0xE700, 0x009A, 0xFF58,
+    0xE710, 0x0153, 0x6528, 0xE84F, 0xC022, 0xB2A9, 0xE700, 0x00A2, 0x6116, 0xE710, 0x009D, 0xE801, 0xB8BB, 0xE801, 0xF98F,
+    0xE700, 0x0140, 0xE80F, 0xBE8B, 0xE700, 0x005D, 0xE80B, 0x8C07, 0xE710, 0x0140, 0xE700, 0x0079, 0xE720, 0x0010, 0x6F21,
+    0xE710, 0x0099, 0x7700, 0xE700, 0x0040, 0x7700, 0xE720, 0x0010, 0x7700, 0xE720, 0x0020, 0x6F5F, 0xB2A9, 0x6119, 0xE720,
+    0x00E5, 0xE801, 0xB8BA, 0xE801, 0xF98B, 0xE80F, 0xBE8A, 0xE700, 0x0140, 0xE700, 0x0052, 0xE80B, 0x8C03, 0xE720, 0x0080,
+    0xE700, 0x0059, 0xE720, 0x0100, 0x7700, 0xE720, 0x0008, 0x6F45, 0xE720, 0x00E1, 0x7700, 0xE700, 0x0040, 0x6FDE,
+};
+
+/// Return.
+const logf_tail = [_]?u16{ 0xFE82, 0xE2AF, 0x07BE, 0xE2AF, 0x06BE, 0xE2AF, 0x05BE, 0xE2AF, 0x04BE, 0x86BE, 0x8BBE, 0x0006 };
+
+/// Index in `logf_code` of the `LCR FS$$DIV` instruction.
+const logf_lcr = 101;
+
+/// Most pages a matched routine and the routines it calls span: `logf` (299
+/// words) and `FS$$DIV` (136) up to 6 and 4 pages.
+const max_pages = 10;
 
 /// A routine found at `pc`, valid while its pages keep their generations.
 pub const Match = struct {
@@ -143,16 +188,27 @@ pub fn match(mem: *Memory, pc: Address) ?Match {
         found.page_count = 0;
         if (codeAt(mem, &found, pc, &fs_div_code)) break :blk .fs_div;
         found.page_count = 0;
+        if (codeAt(mem, &found, pc, &logf_code)) {
+            if (lcrTarget(mem, pc + logf_lcr)) |target| {
+                if (codeAt(mem, &found, target, &fs_div_code)) break :blk .logf;
+            }
+        }
+        found.page_count = 0;
         if (codeAt(mem, &found, pc, &ull_mod_code)) {
-            const lcr_hi = mem.words[pc + ull_mod_lcr];
-            if (lcr_hi & 0xFFC0 == 0x7640) {
-                const target: Address = @intCast(@as(u32, lcr_hi & 0x3F) << 16 | mem.words[pc + ull_mod_lcr + 1]);
+            if (lcrTarget(mem, pc + ull_mod_lcr)) |target| {
                 if (codeAt(mem, &found, target, &maindiv_code)) break :blk .ull_mod;
             }
         }
         return null;
     };
     return found;
+}
+
+/// Target of the `LCR #22bit` at `addr`, null when there is none.
+fn lcrTarget(mem: *const Memory, addr: Address) ?Address {
+    const lcr_hi = mem.words[addr];
+    if (lcr_hi & 0xFFC0 != 0x7640) return null;
+    return @intCast(@as(u32, lcr_hi & 0x3F) << 16 | mem.words[addr + 1]);
 }
 
 /// Whether `code` is at `addr` in plain memory; its pages are added to `found`.
@@ -174,10 +230,13 @@ pub fn spans(found: *const Match, mem: *const Memory) [2]Span {
     return switch (found.routine) {
         .ull_cmp => .{ .{ .start = found.pc, .len = ull_cmp_code.len }, .{ .start = found.pc, .len = 0 } },
         .fs_div => .{ .{ .start = found.pc, .len = fs_div_code.len }, .{ .start = found.pc, .len = 0 } },
-        .ull_mod => blk: {
-            const lcr_hi = mem.words[found.pc + ull_mod_lcr];
-            const target: Address = @intCast(@as(u32, lcr_hi & 0x3F) << 16 | mem.words[found.pc + ull_mod_lcr + 1]);
-            break :blk .{ .{ .start = found.pc, .len = ull_mod_code.len }, .{ .start = target, .len = maindiv_code.len } };
+        .ull_mod => .{
+            .{ .start = found.pc, .len = ull_mod_code.len },
+            .{ .start = lcrTarget(mem, found.pc + ull_mod_lcr).?, .len = maindiv_code.len },
+        },
+        .logf => .{
+            .{ .start = found.pc, .len = logf_code.len },
+            .{ .start = lcrTarget(mem, found.pc + logf_lcr).?, .len = fs_div_code.len },
         },
     };
 }
@@ -200,6 +259,7 @@ pub fn run(cpu: *Cpu, routine: Routine, budget: u64) Error!?Result {
         .ull_cmp => ullCmp(cpu, budget),
         .ull_mod => ullMod(cpu, budget),
         .fs_div => fsDiv(cpu, budget),
+        .logf => logf(cpu, budget),
     };
 }
 
@@ -349,7 +409,8 @@ const Setup = struct {
     st0: u16,
     /// Stack argument, below the caller's SP.
     arg: u64,
-    rh: [2]u32 = .{ 0, 0 },
+    rh: [8]u32 = @splat(0),
+    stf: u32 = 0,
 };
 
 const Final = struct {
@@ -360,7 +421,8 @@ const Final = struct {
     sp: u16,
     rpc: Address,
     st0: u16,
-    rh: [2]u32,
+    rh: [8]u32,
+    stf: u32,
     pc: Address,
     cycles: u64,
     instructions: u64,
@@ -379,12 +441,22 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
         .ull_cmp => &ull_cmp_code,
         .ull_mod => &ull_mod_code,
         .fs_div => &fs_div_code,
+        .logf => &logf_code,
     };
     for (code, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word orelse 0);
     switch (routine) {
         .ull_cmp => {
             // FFC XAR7,#routine
             try mem.write16(caller_at, 0x00C0 | @as(u16, @intCast(routine_at >> 16)));
+            try mem.write16(caller_at + 1, @truncate(routine_at));
+        },
+        .logf => {
+            const fs_div_at: Address = routine_at + logf_code.len;
+            for (fs_div_code, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
+            try mem.write16(routine_at + logf_lcr, 0x7640 | @as(u16, @intCast(fs_div_at >> 16)));
+            try mem.write16(routine_at + logf_lcr + 1, @truncate(fs_div_at));
+            // LCR #routine
+            try mem.write16(caller_at, 0x7640 | @as(u16, @intCast(routine_at >> 16)));
             try mem.write16(caller_at + 1, @truncate(routine_at));
         },
         .fs_div => {
@@ -415,7 +487,8 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
     cpu.xt = setup.xt;
     cpu.xar = setup.xar;
     cpu.st0 = @bitCast(setup.st0);
-    cpu.rh[0..2].* = setup.rh;
+    cpu.rh = setup.rh;
+    cpu.stf = @bitCast(setup.stf);
     cpu.sp = sp_start;
     cpu.rpc = 0x3F_1234;
     var runs: usize = 0;
@@ -425,6 +498,10 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
         if (try cpu.run(limit) == .software_breakpoint) break;
     }
     native_runs.* = cpu.rts_matches.native_runs;
+    return finalOf(cpu, mem);
+}
+
+fn finalOf(cpu: *const Cpu, mem: *const Memory) Final {
     var final: Final = .{
         .acc = cpu.acc,
         .p = cpu.p,
@@ -433,7 +510,8 @@ fn runCase(routine: Routine, setup: Setup, native: bool, slice: ?u64, native_run
         .sp = cpu.sp,
         .rpc = cpu.rpc,
         .st0 = @bitCast(cpu.st0),
-        .rh = cpu.rh[0..2].*,
+        .rh = cpu.rh,
+        .stf = @bitCast(cpu.stf),
         .pc = cpu.pc,
         .cycles = cpu.cycles,
         .instructions = cpu.instructions,
@@ -518,10 +596,10 @@ test "FS$$DIV: native run leaves the interpreted state, special operands interpr
     const count = 1000;
     for (0..count) |k| {
         var setup = randomSetup(random, 0);
-        setup.rh = .{ random.int(u32), random.int(u32) };
+        setup.rh[0..2].* = .{ random.int(u32), random.int(u32) };
         // Mostly ordinary values, then zeros, extreme exponents, infinities
         // and NaNs, denormals.
-        for (&setup.rh) |*operand| switch (k % 10) {
+        for (setup.rh[0..2]) |*operand| switch (k % 10) {
             0 => operand.* &= 0x8000_0000,
             1 => operand.* |= 0x7F80_0000,
             2 => operand.* &= 0x807F_FFFF,
@@ -543,6 +621,105 @@ test "a routine written over decodes again" {
     try testing.expectEqual(Routine.ull_cmp, found.routine);
     try testing.expect(found.current(mem.page_gen));
     try mem.write16(routine_at + ull_cmp_code.len - 1, 0x0000);
+    try testing.expect(!found.current(mem.page_gen));
+    try testing.expectEqual(null, match(mem, routine_at));
+}
+
+/// Float of exponent field `exponent` and mantissa field `mantissa`.
+fn floatBits(exponent: u32, mantissa: u32) u32 {
+    return exponent << 23 | (mantissa & 0x7F_FFFF);
+}
+
+/// Whether `logf` runs natively from `setup`. When it does not, checks that
+/// it left the CPU and the stack as they were: those operands take the paths
+/// whose code `logf_code` does not hold, so the test image cannot run them.
+fn logfRunsNatively(setup: Setup) !bool {
+    const mem = try testing.allocator.create(Memory);
+    defer testing.allocator.destroy(mem);
+    mem.* = try Memory.init(testing.allocator, test_device.regions);
+    defer mem.deinit(testing.allocator);
+    const cpu = try testing.allocator.create(Cpu);
+    defer testing.allocator.destroy(cpu);
+    cpu.* = Cpu.init(mem, routine_at);
+    cpu.acc = setup.acc;
+    cpu.p = setup.p;
+    cpu.xt = setup.xt;
+    cpu.xar = setup.xar;
+    cpu.st0 = @bitCast(setup.st0);
+    cpu.rh = setup.rh;
+    cpu.stf = @bitCast(setup.stf);
+    cpu.sp = sp_start;
+    cpu.rpc = 0x3F_1234;
+    const before = finalOf(cpu, mem);
+    if (try logf(cpu, std.math.maxInt(u64)) != null) return true;
+    try testing.expectEqualDeep(before, finalOf(cpu, mem));
+    return false;
+}
+
+test "logf: native run leaves the interpreted state, other operands left to the interpreter" {
+    var prng: std.Random.DefaultPrng = .init(4);
+    const random = prng.random();
+    var natives: usize = 0;
+    const count = 2000;
+    for (0..count) |k| {
+        var setup = randomSetup(random, 0);
+        for (&setup.rh) |*r| r.* = random.int(u32);
+        setup.stf = random.int(u32);
+        // The four ways to combine k with the polynomial (k = 0 for x in
+        // [sqrt(2)/2, sqrt(2)), i > 0 for mantissas in [0x30A3D0, 0x35C288]),
+        // their bounds, mantissas around the short series' window, extreme
+        // exponents, then the special operands.
+        const exponent = random.intRangeAtMost(u32, 1, 254);
+        const mantissa = random.int(u32);
+        setup.rh[0] = switch (k % 10) {
+            0, 1 => floatBits(exponent, mantissa),
+            2 => floatBits(if (random.boolean()) 127 else 126, mantissa),
+            3 => floatBits(127, random.intRangeAtMost(u32, 0x30_A3D0 - 2, 0x35_C288 + 2)),
+            4 => floatBits(exponent, random.intRangeAtMost(u32, 0x30_A3D0 - 2, 0x35_C288 + 2)),
+            5 => floatBits(exponent, random.intRangeAtMost(u32, 0x7F_3FFE, 0x80_4002)),
+            6 => floatBits(if (random.boolean()) 1 else 254, mantissa),
+            7 => floatBits(126, random.intRangeAtMost(u32, 0x35_04F0, 0x35_0500)),
+            8 => switch (random.uintLessThan(u8, 6)) {
+                0 => mantissa & 0x8000_0000,
+                1 => mantissa | 0x8000_0000,
+                2 => mantissa & 0x807F_FFFF,
+                3 => mantissa | 0x7F80_0000,
+                4 => floatBits(exponent, 0),
+                else => 0x3F80_0000,
+            },
+            else => switch (random.uintLessThan(u8, 4)) {
+                0 => 0x7F7F_FFFF,
+                1 => 0x0080_0000,
+                2 => 0x0080_0001,
+                else => floatBits(exponent, mantissa) | 0x8000_0000,
+            },
+        };
+        if (!try logfRunsNatively(setup)) continue;
+        _ = try expectSameAsInterpreted(.logf, setup, true);
+        natives += 1;
+    }
+    try testing.expect(natives > count / 2);
+}
+
+test "logf: written over, in its code or in FS$$DIV's, decodes again" {
+    const mem = try testing.allocator.create(Memory);
+    defer testing.allocator.destroy(mem);
+    mem.* = try Memory.init(testing.allocator, test_device.regions);
+    defer mem.deinit(testing.allocator);
+    const fs_div_at: Address = routine_at + logf_code.len + 0x100;
+    for (logf_code, 0..) |word, k| try mem.write16(@intCast(routine_at + k), word orelse 0);
+    for (fs_div_code, 0..) |word, k| try mem.write16(@intCast(fs_div_at + k), word.?);
+    try mem.write16(routine_at + logf_lcr, 0x7640 | @as(u16, @intCast(fs_div_at >> 16)));
+    try mem.write16(routine_at + logf_lcr + 1, @truncate(fs_div_at));
+    var found = match(mem, routine_at).?;
+    try testing.expectEqual(Routine.logf, found.routine);
+    try testing.expect(found.current(mem.page_gen));
+    // A word of a path left to the interpreter: same routine once decoded again.
+    try mem.write16(routine_at + logf_head.len, 0x1234);
+    try testing.expect(!found.current(mem.page_gen));
+    found = match(mem, routine_at).?;
+    try testing.expectEqual(Routine.logf, found.routine);
+    try mem.write16(fs_div_at + fs_div_code.len - 1, 0x0000);
     try testing.expect(!found.current(mem.page_gen));
     try testing.expectEqual(null, match(mem, routine_at));
 }
@@ -637,8 +814,30 @@ fn norm32(cpu: *Cpu, n: u3) void {
 
 fn fsDiv(cpu: *Cpu, budget: u64) Error!?Result {
     if (fs_div_cycles > budget) return null;
-    const saved: Saved = .save(cpu);
     const sp0 = cpu.sp;
+    const xar_pushed = cpu.xar;
+    const op1 = fsDivBody(cpu) orelse return null;
+    try writeFsDivFrame(cpu, sp0, &xar_pushed, op1);
+    const return_pc = cpu.rpc;
+    const high = try cpu.mem.read16(sp0 -% 1);
+    const low = try cpu.mem.read16(sp0 -% 2);
+    cpu.sp = sp0 -% 2;
+    cpu.rpc = @truncate(@as(u32, high) << 16 | low);
+    return .{ .pc = return_pc, .cycles = fs_div_cycles, .instructions = fs_div_instructions };
+}
+
+/// The stack words `FS$$DIV` writes from `sp0`, its SP on entry: XAR0..XAR3
+/// pushed, then operand 1.
+fn writeFsDivFrame(cpu: *Cpu, sp0: u16, xar_pushed: *const [8]u32, op1: u32) Error!void {
+    for (0..4) |k| try cpu.mem.write32(sp0 +% @as(u16, @intCast(2 * k)), xar_pushed[k]);
+    try cpu.mem.write32(sp0 +% 8, op1);
+}
+
+/// `FS$$DIV` on the registers, from its entry to its return, with neither
+/// stack access nor SP change: returns operand 1 as saved on the stack, or
+/// null with the registers as on entry for the paths left to the interpreter.
+fn fsDivBody(cpu: *Cpu) ?u32 {
+    const saved: Saved = .save(cpu);
     const xar_pushed = cpu.xar;
     // MOVL *SP++,XAR0..XAR3; ADDB SP,#2; CLRC SXM
     cpu.st0.sxm = false;
@@ -744,21 +943,302 @@ fn fsDiv(cpu: *Cpu, budget: u64) Error!?Result {
     cpu.acc = cpu.addSub32(cpu.acc, ar(cpu, 2), @intFromBool(cpu.st0.c), false);
     cpu.setAh(cpu.addSub16(cpu.ah(), ar(cpu, 3), false));
     cpu.rh[0] = cpu.acc;
-    // The stack words written: XAR0..XAR3 pushed, operand 1. Popped back:
-    // XAR0..XAR3 as on entry.
-    for (0..4) |k| try cpu.mem.write32(sp0 +% @as(u16, @intCast(2 * k)), xar_pushed[k]);
-    try cpu.mem.write32(sp0 +% 8, op1);
+    // XAR0..XAR3 popped back as on entry.
     cpu.xar[0..4].* = xar_pushed[0..4].*;
-    const return_pc = cpu.rpc;
+    return op1;
+}
+
+/// Leaves `FS$$DIV` to the interpreter: the registers back as on entry.
+fn leaveToInterpreter(cpu: *Cpu, saved: *const Saved) ?u32 {
+    saved.restore(cpu);
+    return null;
+}
+
+/// `logf` from its entry to the `ADDF32` before the `SB LEQ` testing i
+/// (`LCR FS$$DIV` included, `FS$$DIV` itself excluded).
+const logf_head_cycles = 98;
+const logf_head_instructions = 80;
+
+/// How `logf` combines the polynomial with the exponent k, after the head.
+const LogfTail = enum {
+    /// i <= 0, k != 0 (the common case).
+    k,
+    /// i <= 0, k == 0.
+    no_k,
+    /// i > 0 (f close to sqrt(2) - 1), k == 0: the hfsq variant.
+    hfsq_no_k,
+    /// i > 0, k != 0.
+    hfsq_k,
+
+    /// From the `SB LEQ` to the `LRETR` included.
+    fn cycles(self: LogfTail) u32 {
+        return switch (self) {
+            .k => 39,
+            .no_k => 38,
+            .hfsq_no_k => 36,
+            .hfsq_k => 43,
+        };
+    }
+
+    fn instructions(self: LogfTail) u32 {
+        return switch (self) {
+            .k => 24,
+            .no_k => 17,
+            .hfsq_no_k => 21,
+            .hfsq_k => 28,
+        };
+    }
+};
+
+/// Saved by `logf` before it changes anything, for the fallback to the
+/// interpreter: what `Saved` holds and the FPU registers.
+const LogfSaved = struct {
+    regs: Saved,
+    rh: [8]u32,
+    stf: cpu_mod.Stf,
+
+    fn save(cpu: *const Cpu) LogfSaved {
+        return .{ .regs = .save(cpu), .rh = cpu.rh, .stf = cpu.stf };
+    }
+
+    fn restore(self: *const LogfSaved, cpu: *Cpu) void {
+        self.regs.restore(cpu);
+        cpu.rh = self.rh;
+        cpu.stf = self.stf;
+    }
+};
+
+const fpuOperand = cpu_mod.fpuOperand;
+const floatHi = cpu_mod.floatHi;
+
+/// `ADDF32` / `SUBF32` / `MPYF32 RaH,RbH,RcH`: Ra = Rb op Rc.
+fn fpuArith(cpu: *Cpu, comptime op: enum { add, sub, mul }, ra: u3, rb: u3, rc: u3) void {
+    const b = fpuOperand(cpu.rh[rb]);
+    const c = fpuOperand(cpu.rh[rc]);
+    cpu.rh[ra] = switch (op) {
+        .add => cpu.arithF32(.add, b, c),
+        .sub => cpu.arithF32(.sub, b, c),
+        .mul => cpu.arithF32(.mul, b, c),
+    };
+}
+
+/// `ASRL ACC,T` with T = 23.
+fn asrlAcc23(cpu: *Cpu) void {
+    cpu.st0.c = (cpu.acc >> 22) & 1 != 0;
+    cpu.acc = @bitCast(@as(i32, @bitCast(cpu.acc)) >> 23);
+    cpu.setNz32(cpu.acc);
+}
+
+/// `MOVL ACC,loc32`, any form: N and Z set.
+fn movAcc(cpu: *Cpu, v: u32) void {
+    cpu.acc = v;
+    cpu.setNz32(v);
+}
+
+/// fdlibm's `logf` for the positive normal operands with |x - 1| not small:
+/// x = 2^k (1 + f), log(1 + f) from s = f / (2 + f) (`FS$$DIV`, the only
+/// call) and a polynomial in s^2. Special operands (0, negative, denormal,
+/// infinity, NaN) and the short series for f close to 0 are interpreted.
+fn logf(cpu: *Cpu, budget: u64) Error!?Result {
+    const ix = cpu.rh[0];
+    const ix_signed: i32 = @bitCast(ix);
+    if (ix_signed < 0x0080_0000 or ix_signed >= 0x7F80_0000) return null;
+    const hx = ix & 0x007F_FFFF;
+    if ((hx + 0x8000) & 0x007F_FFFF < 0xC000) return null;
+    const k = (ix_signed >> 23) - 127 + @as(i32, @intCast(((hx + 0x4A_FB20) >> 23) & 1));
+    const i_positive = @as(i32, @bitCast((hx -% 0x30_A3D0) | (0x35_C288 -% hx))) > 0;
+    const tail: LogfTail = if (i_positive)
+        (if (k == 0) .hfsq_no_k else .hfsq_k)
+    else
+        (if (k == 0) .no_k else .k);
+    const cycles = logf_head_cycles + fs_div_cycles + tail.cycles();
+    if (cycles > budget) return null;
+
+    const saved: LogfSaved = .save(cpu);
+    const sp0 = cpu.sp;
+    const rpc0 = cpu.rpc;
+    // MOVL *SP++,XAR1; MOVL *SP++,XAR2; MOV32 *SP++,R4H..R7H; ADDB SP,#2:
+    // written at the end, popped back as on entry.
+    const xar1_pushed = cpu.xar[1];
+    const xar2_pushed = cpu.xar[2];
+    const rh_pushed = cpu.rh[4..8].*;
+    // MOV32 XAR6,R0H; MOVB AL,#0; MOVB AH,#0x80; MOVL XAR2,XAR6;
+    // CMPL ACC,XAR6; SB LEQ (taken).
+    cpu.xar[6] = ix;
+    movAx(cpu, false, 0);
+    movAx(cpu, true, 0x80);
+    cpu.xar[2] = ix;
+    cpu.compare(@as(i32, @bitCast(cpu.acc)), ix_signed, cpu.acc, ix);
+    // MOVB XAR1,#0; MOVB AL,#0; MOV AH,#0x7F80; CMPL ACC,XAR2; SB GT (taken).
+    cpu.xar[1] = 0;
+    movAx(cpu, false, 0);
+    movAx(cpu, true, 0x7F80);
+    cpu.compare(@as(i32, @bitCast(cpu.acc)), ix_signed, cpu.acc, ix);
+    // k = (ix >> 23) - 127 in XAR1; MOVL P,XAR2; MOVL ACC,XAR2;
+    // MOV T,#23; AND PH,#0x7F; ASRL ACC,T; ADDL ACC,XAR1; SUBB ACC,#127;
+    // MOVL XAR1,ACC.
+    cpu.p = cpu.xar[2];
+    movAcc(cpu, cpu.xar[2]);
+    cpu.setT(23);
+    const ph: u16 = @truncate((cpu.p >> 16) & 0x7F);
+    cpu.p = (cpu.p & 0xFFFF) | @as(u32, ph) << 16;
+    cpu.setNz16(ph);
+    asrlAcc23(cpu);
+    cpu.acc = cpu.addSub32(cpu.acc, cpu.xar[1], 0, false);
+    cpu.acc = cpu.addSub32(cpu.acc, 127, 0, true);
+    cpu.xar[1] = cpu.acc;
+    // i = (hx + 0x4AFB20) & 0x800000, k += i >> 23: MOV AL,#0xFB20;
+    // MOVB AH,#0x4A; ADDL ACC,P; MOVL XAR6,ACC; ASRL ACC,T; MOVB AH,#0;
+    // ANDB AL,#1; ADDL XAR1,ACC.
+    movAx(cpu, false, 0xFB20);
+    movAx(cpu, true, 0x4A);
+    cpu.acc = cpu.addSub32(cpu.acc, cpu.p, 0, false);
+    cpu.xar[6] = cpu.acc;
+    asrlAcc23(cpu);
+    movAx(cpu, true, 0);
+    movAx(cpu, false, cpu.al() & 1);
+    cpu.xar[1] = cpu.addSub32(cpu.xar[1], cpu.acc, 0, false);
+    // x = hx | (i ^ 0x3F800000) in R0H: MOVL ACC,XAR6; ANDB AH,#0x80;
+    // ANDB AL,#0; XOR AH,#0x3F80; OR AL,PL; OR AH,PH; MOV32 R0H,ACC.
+    movAcc(cpu, cpu.xar[6]);
+    movAx(cpu, true, cpu.ah() & 0x80);
+    movAx(cpu, false, 0);
+    movAx(cpu, true, cpu.ah() ^ 0x3F80);
+    movAx(cpu, false, cpu.al() | @as(u16, @truncate(cpu.p)));
+    movAx(cpu, true, cpu.ah() | @as(u16, @truncate(cpu.p >> 16)));
+    cpu.rh[0] = cpu.acc;
+    // MOVL XAR4,#0xC000; MOVL XAR2,P; MOVL ACC,P; ADD ACC,#1 << 15;
+    // f = x - 1 in R4H; ANDB AH,#0x7F; CMPL ACC,XAR4; B LT (not taken).
+    cpu.xar[4] = 0xC000;
+    cpu.xar[2] = cpu.p;
+    movAcc(cpu, cpu.p);
+    cpu.acc = cpu.addSub32(cpu.acc, 0x8000, 0, false);
+    cpu.rh[4] = cpu.arithF32(.add, fpuOperand(cpu.rh[0]), floatHi(0xBF80));
+    movAx(cpu, true, cpu.ah() & 0x7F);
+    cpu.compare(@as(i32, @bitCast(cpu.acc)), 0xC000, cpu.acc, 0xC000);
+    // s = f / (2 + f): ADDF32 R1H,#2.0,R4H; MOV32 R0H,R4H,UNCF; LCR FS$$DIV.
+    cpu.rh[1] = cpu.arithF32(.add, fpuOperand(cpu.rh[4]), floatHi(0x4000));
+    cpu.rh[0] = cpu.rh[4];
+    cpu.setFpuMoveFlags(cpu.rh[0]);
+    const xar_at_div = cpu.xar;
+    const op1 = fsDivBody(cpu) orelse {
+        saved.restore(cpu);
+        return null;
+    };
+    // Polynomial: z = s^2 (R5H), w = z^2 (R3H), t1 = w (Lg2 + w Lg4) (R6H
+    // then R5H), t2 = z (Lg1 + w Lg3) (R2H), R = t1 + t2 (R3H), with the
+    // integer computation of i interleaved.
+    // MOVIZ / MOVXI pairs: the constant is complete before it is read.
+    cpu.rh[7] = 0x3F2A_AAAA;
+    cpu.rh[2] = 0x3E91 << 16;
+    fpuArith(cpu, .mul, 5, 0, 0);
+    movAcc(cpu, cpu.xar[2]);
+    cpu.xar[4] = 0x30_A3D0;
+    cpu.rh[2] |= 0xE9EE;
+    fpuArith(cpu, .mul, 3, 5, 5);
+    cpu.rh[1] = cpu.xar[1];
+    cpu.acc = cpu.addSub32(cpu.acc, cpu.xar[4], 0, true);
+    fpuArith(cpu, .mul, 6, 2, 3);
+    cpu.xar[4] = 0x35_C288;
+    cpu.rh[2] = 0x3E78 << 16;
+    cpu.p = cpu.xar[4];
+    cpu.rh[2] |= 0x9E26;
+    fpuArith(cpu, .add, 6, 6, 7);
+    cpu.p = cpu.addSubUnsigned32(cpu.p, cpu.xar[2], true);
+    const k_int: i32 = @bitCast(cpu.rh[1]);
+    cpu.rh[1] = cpu.finishF32(@floatFromInt(k_int), @floatFromInt(k_int));
+    fpuArith(cpu, .mul, 7, 2, 3);
+    movAx(cpu, false, cpu.al() | @as(u16, @truncate(cpu.p)));
+    fpuArith(cpu, .mul, 5, 5, 6);
+    cpu.rh[6] = 0x3ECC_CE13;
+    fpuArith(cpu, .add, 2, 6, 7);
+    movAx(cpu, true, cpu.ah() | @as(u16, @truncate(cpu.p >> 16)));
+    fpuArith(cpu, .mul, 2, 3, 2);
+    cpu.setNz32(cpu.acc);
+    fpuArith(cpu, .add, 3, 2, 5);
+    std.debug.assert((cpu.st0.z or cpu.st0.n) != i_positive);
+    // R1H holds dk, R4H f, R3H R, R0H s. ln2_hi = 0x3F317180, ln2_lo =
+    // 0x3717F7D1.
+    if (i_positive) {
+        // hfsq = 0.5 f^2: MPYF32 R2H,#0.5,R4H; MOVL ACC,XAR1;
+        // MPYF32 R2H,R4H,R2H; SB EQ.
+        cpu.rh[2] = cpu.arithF32(.mul, fpuOperand(cpu.rh[4]), floatHi(0x3F00));
+        movAcc(cpu, cpu.xar[1]);
+        fpuArith(cpu, .mul, 2, 4, 2);
+        if (tail == .hfsq_k) {
+            // dk ln2_hi - ((hfsq - (s (hfsq + R) + dk ln2_lo)) - f).
+            fpuArith(cpu, .add, 5, 3, 2);
+            cpu.rh[3] = 0x3717 << 16;
+            cpu.rh[7] = 0x3F31 << 16;
+            fpuArith(cpu, .mul, 0, 0, 5);
+            cpu.rh[3] |= 0xF7D1;
+            fpuArith(cpu, .mul, 5, 3, 1);
+            cpu.rh[7] |= 0x7180;
+            fpuArith(cpu, .add, 0, 0, 5);
+            fpuArith(cpu, .mul, 1, 7, 1);
+            fpuArith(cpu, .sub, 0, 2, 0);
+            logfFinishK(cpu);
+        } else {
+            // f - (hfsq - s (hfsq + R)).
+            fpuArith(cpu, .add, 1, 3, 2);
+            fpuArith(cpu, .mul, 0, 0, 1);
+            fpuArith(cpu, .sub, 0, 2, 0);
+            fpuArith(cpu, .sub, 0, 4, 0);
+        }
+    } else {
+        // MOVL ACC,XAR1; SB EQ.
+        movAcc(cpu, cpu.xar[1]);
+        if (tail == .k) {
+            // dk ln2_hi - ((s (f - R) - dk ln2_lo) - f).
+            fpuArith(cpu, .sub, 5, 4, 3);
+            cpu.rh[2] = 0x3717 << 16;
+            cpu.rh[3] = 0x3F31 << 16;
+            cpu.rh[2] |= 0xF7D1;
+            fpuArith(cpu, .mul, 0, 0, 5);
+            fpuArith(cpu, .mul, 2, 2, 1);
+            cpu.rh[3] |= 0x7180;
+            fpuArith(cpu, .sub, 0, 0, 2);
+            fpuArith(cpu, .mul, 1, 3, 1);
+            logfFinishK(cpu);
+        } else {
+            // f - s (f - R).
+            fpuArith(cpu, .sub, 1, 4, 3);
+            fpuArith(cpu, .mul, 0, 0, 1);
+            fpuArith(cpu, .sub, 0, 4, 0);
+        }
+    }
+    // SUBB SP,#2; MOV32 R7H..R4H,*--SP,UNCF; MOVL XAR2,*--SP;
+    // MOVL XAR1,*--SP; LRETR.
+    var r: u3 = 7;
+    while (r >= 4) : (r -= 1) {
+        cpu.rh[r] = rh_pushed[r - 4];
+        cpu.setFpuMoveFlags(cpu.rh[r]);
+    }
+    cpu.xar[2] = xar2_pushed;
+    cpu.xar[1] = xar1_pushed;
+
+    // The stack words written: the pushes of `logf` from SP, the return
+    // address pushed by the LCR (RPC on entry), the frame of `FS$$DIV`.
+    try cpu.mem.write32(sp0, xar1_pushed);
+    try cpu.mem.write32(sp0 +% 2, xar2_pushed);
+    for (rh_pushed, 0..) |v, n| try cpu.mem.write32(sp0 +% @as(u16, @intCast(4 + 2 * n)), v);
+    try cpu.mem.write16(sp0 +% 14, @truncate(rpc0));
+    try cpu.mem.write16(sp0 +% 15, @truncate(rpc0 >> 16));
+    try writeFsDivFrame(cpu, sp0 +% 16, &xar_at_div, op1);
     const high = try cpu.mem.read16(sp0 -% 1);
     const low = try cpu.mem.read16(sp0 -% 2);
     cpu.sp = sp0 -% 2;
     cpu.rpc = @truncate(@as(u32, high) << 16 | low);
-    return .{ .pc = return_pc, .cycles = fs_div_cycles, .instructions = fs_div_instructions };
+    return .{
+        .pc = rpc0,
+        .cycles = cycles,
+        .instructions = logf_head_instructions + fs_div_instructions + tail.instructions(),
+    };
 }
 
-/// Leaves `FS$$DIV` to the interpreter: the registers back as on entry.
-fn leaveToInterpreter(cpu: *Cpu, saved: *const Saved) ?Result {
-    saved.restore(cpu);
-    return null;
+/// `$C$L10`, the end of the paths with k != 0: SUBF32 R0H,R0H,R4H; NOP;
+/// SUBF32 R0H,R1H,R0H.
+fn logfFinishK(cpu: *Cpu) void {
+    fpuArith(cpu, .sub, 0, 0, 4);
+    fpuArith(cpu, .sub, 0, 1, 0);
 }
