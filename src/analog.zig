@@ -144,21 +144,33 @@ pub const Analog = struct {
     /// Voltage on the pin of channel `channel` of ADC `adc` (0 = A) at time
     /// `time_ps`, in microvolts.
     pub fn microvolts(self: *const Analog, adc: u8, channel: u8, time_ps: u64) i64 {
-        var token: [4]u8 = undefined;
-        return self.pinMicrovolts(channelName(&token, adc, channel), time_ps);
+        return self.entryMicrovolts(self.channelEntry(adc, channel), time_ps);
     }
 
     /// Whether conversions of channel `channel` of ADC `adc` stop the run
     /// (`Entry.sample_stop`).
     pub fn stopsSampling(self: *const Analog, adc: u8, channel: u8) bool {
-        var token: [4]u8 = undefined;
-        const entry = self.find(channelName(&token, adc, channel)) orelse return false;
+        const entry = self.channelEntry(adc, channel) orelse return false;
         return entry.sample_stop;
+    }
+
+    /// Stimulus of channel `channel` of ADC `adc` (0 = A), null when nobody
+    /// describes it. Matches pin names: callers converting often look it up
+    /// once and keep it.
+    pub fn channelEntry(self: *const Analog, adc: u8, channel: u8) ?*const Entry {
+        if (adc >= adc_count or channel >= channel_count) return null;
+        return self.find(channel_names[adc][channel]);
     }
 
     /// Voltage on the pin that carries channel `name` (`B6`) at time `time_ps`.
     pub fn pinMicrovolts(self: *const Analog, name: []const u8, time_ps: u64) i64 {
-        const entry = self.find(name) orelse return idle_uv;
+        return self.entryMicrovolts(self.find(name), time_ps);
+    }
+
+    /// Voltage on the pin of `entry` at time `time_ps`, noise included;
+    /// mid-scale without a stimulus.
+    pub fn entryMicrovolts(self: *const Analog, stimulus: ?*const Entry, time_ps: u64) i64 {
+        const entry = stimulus orelse return idle_uv;
         var uv = entry.pinMicrovolts(time_ps);
         if (entry.noise_uv != 0) uv += self.noise(entry.pin, time_ps, entry.noise_uv);
         return uv;
@@ -184,22 +196,24 @@ pub const Analog = struct {
     }
 };
 
-/// Name of channel `channel` of ADC `adc` (0 = A), as pins are named (`B6`),
-/// written into `token`. Formatted by hand: called on every conversion.
-fn channelName(token: *[4]u8, adc: u8, channel: u8) []const u8 {
-    token[0] = 'A' + adc;
-    var len: usize = 1;
-    if (channel >= 100) {
-        token[len] = '0' + channel / 100;
-        len += 1;
+/// ADCs (A to D) and channels per ADC (5-bit channel select) that pins are
+/// named after.
+pub const adc_count = 4;
+pub const channel_count = 32;
+
+/// Pin name (`B6`) of each channel, by ADC (0 = A) and channel.
+const channel_names = blk: {
+    var names: [adc_count][channel_count][]const u8 = undefined;
+    for (0..adc_count) |adc| {
+        const letter = [_]u8{'A' + adc};
+        for (0..channel_count) |channel| {
+            const digits = if (channel < 10) [_]u8{'0' + channel} else [_]u8{ '0' + channel / 10, '0' + channel % 10 };
+            names[adc][channel] = &(letter ++ digits);
+        }
     }
-    if (channel >= 10) {
-        token[len] = '0' + channel / 10 % 10;
-        len += 1;
-    }
-    token[len] = '0' + channel % 10;
-    return token[0 .. len + 1];
-}
+    const final = names;
+    break :blk final;
+};
 
 /// Whether `name` (`B6`) is a member of the `/`-separated pin group `group`.
 pub fn memberOf(group: []const u8, name: []const u8) bool {
@@ -296,15 +310,17 @@ test "unconnected pins sit at mid-scale" {
     try testing.expectEqual(idle_uv, analog.microvolts(0, 3, 0));
 }
 
-test "channel names: letter of the ADC, then the channel number" {
-    for (0..4) |adc| {
-        for (0..256) |channel| {
-            var token: [4]u8 = undefined;
-            var expected: [4]u8 = undefined;
-            const name = channelName(&token, @intCast(adc), @intCast(channel));
-            try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{c}{d}", .{ 'A' + @as(u8, @intCast(adc)), channel }), name);
-        }
-    }
+test "channel entries: by pin name, in groups, none outside the channels" {
+    const analog: Analog = .{ .entries = &.{
+        .{ .pin = "A2/B12", .source = .{ .constant = 1_000_000 } },
+        .{ .pin = "D31", .source = .{ .constant = 2_000_000 } },
+    } };
+    try testing.expectEqual(&analog.entries[0], analog.channelEntry(0, 2).?);
+    try testing.expectEqual(&analog.entries[0], analog.channelEntry(1, 12).?);
+    try testing.expectEqual(&analog.entries[1], analog.channelEntry(3, 31).?);
+    try testing.expectEqual(null, analog.channelEntry(1, 1));
+    try testing.expectEqual(null, analog.channelEntry(0, 32));
+    try testing.expectEqual(null, analog.channelEntry(4, 2));
 }
 
 test "a stimulus on a pin group applies to every channel of the group" {

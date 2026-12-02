@@ -189,6 +189,12 @@ pub const Adc = struct {
     clocks: *const clk.Clocks,
     /// Input voltages, null for mid-scale everywhere.
     analog: ?*const analog.Analog = null,
+    /// Stimulus of each channel, found by pin name once per input table
+    /// (`channelInput`) instead of on every conversion.
+    channel_inputs: [analog.channel_count]?*const analog.Entry = @splat(null),
+    /// Input table `channel_inputs` comes from: the board sets the table after
+    /// the module is wired, tests replace it between runs.
+    channel_inputs_of: []const analog.Entry = &.{},
     /// ADCINT1 to ADCINT4 outputs, null when not wired.
     interrupts: [int_count]?pie.Line = @splat(null),
     trace: ?*trace.Bus = null,
@@ -324,13 +330,26 @@ pub const Adc = struct {
     }
 
     /// SOCs whose channel is a pin that stops the run (`analog.Entry.sample_stop`).
-    fn stoppingSocs(self: *const Adc) u16 {
+    fn stoppingSocs(self: *Adc) u16 {
         const inputs = self.analog orelse return 0;
         var set: u16 = 0;
         for (0..soc_count) |n| {
-            if (inputs.stopsSampling(self.index, self.channel(n))) set |= @as(u16, 1) << @intCast(n);
+            const entry = self.channelInput(inputs, self.channel(n)) orelse continue;
+            if (entry.sample_stop) set |= @as(u16, 1) << @intCast(n);
         }
         return set;
+    }
+
+    /// Stimulus of channel `ch` in `inputs`, null when none. The entries of a
+    /// table never change once set: a table at the same address and length
+    /// is the one `channel_inputs` was built from.
+    fn channelInput(self: *Adc, inputs: *const analog.Analog, ch: u8) ?*const analog.Entry {
+        const known = self.channel_inputs_of;
+        if (inputs.entries.ptr != known.ptr or inputs.entries.len != known.len) {
+            for (&self.channel_inputs, 0..) |*entry, c| entry.* = inputs.channelEntry(self.index, @intCast(c));
+            self.channel_inputs_of = inputs.entries;
+        }
+        return self.channel_inputs[ch];
     }
 
     /// SOCs whose interrupt pulse some enabled ADCINT selects.
@@ -616,7 +635,7 @@ pub const Adc = struct {
         self.converting &= ~bit;
         const full: i128 = if (self.sixteenBit()) 65535 else 4095;
         const uv: i128 = if (self.analog) |inputs|
-            inputs.microvolts(self.index, self.channel(n), self.timePs(self.sample_at[n]))
+            inputs.entryMicrovolts(self.channelInput(inputs, self.channel(n)), self.timePs(self.sample_at[n]))
         else
             analog.idle_uv;
         const code = std.math.clamp(@divFloor(uv * full * 2 + analog.full_scale_uv, 2 * analog.full_scale_uv), 0, full);
@@ -910,6 +929,21 @@ test "unconnected input converts to mid-scale" {
     f.poke("SOCFRC1", 1 << 5);
     f.adc.tick(1000);
     try testing.expectEqual(2048, f.adc.results[5]);
+}
+
+test "a replaced input table is the one converted" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    f.inputs = .{ .entries = &.{.{ .pin = "A7", .source = .{ .constant = 0 } }} };
+    f.setUp();
+    f.setSoc(5, 7, 10, 0);
+    f.poke("SOCFRC1", 1 << 5);
+    f.adc.tick(1000);
+    try testing.expectEqual(0, f.adc.results[5]);
+    f.inputs = .{ .entries = &.{.{ .pin = "A3/A7", .source = .{ .constant = analog.full_scale_uv } }} };
+    f.poke("SOCFRC1", 1 << 5);
+    f.adc.tick(1000);
+    try testing.expectEqual(4095, f.adc.results[5]);
 }
 
 test "early interrupt pulse comes when conversion starts, before the result" {
