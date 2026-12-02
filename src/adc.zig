@@ -296,26 +296,11 @@ pub const Adc = struct {
     /// Cycles until the next change reaching beyond the module: an interrupt
     /// pulse that some ADCINT selects (flag, PIE request, SOCs it triggers).
     /// Arbitrations, results and the other pulses only change registers the
-    /// CPU reads through the module, which then catches up. For SOCs still to
-    /// be arbitrated, a lower bound of their pulse: the arbitration, then
-    /// the shortest acquisition.
+    /// CPU reads through the module, which then catches up.
     pub fn cyclesUntilObservable(self: *const Adc) u64 {
         var at: u64 = never;
-        if (self.pulsesObserved()) {
-            var socs = self.pulse_due;
-            while (socs != 0) : (socs &= socs - 1) at = @min(at, self.pulse_at[@ctz(socs)]);
-            if (self.pending != 0) {
-                var first_ready: u64 = never;
-                var shortest: u64 = never;
-                socs = self.pending;
-                while (socs != 0) : (socs &= socs - 1) {
-                    const n = @ctz(socs);
-                    first_ready = @min(first_ready, self.ready_at[n]);
-                    shortest = @min(shortest, self.acquisitionCycles(n));
-                }
-                at = @min(at, @max(first_ready, self.sample_free_at) +| shortest);
-            }
-        }
+        const observed = self.observedSocs();
+        if (observed != 0) at = self.nextObservedPulse(observed);
         // Where a conversion of a stopping pin may begin: the arbitration of
         // a pending SOC (a lower bound, another SOC may win it).
         var stoppers = self.pending & self.stopping;
@@ -336,13 +321,50 @@ pub const Adc = struct {
         return set;
     }
 
-    /// Whether some ADCINT is enabled.
-    fn pulsesObserved(self: *const Adc) bool {
-        inline for (.{ "INTSEL1N2", "INTSEL3N4" }) |name| {
-            const value = self.regs.get(name);
-            if ((value | value >> 8) & intsel_enable != 0) return true;
+    /// SOCs whose interrupt pulse some enabled ADCINT selects.
+    fn observedSocs(self: *const Adc) u16 {
+        var set: u16 = 0;
+        inline for (.{ .{ "INTSEL1N2", 0 }, .{ "INTSEL1N2", 8 }, .{ "INTSEL3N4", 0 }, .{ "INTSEL3N4", 8 } }) |spec| {
+            const field = self.regs.get(spec[0]) >> spec[1];
+            const n = field & 0x1F;
+            if (field & intsel_enable != 0 and n < soc_count) set |= @as(u16, 1) << @intCast(n);
         }
-        return false;
+        return set;
+    }
+
+    /// Time of the next interrupt pulse of one of the `observed` SOCs, never
+    /// if none is coming. The pending SOCs are arbitrated ahead on a copy of
+    /// the schedule, as `arbitrate` will: until that pulse, only the module's
+    /// own events happen (a trigger from outside reschedules the module), and
+    /// pulses of the other SOCs raise nothing.
+    fn nextObservedPulse(self: *const Adc, observed: u16) u64 {
+        var at: u64 = never;
+        var socs = self.pulse_due & observed;
+        while (socs != 0) : (socs &= socs - 1) at = @min(at, self.pulse_at[@ctz(socs)]);
+        var pending = self.pending;
+        var rr_pointer = self.rr_pointer;
+        var sample_free_at = self.sample_free_at;
+        var convert_free_at = self.convert_free_at;
+        const late = self.regs.get("CTL1") & ctl1_intpulsepos != 0;
+        const conversion = self.conversionCycles();
+        while (pending != 0) {
+            var first_ready: u64 = never;
+            socs = pending;
+            while (socs != 0) : (socs &= socs - 1) first_ready = @min(first_ready, self.ready_at[@ctz(socs)]);
+            const t = @max(first_ready, sample_free_at);
+            // Pulses of later grants come after their arbitration.
+            if (t >= at) break;
+            const granted = self.grant(self.readyAt(pending, t), rr_pointer);
+            rr_pointer = granted.rr_pointer;
+            const bit = @as(u16, 1) << granted.soc;
+            pending &= ~bit;
+            const sample_end = t + self.acquisitionCycles(granted.soc);
+            const convert_start = @max(sample_end, convert_free_at);
+            sample_free_at = sample_end;
+            convert_free_at = convert_start + conversion;
+            if (observed & bit != 0) at = @min(at, if (late) convert_free_at else convert_start);
+        }
+        return at;
     }
 
     pub fn reset(self: *Adc, kind: mmio.ResetKind) void {
@@ -526,36 +548,10 @@ pub const Adc = struct {
     /// Grants the sample-and-hold unit at time `t` to the pending SOC that has
     /// priority among those ready.
     fn arbitrate(self: *Adc, t: u64) void {
-        var ready: u16 = 0;
-        for (0..soc_count) |n| {
-            const bit = @as(u16, 1) << @intCast(n);
-            if (self.pending & bit != 0 and self.ready_at[n] <= t) ready |= bit;
-        }
-        const priority: usize = @min(self.regs.get("SOCPRICTL") & socpri_priority, soc_count);
-        var winner: ?usize = null;
-        for (0..priority) |n| {
-            if (ready & (@as(u16, 1) << @intCast(n)) != 0) {
-                winner = n;
-                break;
-            }
-        }
-        if (winner == null) {
-            // Round-robin among the others, from the SOC after the last one granted.
-            const span = soc_count - priority;
-            if (span != 0) {
-                const start: usize = (@as(usize, self.rr_pointer) + 1) % soc_count;
-                for (0..soc_count) |step| {
-                    const n = (start + step) % soc_count;
-                    if (n >= priority and ready & (@as(u16, 1) << @intCast(n)) != 0) {
-                        winner = n;
-                        self.rr_pointer = @intCast(n);
-                        break;
-                    }
-                }
-            }
-        }
-        const n = winner orelse unreachable;
-        const bit = @as(u16, 1) << @intCast(n);
+        const granted = self.grant(self.readyAt(self.pending, t), self.rr_pointer);
+        self.rr_pointer = granted.rr_pointer;
+        const n = granted.soc;
+        const bit = @as(u16, 1) << n;
         self.pending &= ~bit;
         const sample_end = t + self.acquisitionCycles(n);
         // The master of a lockstep run refreshes the pin before the sample is
@@ -570,6 +566,35 @@ pub const Adc = struct {
         self.pulse_at[n] = if (self.regs.get("CTL1") & ctl1_intpulsepos != 0) convert_end else convert_start;
         self.converting |= bit;
         self.pulse_due |= bit;
+    }
+
+    /// The SOCs of `pending` that may be granted at time `t`.
+    fn readyAt(self: *const Adc, pending: u16, t: u64) u16 {
+        var ready: u16 = 0;
+        var socs = pending;
+        while (socs != 0) : (socs &= socs - 1) {
+            const n = @ctz(socs);
+            if (self.ready_at[n] <= t) ready |= @as(u16, 1) << @intCast(n);
+        }
+        return ready;
+    }
+
+    const Grant = struct { soc: u4, rr_pointer: u5 };
+
+    /// The SOC of `ready` (not empty) granted the sample-and-hold unit: the
+    /// first of the SOCPRIORITY high-priority SOCs, else the others
+    /// round-robin from the one after `rr_pointer`, which then points to it.
+    fn grant(self: *const Adc, ready: u16, rr_pointer: u5) Grant {
+        const priority: usize = @min(self.regs.get("SOCPRICTL") & socpri_priority, soc_count);
+        for (0..priority) |n| {
+            if (ready & (@as(u16, 1) << @intCast(n)) != 0) return .{ .soc = @intCast(n), .rr_pointer = rr_pointer };
+        }
+        const start: usize = (@as(usize, rr_pointer) + 1) % soc_count;
+        for (0..soc_count) |step| {
+            const n = (start + step) % soc_count;
+            if (n >= priority and ready & (@as(u16, 1) << @intCast(n)) != 0) return .{ .soc = @intCast(n), .rr_pointer = @intCast(n) };
+        }
+        unreachable;
     }
 
     /// The conversion of SOC `n` ended at time `t`: its result is latched.
@@ -1048,7 +1073,7 @@ test "16-bit mode (F28P65x): longer conversion, 16-bit range" {
     try testing.expectEqual(32768, f.adc.results[0]);
 }
 
-test "observable events: only interrupt pulses, a SOC not arbitrated yet bounded by its shortest pulse" {
+test "observable events: only the interrupt pulses an ADCINT selects, SOCs not arbitrated yet included" {
     var f: Fixture = undefined;
     f.init(.f28004x);
     f.poke("CTL1", ctl1_adcpwdnz);
@@ -1067,4 +1092,23 @@ test "observable events: only interrupt pulses, a SOC not arbitrated yet bounded
     f.adc.tick(15);
     try testing.expectEqual(never, f.adc.cyclesUntilObservable());
     try testing.expectEqual(21, f.adc.cyclesUntilChange());
+}
+
+test "observable events: the pulse of a selected SOC granted after others is forecast exactly" {
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    f.setUp();
+    // Conversion: 21 cycles; acquisition: 15 cycles; ADCINT1 at the end of conversion of SOC2 only.
+    inline for (0..3) |n| f.setSoc(n, 0, 14, 0);
+    f.poke("INTSEL1N2", intsel_enable | 2);
+    f.poke("SOCFRC1", 0b111);
+    // Round-robin from SOC0: SOC2 is sampled third, converts after SOC0 and SOC1.
+    const pulse = trigger_latency + 15 + 21 + 21 + 21;
+    try testing.expectEqual(pulse, f.adc.cyclesUntilObservable());
+    f.adc.tick(pulse - 1);
+    try testing.expectEqual(0, f.peek("INTFLG"));
+    try testing.expectEqual(1, f.adc.cyclesUntilObservable());
+    f.adc.tick(1);
+    try testing.expectEqual(1, f.peek("INTFLG"));
+    try testing.expectEqual(never, f.adc.cyclesUntilObservable());
 }

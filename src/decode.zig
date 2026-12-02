@@ -60,6 +60,9 @@ pub const NormStep = enum(u3) {
 pub const Op = enum {
     /// Not an instruction: a hooked function entry, `Instruction.imm` is the hook index.
     hook,
+    /// Not an instruction: the entry point of a compiler run-time support
+    /// routine run natively, `Instruction.imm` is its slot in `Cpu.rts_matches`.
+    native_call,
     /// Not an instruction: a debugger breakpoint, in place of the instruction at
     /// its address.
     breakpoint,
@@ -621,6 +624,7 @@ pub const Op = enum {
     pub fn mnemonic(op: Op) []const u8 {
         return switch (op) {
             .hook => "HOOK",
+            .native_call => "NATIVE",
             .breakpoint => "BREAKPOINT",
             .add_acc_imm16_shift, .add_ax_loc16, .add_loc16_imm16s, .add_loc16_ax => "ADD",
             .addb_acc_imm8, .addb_ax_imm8s, .addb_xarn_imm7, .addb_sp_imm7 => "ADDB",

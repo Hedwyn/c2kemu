@@ -579,7 +579,7 @@ fn template(op: Op) []const u8 {
         .vmov16_vcrcpsize_mem16 => "VCRCPSIZE,{l16}",
         .vmovzi_vcrcpoly, .vmovix_vcrcpoly => "VCRCPOLY,#{x4}",
 
-        .hook => "#{u}",
+        .hook, .native_call => "#{u}",
         else => "",
     };
 }

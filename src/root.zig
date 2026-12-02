@@ -80,4 +80,5 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("cpu_test.zig");
     _ = @import("peripherals_test.zig");
+    _ = @import("rts_helpers.zig");
 }

@@ -57,6 +57,16 @@ main one. Their functions are not executed: a *hook* on the function's symbol
 runs a model in its place and returns to the caller, with the arguments and
 return value of the C28x calling convention.
 
+Compiler run-time support routines (64-bit integer compare and modulo, float
+division) are frequent in firmware that keeps 64-bit timestamps. They are
+recognised by their code, so hex images without symbols benefit too, and run
+natively: same results, registers, flags, stack words and cycle count as the
+interpreted routine. A call runs natively only when no device change can fall
+within it, so interrupts are taken at the same cycles either way. They are
+interpreted while the control-flow history is recorded, or when a debugger
+breakpoint lies inside them; a single step at an entry point runs the whole
+routine.
+
 ## Board and buses
 
 Peripherals with an external interface are connected to virtual buses. A bus

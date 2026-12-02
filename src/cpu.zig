@@ -55,6 +55,7 @@ const memory = @import("memory.zig");
 const decode_mod = @import("decode.zig");
 const reset_mod = @import("reset.zig");
 const hooks_mod = @import("hooks.zig");
+const rts = @import("rts_helpers.zig");
 const pie_mod = @import("pie.zig");
 const trace = @import("trace.zig");
 const points = @import("debugger/points.zig");
@@ -364,6 +365,10 @@ pub const Cpu = struct {
     ti_otp_region: ?memory.Region = null,
     /// Debugger breakpoints, see `setBreakpoints`.
     breakpoints: ?*const points.Breakpoints = null,
+    /// Compiler run-time support routines run natively (`rts_helpers.zig`),
+    /// see `setNativeRoutines`.
+    native_routines: bool = true,
+    rts_matches: rts.Matches = .{},
     /// Stop before executing a zero word (an ITRAP0 no program means to run:
     /// execution fell into cleared memory), see `Halt.null_exec`.
     null_exec: bool = false,
@@ -500,6 +505,7 @@ pub const Cpu = struct {
             .hooks = self.hooks,
             .ti_otp_region = self.ti_otp_region,
             .breakpoints = self.breakpoints,
+            .native_routines = self.native_routines,
             .history = self.history,
             .null_exec = self.null_exec,
             .pie = self.pie,
@@ -591,6 +597,14 @@ pub const Cpu = struct {
         self.flushBlocks();
     }
 
+    /// Runs the compiler run-time support routines natively, or interprets
+    /// them (`rts_helpers.zig`).
+    pub fn setNativeRoutines(self: *Cpu, enabled: bool) void {
+        self.native_routines = enabled;
+        self.decode_cache = @splat(.{});
+        self.flushBlocks();
+    }
+
     /// Stops before executing a zero word, or stops doing so.
     pub fn stopOnNullExec(self: *Cpu, enabled: bool) void {
         self.null_exec = enabled;
@@ -660,14 +674,14 @@ pub const Cpu = struct {
 
     // Flags.
 
-    fn setNz16(self: *Cpu, v: u16) void {
+    pub fn setNz16(self: *Cpu, v: u16) void {
         var st0 = self.st0;
         st0.n = v & 0x8000 != 0;
         st0.z = v == 0;
         self.st0 = st0;
     }
 
-    fn setNz32(self: *Cpu, v: u32) void {
+    pub fn setNz32(self: *Cpu, v: u32) void {
         var st0 = self.st0;
         st0.n = v & 0x8000_0000 != 0;
         st0.z = v == 0;
@@ -704,7 +718,7 @@ pub const Cpu = struct {
     /// 32-bit add/subtract on ACC-like values: sets N, Z, C, V, and handles the
     /// overflow counter or saturation depending on OVM. `carry_in` is added by
     /// additions and subtracted (as a borrow) by subtractions.
-    inline fn addSub32(self: *Cpu, a: u32, b: u32, carry_in: u1, subtract: bool) u32 {
+    pub inline fn addSub32(self: *Cpu, a: u32, b: u32, carry_in: u1, subtract: bool) u32 {
         const wide: i64 = if (subtract)
             @as(i64, @as(i32, @bitCast(a))) - @as(i32, @bitCast(b)) - carry_in
         else
@@ -774,12 +788,12 @@ pub const Cpu = struct {
         self.st0.z = v == 0;
     }
 
-    fn setT(self: *Cpu, v: u16) void {
+    pub fn setT(self: *Cpu, v: u16) void {
         self.xt = (self.xt & 0x0000_FFFF) | @as(u32, v) << 16;
     }
 
     /// 16-bit add/subtract: sets N, Z, C and V (V only set, never cleared).
-    fn addSub16(self: *Cpu, a: u16, b: u16, subtract: bool) u16 {
+    pub fn addSub16(self: *Cpu, a: u16, b: u16, subtract: bool) u16 {
         const wide: i32 = if (subtract)
             @as(i32, @as(i16, @bitCast(a))) - @as(i16, @bitCast(b))
         else
@@ -796,7 +810,7 @@ pub const Cpu = struct {
 
     /// Compare flags: N from the infinite-precision signed difference, Z on
     /// equality, C cleared on unsigned borrow.
-    inline fn compare(self: *Cpu, a: i64, b: i64, a_unsigned: u32, b_unsigned: u32) void {
+    pub inline fn compare(self: *Cpu, a: i64, b: i64, a_unsigned: u32, b_unsigned: u32) void {
         var st0 = self.st0;
         st0.n = a - b < 0;
         st0.z = a == b;
@@ -1214,12 +1228,28 @@ pub const Cpu = struct {
         if (self.null_exec and words & 0xFFFF == 0 and pc != self.bypass_pc) return .{ .op = .breakpoint };
         const hook = if (self.hooks) |table| table.find(pc) else null;
         if (hook) |index| return .{ .op = .hook, .imm = index };
+        // Not with the history on: the routine's branches and return would be missing from it.
+        if (self.native_routines and self.history == null) if (self.nativeRoutineAt(pc)) |slot| return .{ .op = .native_call, .imm = slot };
         if (self.ti_otp_region) |otp| if (otp.contains(pc)) return error.TiOtpRoutineNotModelled;
         const instr = decode_mod.decode(@truncate(words), @truncate(words >> 16)) orelse return .{ .op = .itrap0 };
         if (instr.op.extension()) |ext| {
             if (!self.extensions.contains(ext)) return .{ .op = .itrap0, .size = instr.size };
         }
         return instr;
+    }
+
+    /// Slot in `rts_matches` of the run-time support routine starting at `pc`,
+    /// null when there is none or a breakpoint lies in its code.
+    fn nativeRoutineAt(self: *Cpu, pc: Address) ?u8 {
+        // Blocks are rebuilt more often than the code changes: same match.
+        for (&self.rts_matches.slots, 0..) |*slot, k| {
+            if (slot.pc == pc and slot.current(self.page_gens)) return @intCast(k);
+        }
+        const found = rts.match(self.mem, pc) orelse return null;
+        if (self.breakpoints) |set| for (rts.spans(&found, self.mem)) |span| {
+            for (span.start..span.start + span.len) |addr| if (set.contains(@intCast(addr))) return null;
+        };
+        return self.rts_matches.add(found);
     }
 
     /// Whether resolving the loc16/loc32 addressing-mode byte leaves the
@@ -1321,7 +1351,7 @@ pub const Cpu = struct {
 
     /// `steps` (> 0) SUBCUL steps. With ACC < `den`, the remainder stays below
     /// `den` and each chunk of up to 32 steps is one 64-bit by 32-bit division.
-    fn subculSteps(self: *Cpu, den: u32, steps: u32) void {
+    pub fn subculSteps(self: *Cpu, den: u32, steps: u32) void {
         if (den == 0 or self.acc >= den) {
             for (0..steps) |_| self.subculStep(den);
         } else {
@@ -1357,7 +1387,7 @@ pub const Cpu = struct {
 
     /// `steps` (> 0) SUBCU steps, as `subculSteps` with ACC = remainder:dividend
     /// halves and chunks of up to 16 steps.
-    fn subcuSteps(self: *Cpu, den: u16, steps: u32) void {
+    pub fn subcuSteps(self: *Cpu, den: u16, steps: u32) void {
         if (den == 0 or self.acc >> 16 >= den) {
             for (0..steps) |_| self.subcuStep(den);
         } else {
@@ -1706,7 +1736,7 @@ pub const Cpu = struct {
     fn endsBlock(comptime opcode: Op) bool {
         return switch (opcode) {
             .lb_imm22, .ffc_imm22, .lb_xar7, .lcr_imm22, .lcr_xarn, .lretr, .b_cond, .bf_cond, .sb_cond, .banz,
-            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .breakpoint, .intr, .trap,
+            .sbf_cond, .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .native_call, .breakpoint, .intr, .trap,
             .iret, .itrap0, .itrap1, .lc_imm22, .lc_xar7, .lret, .lrete, .bar, .estop1, .reset, .loopz_loc16_imm16,
             .loopnz_loc16_imm16, .xb_al, .xb_pma_arpn, .xb_pma_cond, .xcall_al, .xcall_pma_arpn, .xcall_pma_cond,
             .xretc_cond, .xbanz, .xbanz_arpn, .dmov_loc16, .movad_t_loc16, .movdl_xt_loc32, .xmacd_loc16_pma => true,
@@ -1721,7 +1751,7 @@ pub const Cpu = struct {
         // Chained plain calls would nest without bound.
         if (next_call != .always_tail) return false;
         return switch (opcode) {
-            .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .breakpoint, .intr, .trap, .iret,
+            .rptb_loc16, .rptb_imm16, .rpt_imm8, .rpt_loc16, .estop0, .hook, .native_call, .breakpoint, .intr, .trap, .iret,
             .itrap0, .itrap1, .estop1, .lrete, .reset => false,
             else => true,
         };
@@ -1954,6 +1984,36 @@ pub const Cpu = struct {
         const low = try self.pop16();
         self.rpc = @truncate(@as(u32, high) << 16 | low);
         return .{ .pc = return_pc, .cycles = @intCast(cycles) };
+    }
+
+    /// Runs the run-time support routine of slot `slot`, entered at PC. It runs
+    /// natively when nothing can interrupt it before it returns: no device
+    /// change and no cycle limit within its cycles. Otherwise its first
+    /// instruction is executed and the rest interpreted.
+    fn callNative(self: *Cpu, slot: u8) Error!Outcome {
+        const found = &self.rts_matches.slots[slot];
+        if (found.pc != self.pc or !found.current(self.page_gens)) {
+            // Code written over the routine, or slot reused: decoded again.
+            @branchHint(.cold);
+            self.mem.invalidateCode(self.pc);
+            self.instructions -%= 1;
+            return .{ .pc = self.pc, .cycles = 0 };
+        }
+        const budget = @min(self.cycle_limit -| self.cycles, self.mem.next_change_at -| self.mem.elapsed);
+        if (try rts.run(self, found.routine, budget)) |result| {
+            self.rts_matches.native_runs += 1;
+            self.instructions +%= result.instructions - 1;
+            return .{ .pc = result.pc, .cycles = @intCast(result.cycles) };
+        }
+        self.rts_matches.interpreted_runs += 1;
+        const words = try self.mem.fetch(self.pc);
+        const first = decode_mod.decode(@truncate(words), @truncate(words >> 16)).?;
+        return self.executeInterpreted(&first);
+    }
+
+    /// `execute`, out of line: `callNative` runs inside it.
+    noinline fn executeInterpreted(self: *Cpu, i: *const Instruction) Error!Outcome {
+        return self.execute(i);
     }
 
     /// Stops at a debugger breakpoint: PC stays on it, the instruction it
@@ -2664,6 +2724,7 @@ pub const Cpu = struct {
                 cyc = 4;
             },
             .hook => return self.callHook(@intCast(i.imm)),
+            .native_call => return self.callNative(@intCast(i.imm)),
             .breakpoint => return self.debugBreak(),
             .estop0 => {
                 event = .software_breakpoint;

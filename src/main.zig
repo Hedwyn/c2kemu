@@ -830,6 +830,10 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         try out.print("blocks: {d} built ({d} stale, {d} conflicts), {d} pool flushes, {d} code-page writes\n", .{
             bs.builds, bs.stale, bs.conflicts, bs.flushes, cpu.mem.stats.code_writes,
         });
+        const rts = cpu.rts_matches;
+        if (rts.native_runs + rts.interpreted_runs != 0) {
+            try out.print("run-time support routines: {d} calls run natively, {d} interpreted\n", .{ rts.native_runs, rts.interpreted_runs });
+        }
     }
     for (bridges.items) |bridge| {
         bridge.lag_log.finish();

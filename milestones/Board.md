@@ -40,6 +40,8 @@ kanban-plugin: board
 - [ ] Test rig follow-up: tests with their own setup structs (`flash_api.zig`, `flash_api_f021.zig`, `flash_fsm.zig`, `hooks.zig`) and those loading through `loader.Image` (`flash_image.zig`, DAP server) could build on `src/test_rig.zig` #later
 
 - [ ] Flash wait states, prefetch and cache timing #later
+- [ ] Throughput follow-ups of [[M7.8 Production application throughput]]: `Cpu` holds the decode cache, block table and block pool inline (~4.3 MB on the main thread stack: any growth overflows the 8 MB stack with a bare SIGSEGV); move them to the heap and enlarge the block table (89 % of block builds are conflicts on the production application, ~3 % host time); native EABI variants (`__c28xabi_cmpull`, `__c28xabi_modull`, `__c28xabi_divull`) for EABI firmware; `MAINDIV` (64-bit divisor) natively #M7
+- [ ] CLI: no option can be added to `src/main.zig`: zig_easy_cli's `emitHelp` loops options x fields at compile time and exceeds the 1000 backward-branch quota with one more option (no `@setEvalBranchQuota` there); fix upstream or group options #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
 - [ ] Production bootloader acceptance run: flash an application over CAN and check it persists (`--flash_image`) and is started on the next run #M6
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
@@ -150,6 +152,7 @@ kanban-plugin: board
 
 ## Done
 
+- [x] [[M7.8 Production application throughput]] #M7
 - [x] [[M16.5 Watch panel and view rules]] #M16
 - [x] [[M16.4 Plot panel]] #M16
 - [x] [[M16.3 UI skeleton]] #M16
