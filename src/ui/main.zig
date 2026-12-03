@@ -16,6 +16,7 @@ const rl = @import("raylib");
 const zgui = @import("zgui");
 const layout = @import("layout.zig");
 const layout_file = @import("layout_file.zig");
+const availability = @import("availability.zig");
 const session_mod = @import("session.zig");
 const theme = @import("theme.zig");
 const plot_panel = @import("plot_panel.zig");
@@ -164,6 +165,18 @@ const speeds = [_]struct { label: [:0]const u8, factor: f64 }{
     .{ .label = "x0.01", .factor = 0.01 },
 };
 
+/// One-shot hiding of the panels without data, for a project opened without a layout file.
+const Prune = struct {
+    /// Armed at start; cleared once the panels were pruned.
+    enabled: bool = false,
+    asked: bool = false,
+    tag: u32 = 0,
+    /// `c2k/info` answered.
+    answered: bool = false,
+    has_lines: bool = false,
+    has_variables: bool = false,
+};
+
 const App = struct {
     gpa: std.mem.Allocator,
     session: Session,
@@ -203,6 +216,7 @@ const App = struct {
     /// Per panel, a panel that shared its group when it was hidden: where it goes back to.
     peers: [panel_count]?u8 = @splat(null),
     view_change: ?ViewChange = null,
+    prune: Prune = .{},
 
     fn isShown(self: *const App, panel: Panel) bool {
         return self.tree.findPanel(@intFromEnum(panel)) != null;
@@ -643,6 +657,7 @@ fn frame(app: *App) void {
     app.peripherals.pump(&app.session, &app.snapshot);
     app.inputs.pump(&app.session, &app.snapshot);
     app.can.pump(&app.session, &app.snapshot);
+    pruneEmptyPanels(app);
     const area: layout.Rect = .{
         .x = 0,
         .y = top_bar_height,
@@ -658,6 +673,56 @@ fn frame(app: *App) void {
     drawTopBar(app, display[0]);
     drawStatusBar(app, display[0], display[1] - status_bar_height);
     drawPopups(app);
+}
+
+/// Once the run is linked and its lists answered, hides the panels that have nothing to show and says so in the
+/// console. Runs once; the View menu brings the panels back.
+fn pruneEmptyPanels(app: *App) void {
+    const state = &app.prune;
+    if (!state.enabled) return;
+    if (app.snapshot.state != .held and app.snapshot.state != .running) return;
+    if (!state.asked) {
+        state.asked = true;
+        state.tag = session_mod.debugTag(.info, 1);
+        app.session.call("c2k/info", null, state.tag);
+    }
+    var answers: std.ArrayList(session_mod.Answer) = .empty;
+    defer answers.deinit(app.gpa);
+    app.session.takeAnswers(&answers, .{ .debug = .info });
+    defer for (answers.items) |answer| app.session.freeAnswer(answer);
+    for (answers.items) |answer| {
+        if (answer.tag != state.tag) continue;
+        state.answered = true;
+        // An emulator that cannot tell keeps every debug panel.
+        state.has_lines = true;
+        state.has_variables = true;
+        if (!answer.ok) continue;
+        const Info = struct { hasLines: bool = false, hasVariables: bool = false };
+        const parsed = std.json.parseFromSlice(Info, app.gpa, answer.text, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        state.has_lines = parsed.value.hasLines;
+        state.has_variables = parsed.value.hasVariables;
+    }
+    if (!state.answered or !app.inputs.listed or !app.can.listed) return;
+    state.enabled = false;
+    const facts: availability.Facts = .{
+        .has_lines = state.has_lines,
+        .has_variables = state.has_variables,
+        .signal_count = app.snapshot.signal_count,
+        .input_count = @intCast(app.inputs.inputs.items.len),
+        .component_count = @intCast(app.inputs.components.items.len),
+        .can_bus_count = if (app.can.catalog) |catalog| @intCast(catalog.buses.len) else 0,
+    };
+    for (view_groups) |group| {
+        for (group.panels) |panel| {
+            const reason = availability.reason(facts, @tagName(panel)) orelse continue;
+            if (!app.isShown(panel)) continue;
+            app.hidePanel(panel);
+            var buffer: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&buffer, "{s} panel hidden: {s} (View menu restores it)", .{ panel.title(), reason }) catch continue;
+            app.session.logLines(.console, line);
+        }
+    }
 }
 
 /// Variables and plots asked for on the command line, once the run lists its sources.
@@ -912,6 +977,10 @@ pub fn main(init: std.process.Init) !void {
     defer app.watches.deinit();
     defer app.source.deinit();
     // Development aids (measurement, screenshots) neither read nor write the user's layout, unless asked to.
+    // A project (image or attach) opened without a layout file starts from the default tree minus the panels
+    // without data; only the bare UI and `--layout` involve a layout file.
+    app.prune.enabled = (options.image != null or options.attach != null) and options.layout == null and
+        options.synthetic == null and options.screenshot == null;
     var persistence = Persistence.resolve(gpa, init.io, init.environ_map, options);
     defer if (persistence) |*found| found.deinit(gpa);
     if (persistence) |*found| loadLayout(&app, init.io, found);
@@ -1023,14 +1092,15 @@ const Persistence = struct {
     image_hash: ?[layout_file.hash_len]u8,
 
     fn resolve(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, options: Options) ?Persistence {
-        if (options.layout == null and (options.synthetic != null or options.screenshot != null)) return null;
+        const project = options.image != null or options.attach != null;
+        if (options.layout == null and (project or options.synthetic != null or options.screenshot != null)) return null;
         const path = if (options.layout) |explicit|
             gpa.dupe(u8, explicit) catch return null
         else path: {
             const directory = (layout_file.directory(gpa, environ.get("XDG_CONFIG_HOME"), environ.get("HOME")) catch return null) orelse return null;
             defer gpa.free(directory);
             var buffer: [128]u8 = undefined;
-            const name = layout_file.fileName(&buffer, options.image);
+            const name = layout_file.fileName(&buffer, null);
             break :path std.fs.path.join(gpa, &.{ directory, name }) catch return null;
         };
         var hash: ?[layout_file.hash_len]u8 = null;

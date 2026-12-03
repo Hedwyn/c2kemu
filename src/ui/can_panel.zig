@@ -45,6 +45,8 @@ pub const Panel = struct {
     frames_tag: u32 = 0,
     next_tag: u32 = 1,
     asked: bool = false,
+    /// The emulator answered the list of buses of the current run (with buses, none, or a refusal).
+    listed: bool = false,
     waiting: bool = false,
     run_seen: u64 = std.math.maxInt(u64),
     /// First frame number not received yet.
@@ -92,6 +94,7 @@ pub const Panel = struct {
         if (self.catalog) |*catalog| catalog.deinit();
         self.catalog = null;
         self.asked = false;
+        self.listed = false;
         self.waiting = false;
         self.next_seq = 0;
         self.lost = 0;
@@ -118,6 +121,7 @@ pub const Panel = struct {
         }
         for (self.answers.items) |reply| {
             if (reply.tag == self.frames_tag) self.waiting = false;
+            if (reply.tag == self.list_tag) self.listed = true;
             if (!reply.ok) {
                 // The emulator lists no CAN bus when the board file has none: not an error to show.
                 if (reply.tag != self.list_tag) self.setMessage(reply.text);

@@ -25,6 +25,8 @@ pub const Panel = struct {
     list_tag: u32 = 0,
     next_tag: u32 = 1,
     asked: bool = false,
+    /// The emulator answered the list of the current run (with inputs, none, or a refusal).
+    listed: bool = false,
     run_seen: u64 = std.math.maxInt(u64),
     message: [96]u8 = undefined,
     message_len: u8 = 0,
@@ -69,9 +71,11 @@ pub const Panel = struct {
             model.freeInputs(self.gpa, &self.inputs);
             model.freeComponents(self.gpa, &self.components);
             self.asked = false;
+            self.listed = false;
             self.message_len = 0;
         }
         for (self.answers.items) |reply| {
+            if (reply.tag == self.list_tag) self.listed = true;
             if (!reply.ok) {
                 self.setMessage(reply.text);
                 continue;
