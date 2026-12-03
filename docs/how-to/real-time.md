@@ -55,6 +55,11 @@ zig-out/bin/c2kemu fw.out --can MCANA:vcan0 --real_time_resolution 20us
 
 A smaller resolution shortens the added delay and barely changes the load.
 
+A frame sent to the host more than `--can_late_tolerance` (default `1ms`) past
+its due time is reported late. Warnings read `late since the last warning: N tx
+(sent to the host), M rx (delivered to the target)`, at most one per second.
+Raise the tolerance on a host whose scheduling jitter triggers them.
+
 ## `lazy`
 
 The emulator runs ahead of the wall clock and only stops when a frame it

@@ -54,9 +54,9 @@ const Frame = can.Frame;
 pub const ring_capacity = 4096;
 const lag_ring_capacity = 256;
 
-/// Sending later than this past the due time (or the push) counts as late TX:
-/// below, the I/O thread is only reading the clock.
-const late_tolerance_ns = 1000;
+/// Default `Timing.late_tx_tolerance_ns`. Host scheduling jitter on the I/O
+/// thread is a few hundred microseconds: a tighter bound flags most frames.
+pub const default_late_tx_tolerance_ns = 1_000_000;
 
 /// Frame read from the host interface.
 pub const Received = struct {
@@ -118,6 +118,9 @@ pub const Timing = struct {
     /// mode, one slice: emulated time runs up to one slice behind the map, so
     /// the end of frame itself is always past on the wall clock.
     tx_delay_ps: u64 = 0,
+    /// A frame sent to the host later than this past its due time (or its
+    /// push) counts as late.
+    late_tx_tolerance_ns: i64 = default_late_tx_tolerance_ns,
     /// Told about host frames delivered (`accurate`) or sent past their due
     /// time. Called on the I/O thread only: lags found by the emulation thread
     /// reach it through a ring.
@@ -295,7 +298,8 @@ pub const HostBridge = struct {
         if (self.link.io_error.load(.monotonic) != 0) return;
         if (outgoing.due) |due| {
             const lateness_ns = due.durationTo(if (outgoing.pushed.nanoseconds > due.nanoseconds) outgoing.pushed else now).nanoseconds;
-            if (lateness_ns > late_tolerance_ns) {
+            const tolerance_ns = if (self.timing) |timing| timing.late_tx_tolerance_ns else default_late_tx_tolerance_ns;
+            if (lateness_ns > tolerance_ns) {
                 const lateness_ps: u64 = @intCast(lateness_ns * 1000);
                 self.stats.late_tx += 1;
                 self.stats.max_late_tx_ps = @max(self.stats.max_late_tx_ps, lateness_ps);

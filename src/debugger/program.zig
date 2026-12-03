@@ -276,6 +276,18 @@ pub const Program = struct {
         return found;
     }
 
+    /// True when an image carries line information.
+    pub fn hasLines(self: Program) bool {
+        for (self.images) |image| if (image.lines.rows.len != 0) return true;
+        return false;
+    }
+
+    /// True when an image carries readable variable information.
+    pub fn hasVariables(self: Program) bool {
+        for (self.images) |image| if (image.variables != null) return true;
+        return false;
+    }
+
     // Source lines.
 
     /// Source position of the instruction at `addr`.
@@ -539,4 +551,15 @@ test "an empty program resolves numbers only" {
     const program: Program = .{};
     try testing.expectEqual(0x8000, program.resolve("0x8000").?.addr);
     try testing.expectEqual(null, program.resolve("main"));
+    try testing.expect(!program.hasLines());
+    try testing.expect(!program.hasVariables());
+}
+
+test "an image with debug information reports lines and variables" {
+    var image = try Elf.parse(testing.allocator, @embedFile("led_blink_elf"));
+    defer image.deinit(testing.allocator);
+    var program = try Program.init(testing.allocator, &.{&image});
+    defer program.deinit(testing.allocator);
+    try testing.expect(program.hasLines());
+    try testing.expect(program.hasVariables());
 }

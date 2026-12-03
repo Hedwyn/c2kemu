@@ -398,6 +398,7 @@ pub const Server = struct {
             .disassemble => self.disassemble(request),
             .breakpointLocations => self.breakpointLocations(request),
             .@"c2k/locate" => self.locateSymbol(request),
+            .@"c2k/info" => self.imageInfo(request),
             .@"c2k/controlFlowHistory" => self.controlFlowHistory(request),
             .@"c2k/peripherals" => self.peripheralList(request),
             .@"c2k/peripheralRegisters" => self.peripheralRegisters(request),
@@ -451,6 +452,7 @@ pub const Server = struct {
         disassemble,
         breakpointLocations,
         @"c2k/locate",
+        @"c2k/info",
         @"c2k/peripherals",
         @"c2k/peripheralRegisters",
         /// Custom request: the control-flow history (`--history`).
@@ -1424,6 +1426,14 @@ pub const Server = struct {
             if (line >= arguments.line and line <= last) list.append(arena, .{ .line = line }) catch return self.fail(request, "out of memory");
         }
         self.respond(request, .{ .breakpoints = list.items });
+    }
+
+    /// Custom request `c2k/info`: what the image holds, `{hasLines, hasVariables}`. An image without debug
+    /// information (a hex file) answers with both false.
+    fn imageInfo(self: *Server, request: Request) void {
+        const target = self.acquire(request) orelse return;
+        defer self.release();
+        self.respond(request, .{ .hasLines = target.program.hasLines(), .hasVariables = target.program.hasVariables() });
     }
 
     /// Custom request `c2k/locate` (`name` of a function, or `address` as hex text): the source position,

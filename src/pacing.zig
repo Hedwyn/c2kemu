@@ -256,13 +256,13 @@ pub const LagLog = struct {
     }
 
     fn writeSummary(self: *LagLog) Io.Writer.Error!void {
-        try self.out.print("warning: {s}: {d} frames sent to the host, {d} host frames delivered past their due time since the last warning (max ", .{
+        try self.out.print("warning: {s}: late since the last warning: {d} tx (sent to the host), {d} rx (delivered to the target), max ", .{
             self.name,
             self.pending.get(.tx),
             self.pending.get(.rx),
         });
         try timebase.formatSeconds(self.pending_max_ps, self.out);
-        try self.out.writeAll(")\n");
+        try self.out.writeAll("\n");
     }
 };
 
@@ -449,13 +449,13 @@ test "lag log: first late frame at once, then one summary per second while frame
     // Still late a second after the first warning: summary.
     log.record(.{ .direction = .tx, .lateness_ps = 1_000_000_000, .now_ps = 7_000_000_000 }, .fromNanoseconds(1200 * ms));
     try std.testing.expectEqualStrings(
-        "warning: can MCANA: 1 frames sent to the host, 1 host frames delivered past their due time since the last warning (max 0.003000000000 s)\n",
+        "warning: can MCANA: late since the last warning: 1 tx (sent to the host), 1 rx (delivered to the target), max 0.003000000000 s\n",
         out.buffered(),
     );
     out.end = 0;
     log.finish();
     try std.testing.expectEqualStrings(
-        "warning: can MCANA: 1 frames sent to the host, 0 host frames delivered past their due time since the last warning (max 0.001000000000 s)\n",
+        "warning: can MCANA: late since the last warning: 1 tx (sent to the host), 0 rx (delivered to the target), max 0.001000000000 s\n",
         out.buffered(),
     );
     out.end = 0;

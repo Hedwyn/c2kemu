@@ -44,6 +44,12 @@ than real time), `lagPs` (paced runs: how far behind the wall clock),
 (`running`, `stopped`, `exited`, `ended`). Figures are refreshed once per run
 slice.
 
+## Image
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/info` | | `hasLines`: the image has line information (source files to show), `hasVariables`: it has variable information. Both false for an image without debug information (a hex file) |
+
 ## Inputs
 
 Pins the board file hands to the front end (`[ui]`, see [Board file](board-file.md#ui-and-component)):

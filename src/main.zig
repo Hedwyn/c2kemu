@@ -78,6 +78,7 @@ const Options = struct {
     list_plugins: bool = false,
     can: ?[]const u8 = null,
     can_bit_rate: u32 = 500_000,
+    can_late_tolerance: ?[]const u8 = null,
     load: ?[]const u8 = null,
     flash_image: ?[]const u8 = null,
     real_time_mode: ?emu.pacing.Mode = null,
@@ -117,6 +118,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
     .{ .name = "can", .help = "Bridges CAN modules (MCAN, DCAN) to host SocketCAN interfaces, <module>:<interface>, comma-separated (e.g. MCANA:vcan0, CANA:vcan0); the run is paced to real time unless --real_time_mode fast" },
     .{ .name = "can_bit_rate", .help = "Windows (PCAN): bit rate of the host CAN channels opened by --can, in bit/s (default: 500000); ignored on Linux, where the interface sets it" },
+    .{ .name = "can_late_tolerance", .help = "Lazy and accurate modes: how long past its due time a frame sent to the host may leave before it is reported late, e.g. 1ms (default: 1ms)" },
     .{ .name = "real_time_mode", .help = "How emulated time follows the wall clock: fast (no pacing), lazy (frozen only until frames sent to the host are due), accurate (within one slice of the wall clock), lockstep (an external master grants emulated time, set by --lockstep) (default: accurate with --can, lockstep with --lockstep, fast otherwise)" },
     .{ .name = "real_time_resolution", .help = "Lazy and accurate modes: emulated time between host interface polls (and pacing points, accurate), e.g. 100us (default: 100us)" },
     .{ .name = "real_time_cpu", .help = "Lazy and accurate modes: CPU the emulation thread is pinned to, the host I/O thread running on the other cores, or none (default: the CPU it starts on)" },
@@ -260,6 +262,11 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (paced_slice_ps == 0) {
         return failure.fail("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)", .{options.real_time_resolution.?});
     }
+    const late_tx_tolerance_ns: i64 = if (options.can_late_tolerance) |text| blk: {
+        const ps = emu.timebase.parseDuration(text) catch
+            return failure.fail("invalid --can_late_tolerance {s}: expected a number with a unit, s, ms, us or ns (e.g. 1ms)", .{text});
+        break :blk @intCast(ps / 1000);
+    } else emu.vbus.can_bridge.default_late_tx_tolerance_ns;
     if (session.observable) {
         if (options.stop_on_null_exec or options.watch_write != null) return failure.fail("--stop_on_null_exec and --watch_write are not available with --observable (attach a debugger and set a data watchpoint instead)", .{});
     } else if (session.dap != null) {
@@ -750,6 +757,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             .pacer = &pacer,
             .mode = real_time_mode,
             .tx_delay_ps = if (real_time_mode == .accurate) paced_slice_ps else 0,
+            .late_tx_tolerance_ns = late_tx_tolerance_ns,
             .on_lag = bridge.lag_log.handler(),
         };
     };
