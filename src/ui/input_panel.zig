@@ -129,9 +129,9 @@ pub const Panel = struct {
         }
         switch (input.kind) {
             .gpio => {
-                var high = input.value != 0;
-                if (!zgui.checkbox(id, .{ .v = &high })) return false;
-                input.value = if (high) 1 else 0;
+                const high = input.value != 0;
+                if (!drawToggle(id, high)) return false;
+                input.value = if (high) 0 else 1;
                 return true;
             },
             .analog => {
@@ -146,3 +146,26 @@ pub const Panel = struct {
         }
     }
 };
+
+/// Pill switch with a HIGH/LOW label; true when clicked (caller flips the value).
+fn drawToggle(id: [:0]const u8, high: bool) bool {
+    const height = zgui.getFrameHeight();
+    const width = height * 1.8;
+    const origin = zgui.getCursorScreenPos();
+    const clicked = zgui.invisibleButton(id, .{ .w = width, .h = height });
+    const hovered = zgui.isItemHovered(.{});
+    const radius = height / 2;
+    const track = if (high)
+        (if (hovered) palette.accent_hover else palette.accent)
+    else
+        (if (hovered) palette.raised_hover else palette.raised);
+    const list = zgui.getWindowDrawList();
+    list.addRectFilled(.{ .pmin = origin, .pmax = .{ origin[0] + width, origin[1] + height }, .col = zgui.colorConvertFloat4ToU32(track), .rounding = radius });
+    if (!high) list.addRect(.{ .pmin = origin, .pmax = .{ origin[0] + width, origin[1] + height }, .col = zgui.colorConvertFloat4ToU32(palette.border), .rounding = radius });
+    const knob_x = if (high) origin[0] + width - radius else origin[0] + radius;
+    const knob = if (high) palette.accent_ink else palette.text_dim;
+    list.addCircleFilled(.{ .p = .{ knob_x, origin[1] + radius }, .r = radius - 3, .col = zgui.colorConvertFloat4ToU32(knob) });
+    zgui.sameLine(.{});
+    zgui.textColored(if (high) palette.accent else palette.text_dim, "{s}", .{if (high) "HIGH" else "LOW"});
+    return clicked;
+}
