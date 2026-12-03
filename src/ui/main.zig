@@ -11,6 +11,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
+const emu = @import("c2kemu");
 const rl = @import("raylib");
 const zgui = @import("zgui");
 const layout = @import("layout.zig");
@@ -178,6 +179,13 @@ const App = struct {
     speed_index: usize = 0,
     open_requested: bool = false,
     attach_requested: bool = false,
+    io: std.Io,
+    /// Run registry directory (`c2kemu --observable`), null when unknown.
+    registry_dir: ?[]u8 = null,
+    /// Holds `runs`.
+    registry_arena: std.heap.ArenaAllocator,
+    /// Observable runs, as last listed.
+    runs: []const emu.run_registry.Entry = &.{},
     /// Development aid: tab to bring forward in its group during the first frames.
     startup_panel: ?Panel = null,
     frame_count: u32 = 0,
@@ -283,6 +291,28 @@ const App = struct {
         self.session.start(.{ .attach = port }) catch return;
         self.speed_index = 0;
     }
+
+    /// Lists the observable runs again.
+    fn refreshRuns(self: *App) void {
+        _ = self.registry_arena.reset(.retain_capacity);
+        self.runs = &.{};
+        const directory = self.registry_dir orelse return;
+        self.runs = emu.run_registry.list(self.registry_arena.allocator(), self.io, directory) catch &.{};
+    }
+
+    /// Attaches to the observable run `key` names (process id, name, or
+    /// debug port), or to the debug port `key` when it is a number. False
+    /// when it names nothing.
+    fn attachTo(self: *App, key: []const u8) bool {
+        self.refreshRuns();
+        if (emu.run_registry.find(self.runs, key)) |entry| {
+            self.attach(entry.dapPort);
+            return true;
+        }
+        const port = std.fmt.parseInt(u16, key, 10) catch return false;
+        self.attach(port);
+        return true;
+    }
 };
 
 const pinned_flags: zgui.WindowFlags = .{
@@ -295,8 +325,9 @@ const pinned_flags: zgui.WindowFlags = .{
     .no_docking = true,
 };
 
-fn runStateText(state: session_mod.RunState) []const u8 {
-    return switch (state) {
+fn runStateText(snapshot: *const session_mod.Snapshot) []const u8 {
+    if (snapshot.state == .ended and snapshot.detached) return "detached";
+    return switch (snapshot.state) {
         .idle => "no run",
         .connecting => "connecting",
         .held => "stopped",
@@ -347,7 +378,8 @@ fn drawTopBar(app: *App, width: f32) void {
         zgui.endDisabled();
         zgui.sameLine(.{});
         zgui.beginDisabled(.{ .disabled = !linked });
-        if (zgui.button("Stop", .{})) app.session.command(.stop);
+        // Stopping an attached run only detaches from it.
+        if (zgui.button(if (app.session.origin_spawn) "Stop" else "Detach", .{})) app.session.command(.stop);
         zgui.endDisabled();
         zgui.sameLine(.{ .spacing = 24 });
 
@@ -398,7 +430,7 @@ fn drawStatusBar(app: *App, width: f32, y: f32) void {
         var buffer: [256]u8 = undefined;
         const emulated_ms = @as(f64, @floatFromInt(figures.emulated_ps)) / 1e9;
         const line = std.fmt.bufPrint(&buffer, "{s}   |   t = {d:.3} ms   |   {d} cycles   |   SYSCLK {d:.1} MHz   |   wall/emulated {d:.2}   |   lag {d:.3} ms   |   dropped {d}", .{
-            runStateText(snap.state),
+            runStateText(snap),
             emulated_ms,
             figures.cycles,
             @as(f64, @floatFromInt(figures.sysclk_hz)) / 1e6,
@@ -417,6 +449,7 @@ fn drawPopups(app: *App) void {
         app.open_requested = false;
     }
     if (app.attach_requested) {
+        app.refreshRuns();
         zgui.openPopup("Attach to a run", .{});
         app.attach_requested = false;
     }
@@ -446,6 +479,28 @@ fn drawPopups(app: *App) void {
         zgui.endPopup();
     }
     if (zgui.beginPopupModal("Attach to a run", .{ .flags = .{ .always_auto_resize = true } })) {
+        zgui.textUnformatted("Observable runs (c2kemu --observable)");
+        if (app.runs.len == 0) zgui.textUnformatted("    none running");
+        const now_s = std.Io.Clock.real.now(app.io).toSeconds();
+        for (app.runs, 0..) |entry, index| {
+            var label: [2 * path_len + 128]u8 = undefined;
+            var age: [32]u8 = undefined;
+            const text = std.fmt.bufPrintSentinel(&label, "{s}    {s}{s}{s}    pid {d}, started {s} ago###run{d}", .{
+                entry.name,
+                entry.image,
+                if (entry.board.len != 0) "  +  " else "",
+                entry.board,
+                entry.pid,
+                formatAge(&age, now_s - entry.startTime),
+                index,
+            }, 0) catch continue;
+            if (zgui.selectable(text, .{})) {
+                app.attach(entry.dapPort);
+                zgui.closeCurrentPopup();
+            }
+        }
+        if (zgui.button("Refresh", .{})) app.refreshRuns();
+        zgui.separator();
         zgui.textUnformatted("Debug port of a running emulator (c2kemu --dap <port>)");
         _ = zgui.inputText("Port", .{ .buf = app.port_text[0..], .flags = .{ .chars_decimal = true } });
         zgui.separator();
@@ -459,6 +514,17 @@ fn drawPopups(app: *App) void {
         if (zgui.button("Cancel", .{})) zgui.closeCurrentPopup();
         zgui.endPopup();
     }
+}
+
+/// `12s`, `3m 05s`, `2h 10m`.
+fn formatAge(buffer: []u8, seconds: i64) []const u8 {
+    const s: u64 = @intCast(@max(seconds, 0));
+    return (if (s < 60)
+        std.fmt.bufPrint(buffer, "{d}s", .{s})
+    else if (s < 3600)
+        std.fmt.bufPrint(buffer, "{d}m {d:0>2}s", .{ s / 60, s % 60 })
+    else
+        std.fmt.bufPrint(buffer, "{d}h {d:0>2}m", .{ s / 3600, s / 60 % 60 })) catch "";
 }
 
 fn drawPanel(app: *App, panel: Panel) void {
@@ -683,7 +749,9 @@ fn reportSynthetic(app: *App, frame_times: []const u64, build_times: []const u64
 const Options = struct {
     image: ?[]const u8 = null,
     board: ?[]const u8 = null,
-    attach_port: ?u16 = null,
+    /// `--attach [key]`: an observable run's process id, name or debug port
+    /// (any debug port); empty: choose from the list of observable runs.
+    attach: ?[]const u8 = null,
     /// Runs as soon as the emulator is at its entry point.
     run: bool = false,
     /// Development aid: save a screenshot after a few frames and exit.
@@ -726,9 +794,12 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         if (std.mem.eql(u8, arg, "--board") and i + 1 < args.len) {
             i += 1;
             options.board = args[i];
-        } else if (std.mem.eql(u8, arg, "--attach") and i + 1 < args.len) {
-            i += 1;
-            options.attach_port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--attach")) {
+            options.attach = "";
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+                i += 1;
+                options.attach = args[i];
+            }
         } else if (std.mem.eql(u8, arg, "--run")) {
             options.run = true;
         } else if (std.mem.eql(u8, arg, "--plot") and i + 1 < args.len and options.plot_count < max_plot_options) {
@@ -774,7 +845,7 @@ fn parseOptions(args: []const [:0]const u8) !Options {
         } else if (options.image == null and !std.mem.startsWith(u8, arg, "--")) {
             options.image = arg;
         } else {
-            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach port] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--peripheral instance] [--layout file] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
+            std.debug.print("usage: c2kemu-ui [image [--board file] [--run]] [--attach [pid|name|port]] [--var expr]... [--watch text]... [--plot label]... [--break file:line]... [--source-mode source|disassembly|mixed] [--select panel] [--peripheral instance] [--layout file] [--synthetic samples [--plot-width px] [--range-ms from to]]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -821,7 +892,12 @@ pub fn main(init: std.process.Init) !void {
         .can = try .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, panelIds()),
+        .io = init.io,
+        .registry_arena = .init(gpa),
+        .registry_dir = emu.run_registry.directory(gpa, init.environ_map) catch null,
     };
+    defer app.registry_arena.deinit();
+    defer if (app.registry_dir) |directory| gpa.free(directory);
     defer app.tree.deinit(gpa);
     defer app.plots.deinit();
     defer app.browser.deinit();
@@ -842,8 +918,14 @@ pub fn main(init: std.process.Init) !void {
     for (options.watches[0..options.watch_count]) |text| _ = app.watches.user().add(text);
     defer app.session.deinit();
 
-    if (options.attach_port) |port| {
-        app.attach(port);
+    if (options.attach) |key| {
+        // Without a key, or one naming nothing: the list of observable runs.
+        if (key.len == 0) {
+            app.attach_requested = true;
+        } else if (!app.attachTo(key)) {
+            std.debug.print("--attach {s}: no observable run with this process id, name or port\n", .{key});
+            app.attach_requested = true;
+        }
     } else if (options.image) |image| {
         var entry: RunConfiguration = .{};
         @memcpy(entry.image[0..@min(image.len, path_len)], image[0..@min(image.len, path_len)]);
@@ -922,7 +1004,7 @@ pub fn main(init: std.process.Init) !void {
         if (options.screenshot) |path| {
             // Once the run is linked and the picture stopped changing.
             const linked = app.snapshot.state != .idle and app.snapshot.state != .connecting;
-            if (frames >= 30 and (settle == 0 or frames >= 240 and app.snapshot.state == .running) and (linked or options.image == null and options.attach_port == null)) {
+            if (frames >= 30 and (settle == 0 or frames >= 240 and app.snapshot.state == .running) and (linked or options.image == null and options.attach == null)) {
                 rl.takeScreenshot(path);
                 rl.endDrawing();
                 break;

@@ -19,6 +19,7 @@ pub const sources = @import("sources.zig");
 pub const variables = @import("variables.zig");
 
 pub const Server = server.Server;
+pub const Clients = server.Clients;
 
 test {
     std.testing.refAllDecls(@This());

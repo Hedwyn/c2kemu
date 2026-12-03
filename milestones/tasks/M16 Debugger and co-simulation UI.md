@@ -39,6 +39,7 @@ Sub-milestones:
 * [[M16.9 Co-simulation panels]]: input controls, board widgets.
 * [[M16.11 CAN log and command panel]]: CAN log and CAN commands.
 * [[M16.10 Peripheral register bitfields]]: bitfield names and values of the peripheral registers, in the emulator.
+* [[M16.13 Observable headless runs]]: attach the UI to a run started headless, detach, attach again.
 
 Order: M16.1 then M16.3; M16.2, M16.4 and M16.5 after M16.3, in any order; M16.6 and M16.7 need M16.5's watch
 widgets; M16.8 and M16.9 last.

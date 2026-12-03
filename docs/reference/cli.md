@@ -3,6 +3,8 @@
 ```
 c2kemu <program> [options]
 c2kemu --dap <stdio|port> [<program>] [options]
+c2kemu <program> --observable [--name <name>] [--dap <port>] [options]
+c2kemu <program> --ui [--name <name>] [--dap <port>] [options]
 ```
 
 `<program>`: C28x executable (`.out`, ELF or COFF) or Intel hex image
@@ -20,8 +22,8 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | `--max_cycles` | integer | none | stops after this many CPU cycles; `0` for no limit |
 | `--max_time` | duration | none | stops after this much emulated time |
 | `--stop_at` | symbol | none | stops when execution reaches the symbol |
-| `--stop_on_null_exec` | flag | off | stops before the CPU executes a zero word (call through a null pointer, return to address 0) and reports the jump that got there; keeps 64 control transfers unless `--history` asks for more. Not combined with `--dap` |
-| `--watch_write` | `<address \| symbol>[+<words>]`, comma-separated | none | stops after an instruction writes one of the words and names the writer. Not combined with `--dap` |
+| `--stop_on_null_exec` | flag | off | stops before the CPU executes a zero word (call through a null pointer, return to address 0) and reports the jump that got there; keeps 64 control transfers unless `--history` asks for more. Not combined with `--dap` nor `--observable` |
+| `--watch_write` | `<address \| symbol>[+<words>]`, comma-separated | none | stops after an instruction writes one of the words and names the writer. Not combined with `--dap` nor `--observable` |
 | `--history` | integer | 0 (off) | keeps the last N taken branches, calls, returns and interrupt entries (rounded up to a power of two); printed at the end of the run and in fault reports, served to debuggers by `c2k/controlFlowHistory` |
 
 ## Images and boot
@@ -49,13 +51,16 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | `--real_time_resolution` | duration | `100us` | `lazy`, `accurate`: emulated time between host interface polls (and pacing points in `accurate`) |
 | `--real_time_cpu` | CPU number, `none` | CPU the emulator starts on | `lazy`, `accurate`: CPU the emulation thread is pinned to |
 | `--lockstep` | TCP port, `unix:<path>` | none | `lockstep` mode: waits for a master that owns emulated time, on `127.0.0.1:<port>` (`0`: a free port, printed at startup) or on a Unix socket. See [Lockstep session](lockstep.md). Not combined with `--can`, `--real_time_resolution`, `--real_time_cpu` |
-| `--lockstep_timeout` | duration | `10s`, none with `--dap` | `lockstep` mode: longest wait for the next grant before the run stops (`grant_timeout`); `0s` for none |
+| `--lockstep_timeout` | duration | `10s`, none with `--dap` (but `10s` with `--observable`) | `lockstep` mode: longest wait for the next grant before the run stops (`grant_timeout`); `0s` for none |
 
 ## Debugger
 
 | Option | Value | Default | Description |
 |---|---|---|---|
-| `--dap` | `stdio`, TCP port | none | serves a debugger over the Debug Adapter Protocol, on stdin / stdout or on `127.0.0.1:<port>` (one client). The run waits at its entry point until the debugger is configured (`configurationDone`); its text output goes to the debugger. Not combined with `--stop_at` nor `--vcd_mark` |
+| `--dap` | `stdio`, TCP port | none | serves a debugger over the Debug Adapter Protocol, on stdin / stdout or on `127.0.0.1:<port>` (one client at a time). The run waits at its entry point until the debugger is configured (`configurationDone`); its text output goes to the debugger. Not combined with `--stop_at` nor `--vcd_mark` |
+| `--observable` | flag | off | the run starts at once, as without a debugger, and debuggers and the UI attach to it and detach from it while it goes on, one at a time, on `127.0.0.1:<port>` of `--dap` (a free port without it). `--name` tells the run apart in `c2kemu-ui --attach`. Text output stays on the terminal and also goes to an attached debugger. Not combined with `--stop_on_null_exec` nor `--watch_write` |
+| `--ui` | flag | off | `--observable`, and the run opens `c2kemu-ui` (next to `c2kemu`) attached to itself once it is listed. The UI is a process of its own: closing it detaches, the run goes on; the run ending leaves it open, showing the run ended; Ctrl-C in the terminal stops the run only. A `c2kemu-ui` missing or failing to start is reported, and the run goes on, observable |
+| `--name` | text | the program's file name | with `--observable`, `--ui` or `C2KEMU_OBSERVABLE`: name the run is listed under in `c2kemu-ui --attach` |
 
 Without a program on the command line, the debugger starts the run with a
 `launch` request whose arguments are the options above under the same names
@@ -65,6 +70,41 @@ and `stop_on_entry`. With a program, the run is configured by the command line
 and the debugger sends `attach` instead. Both requests take `sourceMap`, an
 object of path prefixes, as built to as seen by the editor
 (`{"/build/src": "/home/me/project/src"}`), for programs built elsewhere.
+
+Detaching: on a TCP port, a debugger that attached to the run of the command
+line may leave without ending it: `disconnect` with `terminateDebuggee` false
+(the default after `attach`), or, on an observable run, its connection closing
+(elsewhere a closed connection ends the run, as when an editor or the UI that
+started it goes away). Its breakpoints, data
+breakpoints, exception filters, variable watches, stream subscriptions and
+speed are cleared, a CPU it stopped resumes, and the next debugger attaches to
+the run where it is. `terminate`, or `disconnect` with `terminateDebuggee`,
+ends the run. A debugger connecting while another one is attached has its
+connection closed. A launched run, or one on stdio, ends with its debugger.
+
+Observable runs (`--observable`):
+
+* `C2KEMU_OBSERVABLE=1` in the environment makes a plain run (a program, no
+  `--dap`) observable, as `--observable`: set it in a development shell and
+  leave it out in CI, and the command of a test procedure stays the same.
+  Empty or `0`: no effect. With `--stop_on_null_exec` or `--watch_write` the
+  run stays plain, with a note.
+
+* No hold at the entry point: `attach` joins the run where it is, and
+  `configurationDone` only completes the handshake. Without a debugger,
+  nothing is traced for the stream and no breakpoint is set.
+* As without a debugger, an `ESTOP0` / `ESTOP1` ends the run, a debugger
+  attached or not; `--stop_at` and `--vcd_mark` work.
+* Run registry: the run is listed, for `c2kemu-ui --attach`, in a file named
+  after its process id in `$XDG_RUNTIME_DIR/c2kemu/` (`/tmp/c2kemu-<uid>/`
+  without it; `%LOCALAPPDATA%\c2kemu\run\` on Windows), with its debug port,
+  program, board file, name and start time. The file is removed when the run
+  ends, Ctrl-C and `SIGTERM` included; one left by a killed run is deleted by
+  the next listing.
+* Attaching and detaching do not change what the run computes: a lockstep
+  master or a scripted procedure sees the same run, as long as the debugger
+  does not stop the CPU (emulated time stops with it, and a lockstep master
+  waits meanwhile).
 
 Supported debugging:
 

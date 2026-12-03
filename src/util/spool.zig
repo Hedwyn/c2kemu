@@ -18,6 +18,7 @@ const std = @import("std");
 const Io = std.Io;
 const Ring = @import("ring.zig").Ring;
 const Waker = @import("waker.zig").Waker;
+const affinity = @import("../affinity.zig");
 
 pub const Spool = struct {
     /// Producer side.
@@ -91,6 +92,9 @@ pub const SpoolThread = struct {
     waker: Waker,
     stop_requested: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    /// CPUs the thread runs on (host I/O cores of a paced run), set before
+    /// `start`; null: wherever the scheduler puts it.
+    cpus: ?affinity.CpuSet = null,
 
     /// Longest sleep, in case a wake-up is missed.
     const idle_timeout_ns = 100 * std.time.ns_per_ms;
@@ -136,6 +140,7 @@ pub const SpoolThread = struct {
     }
 
     fn run(self: *SpoolThread) void {
+        if (self.cpus) |*cpus| affinity.pinCurrentThread(cpus) catch {};
         while (!self.stop_requested.load(.acquire)) {
             if (self.writeOut()) continue;
             self.sleep();

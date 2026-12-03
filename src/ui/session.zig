@@ -1,6 +1,8 @@
 //! Link between the UI and an emulator run. The UI either starts `c2kemu` with
-//! a debug port (`--dap`) or attaches to one already listening (a lockstep or
-//! paced run started elsewhere). Control goes over DAP; the sample stream of
+//! a debug port (`--dap`) or attaches to one already listening (an observable
+//! run, `c2kemu --observable`, found in the run registry, or any debug port).
+//! Stopping an attached run only detaches from it: the run goes on, and the UI
+//! may attach again. Control goes over DAP; the sample stream of
 //! the watch protocol is read on its own connection. Network I/O runs on
 //! background threads, so the render loop never blocks; the UI reads a
 //! `Snapshot` once per frame and is woken (`wake`) when something changed.
@@ -67,6 +69,8 @@ pub const Snapshot = struct {
     /// Text of the last failure or notice.
     message: [192]u8 = undefined,
     message_len: u8 = 0,
+    /// The UI detached from a run that goes on (*Stop* on an attached run).
+    detached: bool = false,
     /// Incremented at every change, for the UI to redraw.
     generation: u64 = 0,
 
@@ -176,6 +180,8 @@ pub const Session = struct {
     origin_board: []u8 = &.{},
     origin_port: u16 = 0,
     origin_spawn: bool = false,
+    /// *Stop* on an attached run: the link ends, the run does not.
+    detaching: std.atomic.Value(bool) = .init(false),
     /// Sources of the run and history of the subscribed ones, for the plots.
     data: watch_data.Data,
     /// A stop was reported and its time is not recorded yet (the next figures answer has it).
@@ -299,6 +305,7 @@ pub const Session = struct {
     pub fn start(self: *Session, origin: Origin) !void {
         self.close();
         self.shutting_down.store(false, .release);
+        self.detaching.store(false, .release);
         self.sequence = 1;
         self.freeOrigin();
         switch (origin) {
@@ -361,7 +368,9 @@ pub const Session = struct {
             .step_in => self.send("stepIn", thread),
             .step_out => self.send("stepOut", thread),
             .step_instruction => self.send("stepIn", .{ .threadId = 1, .granularity = "instruction" }),
+            // A run the UI started ends; one it attached to goes on without it.
             .stop => {
+                if (!self.spawned) self.detaching.store(true, .release);
                 self.send("disconnect", .{ .terminateDebuggee = self.spawned });
             },
         }
@@ -438,9 +447,21 @@ pub const Session = struct {
 
     fn run(self: *Session) void {
         self.runLink() catch |err| {
-            if (!self.shutting_down.load(.acquire)) self.fail("connection lost: {t}", .{err});
+            if (self.detaching.load(.acquire) or err == error.Refused) {
+                // The emulator closes the link once it answered `disconnect`;
+                // a refusal is already reported.
+            } else if (!self.shutting_down.load(.acquire)) self.fail("connection lost: {t}", .{err});
         };
-        if (self.snapshot().state != .failed) self.setState(.ended);
+        if (self.snapshot().state == .failed) return;
+        if (self.detaching.load(.acquire)) {
+            self.mutex.lockUncancelable(self.io);
+            self.snapshot_state.detached = true;
+            const note = "detached: the run goes on (Attach... to follow it again)";
+            @memcpy(self.snapshot_state.message[0..note.len], note);
+            self.snapshot_state.message_len = note.len;
+            self.mutex.unlock(self.io);
+        }
+        self.setState(.ended);
     }
 
     fn runLink(self: *Session) !void {
@@ -474,7 +495,14 @@ pub const Session = struct {
             if (ticker) |thread| thread.join();
         }
 
-        _ = try self.expectResponse(&connection, self.request("initialize", .{ .adapterID = "c2kemu" }));
+        _ = self.expectResponse(&connection, self.request("initialize", .{ .adapterID = "c2kemu" })) catch |err| switch (err) {
+            // An emulator serves one client at a time and closes the others.
+            error.EndOfStream, error.ReadFailed => {
+                self.fail("the run refused the connection: another client is attached to it", .{});
+                return error.Refused;
+            },
+            else => return err,
+        };
         _ = try self.expectResponse(&connection, self.request("attach", .{ .stop_on_entry = self.origin_spawn }));
         const opened = try self.expectResponse(&connection, self.request("c2k/watch/open", .{ .endpoint = "tcp:0" }));
         defer self.gpa.free(opened);

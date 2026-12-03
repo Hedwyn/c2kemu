@@ -3,7 +3,8 @@
 Live view of a run for front ends (plots, watch panels): a debugger session
 (`--dap`) chooses which traced signals to follow and the run speed; a binary
 stream on a local socket carries the samples. The stream is available in every
-run started with `--dap`: standalone, paced to real time, lockstep slave.
+run started with `--dap` or `--observable`: standalone, paced to real time,
+lockstep slave.
 
 Nothing is traced for the stream until a client subscribes, and the run is never
 held back by a slow client.
@@ -107,8 +108,10 @@ Every reading is a sample, changed or not:
 
 ## Stream
 
-`open` listens; one client connects at a time (another may connect after the
-first left). Integers are little-endian. A frame is `length: u32` (bytes that
+`open` listens; one client is served at a time: a new connection replaces the
+previous one (a UI attaching again after another left), and gets the batches cut
+from then on. `open` again, from a later debug session of the same run, returns
+the same endpoint. Integers are little-endian. A frame is `length: u32` (bytes that
 follow), `type: u8`, payload; frames of an unknown type are skipped.
 
 | Type | Payload |
@@ -137,7 +140,11 @@ Measured on `control_loop` (120 ms of emulated time, six signals: three
 GPIO, `epwm1.A`, `epwm1.SOCA`, `cmpss1.CTRIPH`; 33,070 changes, 275,000 per
 emulated second), as host user cycles of the whole emulator with and without a
 subscription: about 150 host cycles per sample, 1.6 % of the run, covering bus
-publication, encoding and sending. A sample takes 18 bytes on the stream. Without
+publication, encoding and sending. Sorting and encoding run on the sender thread
+(pinned to the host I/O cores in paced runs); the emulation thread only copies
+the events, about 12 TSC ticks per sample (0.3 % of the emulation thread on
+`control_loop` with the buck plant and ten signals followed, against 1.8 % when
+it encoded them itself). A sample takes 18 bytes on the stream. Without
 a subscription the stream adds one figures update per run slice and nothing per
 instruction. A client that does not read makes the emulator drop batches
 (counted) once the 2 MiB queue and the socket buffers are full; the run is not

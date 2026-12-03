@@ -112,6 +112,13 @@ pub const SampleHook = struct {
     call: *const fn (ctx: *anyopaque, pc: Address) void,
 };
 
+/// Runs the CPU up to a cycle count in place of `Cpu.run` (e.g. through
+/// probes that look at every instruction), returning as `Cpu.run` does.
+pub const Runner = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, cpu: *Cpu, max_cycles: u64) cpu_mod.Error!cpu_mod.Event,
+};
+
 /// Work run on the emulation thread for another thread (see `exclusive`).
 const Job = struct {
     ctx: *anyopaque,
@@ -133,6 +140,8 @@ pub const Control = struct {
     stepper_running: bool = false,
     /// Null: every user breakpoint hit stops.
     breakpoint_filter: ?BreakpointFilter = null,
+    /// Null: `Cpu.run`.
+    runner: ?Runner = null,
     /// Set by any thread, taken between slices.
     halt_requested: std.atomic.Value(bool) = .init(false),
     /// Jobs posted by `exclusive`, taken between slices.
@@ -147,6 +156,10 @@ pub const Control = struct {
     stop: ?Stop = null,
     command: ?Command = null,
     jobs: ?*Job = null,
+    /// A front end may send commands. Without one (a run that clients attach
+    /// to and detach from), a stop other than `entry` resumes at once: nobody
+    /// would resume it.
+    attended: bool = true,
 
     /// Told when the CPU stops (front end `stopped` event), with the mutex
     /// held.
@@ -257,7 +270,7 @@ pub const Control = struct {
         if (self.stepper != null and !self.stepper_running) return self.continueStepping(max_cycles, false);
         const cpu = self.cpu;
         while (true) {
-            const event = try cpu.run(max_cycles);
+            const event = if (self.runner) |runner| try runner.call(runner.ctx, cpu, max_cycles) else try cpu.run(max_cycles);
             const at_breakpoint = event == .debug_halt and cpu.mem.debug_halt == .breakpoint;
             const stop = try self.stopOf(event);
             // A breakpoint that did not stop (sample point, log point, hit
@@ -459,7 +472,13 @@ pub const Control = struct {
                 self.command = null;
                 if (self.on_stop) |hook| hook.call(hook.ctx, self);
                 self.changed.broadcast(self.io);
-                while (self.command == null) self.changed.waitUncancelable(self.io, &self.mutex);
+                while (self.command == null) {
+                    if (!self.attended and stop != .entry) {
+                        self.command = .resume_run;
+                        break;
+                    }
+                    self.changed.waitUncancelable(self.io, &self.mutex);
+                }
                 const command = self.command.?;
                 self.state = .running;
                 self.stop = null;
@@ -493,6 +512,21 @@ pub const Control = struct {
         self.command = command;
         self.changed.broadcast(self.io);
         return true;
+    }
+
+    /// Any thread: whether a front end drives the run (`attended`). Leaving
+    /// resumes a CPU stopped other than at `entry`.
+    pub fn setAttended(self: *Control, attended: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.attended = attended;
+        self.changed.broadcast(self.io);
+    }
+
+    pub fn isAttended(self: *Control) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.attended;
     }
 
     /// Other threads: whether the CPU waits for a command (and none is sent

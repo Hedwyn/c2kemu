@@ -20,7 +20,10 @@
 //! DCAN) can be bridged to host CAN interfaces (`--can MCANA:vcan0`); the run
 //! is then paced to real time. A debugger can drive the run over the Debug
 //! Adapter Protocol (`--dap`): it then launches the program itself, or
-//! attaches to the run of the command line.
+//! attaches to the run of the command line. An observable run
+//! (`--observable`) starts at once, as without a debugger, and lets debuggers
+//! and the UI attach to it and detach from it while it goes on; `--ui` also
+//! opens the UI on it.
 //!
 //! @date: 26.10.2026
 //! @author: Baptiste Pestourie
@@ -86,6 +89,9 @@ const Options = struct {
     history: u32 = 0,
     stop_on_null_exec: bool = false,
     watch_write: ?[]const u8 = null,
+    observable: bool = false,
+    ui: bool = false,
+    name: ?[]const u8 = null,
 };
 
 const arg_doc = [_]easycli.ArgInfo{
@@ -119,7 +125,10 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "history", .help = "Keeps the last N taken branches, calls, returns and interrupt entries (rounded up to a power of two), printed with the stop of the run and with any fault report (default: 0, off; the fault report then has no history)" },
     .{ .name = "stop_on_null_exec", .help = "Stops the run before the CPU executes a zero word (a call through a null pointer, a return to address 0), reporting the jump that got there; keeps a history of 64 transfers unless --history asks for more" },
     .{ .name = "watch_write", .help = "Stops the run after an instruction writes one of these words, naming the writer, e.g. 0x9000, 0x9000+4 (4 words) or a symbol, comma-separated" },
-    .{ .name = "dap", .help = "Serves a debugger (Debug Adapter Protocol) on stdio or on a local TCP port (e.g. 4711); the run waits at its entry point until the debugger is configured. Without a program, the debugger launches one (launch request, options under their command-line names); with a program, it attaches to it. Not combined with --stop_at nor --vcd_mark" },
+    .{ .name = "dap", .help = "Serves a debugger (Debug Adapter Protocol) on stdio or on a local TCP port (e.g. 4711); the run waits at its entry point until the debugger is configured. Without a program, the debugger launches one (launch request, options under their command-line names); with a program, it attaches to it, and on a TCP port debuggers may detach and attach again. Not combined with --stop_at nor --vcd_mark; with --observable or --ui, the port is optional (a free one)" },
+    .{ .name = "observable", .help = "The run starts at once, as without a debugger, and debuggers and the UI (c2kemu-ui --attach) attach to it and detach from it while it goes on; listed for c2kemu-ui under --name. C2KEMU_OBSERVABLE=1 in the environment does the same for runs without --dap" },
+    .{ .name = "ui", .help = "As --observable, and opens c2kemu-ui on the run" },
+    .{ .name = "name", .help = "With --observable or --ui: name the run is listed under (default: the program's file name)" },
 };
 
 const Parser = easycli.CliParser(.{
@@ -151,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
     var out_file_writer: Io.File.Writer = .initStreaming(if (stdout_taken) .stderr() else .stdout(), io, &out_buffer);
     const out = &out_file_writer.interface;
 
-    var arg_it = try init.minimal.args.iterateAllocator(arena);
+    var arg_it: ArgList = .{ .args = argv };
     const parsed = try Parser.runStandaloneWithOptions(io, &arg_it, if (stdout_taken) out else null);
     try out.flush();
     const params = parsed orelse return;
@@ -160,7 +169,18 @@ pub fn main(init: std.process.Init) !void {
         .image_paths = if (params.args.program) |program| try imagePaths(arena, program, argv) else &.{},
         .export_specs = export_specs,
     };
-    if (params.options.dap) |text| return serveDebugger(io, arena, out, text, config);
+    const observable = params.options.observable or params.options.ui or try observableFromEnvironment(out, init.environ_map, params);
+    if (observable) return serveAttachable(io, arena, out, init.environ_map, config, .{
+        .name = params.options.name orelse "",
+        .ui = params.options.ui,
+        .lag_to_stderr = exports_to_stdout,
+    });
+    if (params.options.name != null) {
+        try out.print("--name names an observable run: --observable, --ui or {s}=1\n", .{observable_variable});
+        try out.flush();
+        return;
+    }
+    if (params.options.dap) |text| return serveDebugger(io, arena, out, init.environ_map, text, config);
     if (params.args.program == null) {
         try out.print("missing program (or --dap, for a debugger to launch one)\n", .{});
         try out.flush();
@@ -219,6 +239,9 @@ const Session = struct {
     stdout_taken: bool = false,
     /// The debugger was told the run started (`Server.started`).
     started: bool = false,
+    /// `--observable`: the run starts without a debugger, which attaches and
+    /// detaches while it goes on.
+    observable: bool = false,
 };
 
 /// Loads the images of `config` into the emulated device and runs them.
@@ -237,7 +260,9 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (paced_slice_ps == 0) {
         return failure.fail("invalid --real_time_resolution {s}: expected a non-zero number with a unit, s, ms, us or ns (e.g. 100us)", .{options.real_time_resolution.?});
     }
-    if (session.dap != null) {
+    if (session.observable) {
+        if (options.stop_on_null_exec or options.watch_write != null) return failure.fail("--stop_on_null_exec and --watch_write are not available with --observable (attach a debugger and set a data watchpoint instead)", .{});
+    } else if (session.dap != null) {
         if (options.stop_at != null) return failure.fail("--stop_at is not available with a debugger (set a breakpoint instead)", .{});
         if (options.vcd_mark != null) return failure.fail("--vcd_mark is not available with a debugger", .{});
         if (options.stop_on_null_exec or options.watch_write != null) return failure.fail("--stop_on_null_exec and --watch_write are not available with a debugger (set a breakpoint or a data watchpoint instead)", .{});
@@ -319,7 +344,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         const ps = emu.timebase.parseDuration(text) catch
             return failure.fail("invalid --lockstep_timeout {s}: expected a number with a unit, s, ms, us or ns (e.g. 10s, 0s for none)", .{text});
         break :blk if (ps == 0) null else ps / 1000;
-    } else if (session.dap != null) null else default_lockstep_timeout_ns;
+    } else if (session.dap != null and !session.observable) null else default_lockstep_timeout_ns;
     // Waiting for the master is the last step of the setup; the port is known
     // (and connections queue) from now on.
     var lockstep_listener: ?emu.lockstep.transport.Listener = null;
@@ -352,12 +377,15 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         }
     }
     defer can_network.finishLogs(io) catch {};
-    // CAN buses of the UI of a debug session (board file `[ui]`). Not in a
-    // lockstep run: the master owns the timeline and the traffic.
+    // CAN buses of the UI (board file `[ui]`). The UI's node is on these buses
+    // in every run, a UI attached or not, as a CAN tool plugged into the bus:
+    // it acknowledges the frames of the device, which must not depend on
+    // whether the run can be observed. Not in a lockstep run: the master owns
+    // the timeline and the traffic.
     var ui_can_state: emu.ui_can.Ui = undefined;
     var ui_can_active = false;
     defer if (ui_can_active) ui_can_state.deinit();
-    if (session.dap != null and lockstep_spec == null) if (board) |b| if (b.ui_can.buses.len != 0) {
+    if (lockstep_spec == null) if (board) |b| if (b.ui_can.buses.len != 0) {
         ui_can_state = try .init(std.heap.smp_allocator, io);
         ui_can_active = true;
         for (b.ui_can.buses) |name| {
@@ -488,6 +516,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     const paced = real_time_mode.followsWallClock();
     var spool_thread: emu.util.SpoolThread = try .init();
     defer spool_thread.deinit(arena);
+    if (placement) |p| spool_thread.cpus = p.io_cpus;
+    if (placement) |p| if (session.dap) |server| server.placeThreads(p.io_cpus);
     var run_out_buffer: [4096]u8 = undefined;
     var run_out_spool: emu.util.Spool = .init(out, &run_out_buffer, if (paced) try arena.alloc(u8, 1 << 18) else &.{});
     if (paced) try spool_thread.add(arena, &run_out_spool);
@@ -641,6 +671,8 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (session.dap != null) {
         try watch_hub.init(std.heap.smp_allocator, io, &bus, paced, paced or lockstep_spec != null);
         watch_active = true;
+        // The sender sorts and encodes the stream: not on the emulation core.
+        if (placement) |p| watch_hub.io_cpus = p.io_cpus;
     }
     // Pins the UI of a debug session drives (board file `[ui]`).
     var pin_inputs: emu.ui_inputs.Inputs = undefined;
@@ -659,9 +691,15 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     // Debugger: owns the stops of the run.
     var control: emu.debug_control.Control = .init(std.heap.smp_allocator, io, &cpu);
     defer control.deinit();
+    var probe_runner: ProbeRunner = .{ .markers = if (marks.len != 0) markers else null, .stop_at = stop_at };
     if (session.dap != null) {
         try control.attach();
         control.sampler = .{ .ctx = &live_sampler, .call = sampleTrigger };
+        if (session.observable) {
+            // Nobody attached yet: stops resume at once.
+            control.setAttended(false);
+            if (marks.len != 0 or stop_at != null) control.runner = probe_runner.runner();
+        }
     }
     // Debug information of every executable image, for the debugger.
     var program: emu.debug_program.Program = .{};
@@ -704,6 +742,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .pin_inputs = if (pin_inputs_active) &pin_inputs else null,
         .can_ui = if (ui_can_active) &ui_can_state else null,
         .sampler = if (session.dap != null) &live_sampler else null,
+        .observable = session.observable,
     };
     for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
     if (paced) for (bridges.items) |bridge| {
@@ -895,14 +934,16 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
 /// `--dap`: serves one debugger session on the emulation thread's behalf.
 /// Without a program on the command line, the debugger's `launch` request
 /// names it (`launchConfig`); with one, the debugger attaches to the run of
-/// the command line. The run's text output goes to the debugger.
-fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, spec_text: []const u8, cli: Config) !void {
+/// the command line (on a TCP port: `serveAttachable`). The run's text
+/// output goes to the debugger.
+fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *const std.process.Environ.Map, spec_text: []const u8, cli: Config) !void {
     const dap = emu.dap;
     const spec = dap.transport.Spec.parse(spec_text) orelse {
         try out.print("invalid --dap {s}: expected stdio or a TCP port\n", .{spec_text});
         try out.flush();
         return;
     };
+    if (spec == .tcp and cli.image_paths.len != 0) return serveAttachable(io, arena, out, environ, cli, null);
     var connection: dap.transport.Connection = undefined;
     switch (spec) {
         .stdio => connection.initStdio(io),
@@ -959,6 +1000,129 @@ fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, spec_text: [
     }
 }
 
+/// `--observable`: what the run is called, and where its lag warnings go.
+const Observable = struct {
+    /// Empty: the program's file name.
+    name: []const u8,
+    /// `--ui`: the run opens the UI on itself.
+    ui: bool = false,
+    lag_to_stderr: bool,
+};
+
+/// Runs the command line's program for debuggers that attach to it and
+/// detach from it, one at a time, on a TCP port (`Clients`). With
+/// `observable`, the run starts at once and is listed in the run registry
+/// for the UI to find; without it (`--dap <port>`), it waits at its entry
+/// point for the first debugger.
+fn serveAttachable(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *const std.process.Environ.Map, cli: Config, observable: ?Observable) !void {
+    const dap = emu.dap;
+    const spec: dap.transport.Spec = if (cli.options.dap) |text| dap.transport.Spec.parse(text) orelse {
+        try out.print("invalid --dap {s}: expected stdio or a TCP port\n", .{text});
+        try out.flush();
+        return;
+    } else .{ .tcp = 0 };
+    const port = switch (spec) {
+        .tcp => |number| number,
+        .stdio => {
+            try out.print("--observable serves debuggers on a TCP port: --dap <port>, not stdio\n", .{});
+            try out.flush();
+            return;
+        },
+    };
+    if (cli.image_paths.len == 0) {
+        try out.print("missing program: --observable runs the program of the command line\n", .{});
+        try out.flush();
+        return;
+    }
+    var listener = dap.transport.Listener.open(io, port) catch |err| {
+        try out.print("--dap {d}: {t}\n", .{ port, err });
+        try out.flush();
+        return;
+    };
+    defer listener.close(io);
+    const gpa = std.heap.smp_allocator;
+    var server: dap.Server = .initDetachable(gpa, io, observable != null);
+    defer server.deinit();
+
+    var registry_dir: ?[]u8 = null;
+    const pid = emu.run_registry.currentPid();
+    defer if (registry_dir) |dir| emu.run_registry.remove(io, dir, pid);
+    if (observable) |run| {
+        const name = if (run.name.len != 0) run.name else std.fs.path.basename(cli.image_paths[0]);
+        try out.print("observable: {s}, debug port 127.0.0.1:{d}\n", .{ name, listener.port() });
+        registry_dir = emu.run_registry.directory(arena, environ) catch null;
+        if (registry_dir) |dir| emu.run_registry.write(arena, io, dir, .{
+            .pid = pid,
+            .dapPort = listener.port(),
+            .image = cli.image_paths[0],
+            .board = cli.options.board orelse "",
+            .name = name,
+            .startTime = Io.Clock.real.now(io).toSeconds(),
+        }) catch |err| {
+            try out.print("observable: not listed for c2kemu-ui --attach ({s}: {t})\n", .{ dir, err });
+            registry_dir = null;
+        };
+        // The registry entry goes with a terminated run too.
+        catchTermination();
+    } else try out.print("debugger: waiting on 127.0.0.1:{d}\n", .{listener.port()});
+    try out.flush();
+
+    var clients: dap.Clients = .{ .io = io, .server = &server, .listener = &listener };
+    try clients.start();
+    defer clients.stop();
+    if (observable) |run| if (run.ui) {
+        // The pid names the run in the registry; the port, when it is not listed.
+        var key_buffer: [24]u8 = undefined;
+        const key = if (registry_dir != null) try std.fmt.bufPrint(&key_buffer, "{d}", .{pid}) else try std.fmt.bufPrint(&key_buffer, "{d}", .{listener.port()});
+        openUi(io, arena, out, key) catch |err| try out.print("--ui: c2kemu-ui did not start ({t}); the run goes on, observable\n", .{err});
+        try out.flush();
+    };
+
+    // Observable runs keep their terminal output; attached debuggers get it too.
+    var output_buffer: [4096]u8 = undefined;
+    var output: dap.Server.OutputWriter = .init(&server, "stdout", &output_buffer);
+    var lag_buffer: [512]u8 = undefined;
+    var lag_output: dap.Server.OutputWriter = .init(&server, "stderr", &lag_buffer);
+    var lag_file_buffer: [512]u8 = undefined;
+    var lag_file_writer: Io.File.Writer = .initStreaming(if (observable != null and observable.?.lag_to_stderr) .stderr() else .stdout(), io, &lag_file_buffer);
+    if (observable != null) {
+        output.mirror = out;
+        lag_output.mirror = &lag_file_writer.interface;
+    }
+    defer server.closeClients();
+    while (true) {
+        var failure: Failure = .{};
+        if (observable == null) {
+            _ = server.waitStart() orelse return;
+            try out.writeAll("debugger: client connected\n");
+            try out.flush();
+        }
+        var session: Session = .{
+            .out = &output.interface,
+            .lag_out = &lag_output.interface,
+            .failure = &failure,
+            .dap = &server,
+            .observable = observable != null,
+        };
+        runSession(io, arena, cli, &session) catch |err| {
+            if (observable != null) {
+                // Reported as output once the run started, else here.
+                if (err == error.SetupFailed) {
+                    try out.print("{s}\n", .{failure.message()});
+                    try out.flush();
+                    return;
+                }
+                return err;
+            }
+            if (!session.started) {
+                server.startFailed(startError(err, &failure));
+                continue;
+            }
+        };
+        return;
+    }
+}
+
 /// Message for a debugger whose run could not start.
 fn startError(err: anyerror, failure: *const Failure) []const u8 {
     if (err != error.SetupFailed) return @errorName(err);
@@ -988,6 +1152,9 @@ fn launchConfig(io: Io, arena: std.mem.Allocator, request: emu.dap.protocol.Requ
         return failure.fail("invalid launch arguments ({t})", .{err});
     options.dap = null;
     options.list_plugins = false;
+    options.observable = false;
+    options.ui = false;
+    options.name = null;
     if (args.cwd) |path| {
         const dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| return failure.fail("cwd {s}: {t}", .{ path, err });
         std.process.setCurrentDir(io, dir) catch |err| return failure.fail("cwd {s}: {t}", .{ path, err });
@@ -1006,6 +1173,24 @@ fn launchConfig(io: Io, arena: std.mem.Allocator, request: emu.dap.protocol.Requ
 const FlashApiModel = union(emu.device.FlashApi) {
     f28p65x_v3: emu.flash_api.Model,
     f28004x_f021: emu.flash_api_f021.Model,
+};
+
+/// `Control.runner` of an observable run with markers (`--vcd_mark`) or a
+/// stop address (`--stop_at`): the CPU runs as it would without a debugger.
+const ProbeRunner = struct {
+    markers: ?emu.probes.Markers,
+    stop_at: ?emu.memory.Address,
+
+    fn runner(self: *ProbeRunner) emu.debug_control.Runner {
+        return .{ .ctx = self, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, cpu: *emu.cpu.Cpu, max_cycles: u64) emu.cpu.Error!emu.cpu.Event {
+        const self: *ProbeRunner = @ptrCast(@alignCast(ctx));
+        if (self.markers) |markers| return markers.run(cpu, max_cycles, self.stop_at);
+        if (self.stop_at) |target| return cpu.runUntil(target, max_cycles);
+        return cpu.run(max_cycles);
+    }
 };
 
 /// `Control.sampler` of a debugger run: takes the samples of the watches that
@@ -1060,6 +1245,9 @@ const Run = struct {
     pin_inputs: ?*emu.ui_inputs.Inputs = null,
     /// CAN frames the UI sends: moved onto the bus between slices.
     can_ui: ?*emu.ui_can.Ui = null,
+    /// `--observable`: no hold at entry, and an ESTOP ends the run, as
+    /// without a debugger, whether one is attached or not.
+    observable: bool = false,
 
     /// When the run stops. Null limits are unlimited.
     const Limits = struct {
@@ -1078,8 +1266,9 @@ const Run = struct {
         // The master's first grant comes before anything runs: the debugger's
         // first resume executes an instruction.
         if (self.lockstep) |session| if (try self.lockstepGrant(session)) |stop_reason| return stop_reason;
-        // A debugger first sets its breakpoints.
-        if (self.control) |control| if (!try self.debugStop(control, .entry)) return .interrupted;
+        // A debugger first sets its breakpoints (none in an observable run:
+        // debuggers attach to it later).
+        if (self.control) |control| if (!self.observable) if (!try self.debugStop(control, .entry)) return .interrupted;
         const reason: emu.probes.StopReason = run: while (true) {
             if (limits.cycles) |max| if (cpu.cycles >= max) break .cycle_budget;
             if (limits.time_ps) |max| if (self.time.nowPs() >= max) break .time_limit;
@@ -1120,6 +1309,8 @@ const Run = struct {
             }
             const event: emu.cpu.Event = if (self.control) |control| blk: {
                 if (try control.runSlice(slice_end)) |stop| {
+                    // As without a debugger when nobody would see the stop.
+                    if (stop == .software_breakpoint and (self.observable or !control.isAttended())) break :blk .software_breakpoint;
                     if (!try self.debugStop(control, stop)) break .interrupted;
                 }
                 break :blk .none;
@@ -1334,6 +1525,45 @@ fn catchInterrupt() void {
     std.posix.sigaction(.INT, &action, null);
 }
 
+/// Starts `c2kemu-ui` (next to this executable) attached to the run `key`
+/// names. The UI lives on its own: in a process group of its own (a Ctrl-C
+/// in the terminal stops the run, not the UI), neither waited for nor ended
+/// with the run; it shows the run ended when it goes.
+fn openUi(io: Io, arena: std.mem.Allocator, out: *Io.Writer, key: []const u8) !void {
+    var directory_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory_len = try std.process.executableDirPath(io, &directory_buffer);
+    const argv = try emu.run_registry.uiCommand(arena, directory_buffer[0..directory_len], key);
+    const child = try arena.create(std.process.Child);
+    child.* = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    });
+    try out.print("--ui: c2kemu-ui started\n", .{});
+    // Reaps the UI if it closes before the run ends.
+    const reaper = std.Thread.spawn(.{}, reapUi, .{ child, io }) catch return;
+    reaper.detach();
+}
+
+fn reapUi(child: *std.process.Child, io: Io) void {
+    _ = child.wait(io) catch {};
+}
+
+/// Routes SIGTERM to `interrupt_requested`, as the first Ctrl-C: the run
+/// ends as if interrupted (exports finalized, registry entry removed). A
+/// second SIGTERM terminates the process.
+fn catchTermination() void {
+    if (builtin.os.tag == .windows) return;
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleInterrupt },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    std.posix.sigaction(.TERM, &action, null);
+}
+
 /// Prints the compiled-in plugins and their roles.
 fn listPlugins(io: Io) !void {
     var buffer: [1024]u8 = undefined;
@@ -1349,6 +1579,37 @@ fn listPlugins(io: Io) !void {
         }
     }
     try out.flush();
+}
+
+/// Arguments handed to the option parser.
+const ArgList = struct {
+    args: []const [:0]const u8,
+    index: usize = 0,
+
+    pub fn next(self: *ArgList) ?[:0]const u8 {
+        if (self.index == self.args.len) return null;
+        defer self.index += 1;
+        return self.args[self.index];
+    }
+};
+
+/// Environment variable making plain runs observable, as `--observable`: set
+/// in a development shell, left out in CI, so that the command of a test
+/// procedure stays the same in both.
+const observable_variable = "C2KEMU_OBSERVABLE";
+
+/// Whether `C2KEMU_OBSERVABLE` makes this run observable: set and neither empty
+/// nor `0`, and the run is a plain one (a program, no `--dap`). Options an
+/// observable run refuses keep the run plain, with a note.
+fn observableFromEnvironment(out: *Io.Writer, environ: *const std.process.Environ.Map, params: Parser) !bool {
+    const value = environ.get(observable_variable) orelse return false;
+    if (value.len == 0 or std.mem.eql(u8, value, "0")) return false;
+    if (params.args.program == null or params.options.dap != null) return false;
+    if (params.options.stop_on_null_exec or params.options.watch_write != null) {
+        try out.print("{s}: not observable with --stop_on_null_exec or --watch_write\n", .{observable_variable});
+        return false;
+    }
+    return true;
 }
 
 /// `--dap stdio` on the command line (scanned before the option parser, which

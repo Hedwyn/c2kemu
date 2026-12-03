@@ -11,6 +11,7 @@ kanban-plugin: board
 - [ ] UI shell follow-ups of [[M16.3 UI skeleton]]: reset (the DAP adapter has no `restart`; today stop and open again), recent files and run configurations kept across sessions (in-memory only; with the layout in [[M16.8 Layout persistence and commands]]), a UI-started emulator is not killed when the UI is killed (only on a normal close), zgui `textWrapped`, `labelText`, `textDisabled`, tree nodes and tooltips do not build with Zig 0.17 (`std.fmt.bufPrintZ` in zgui's `formatZ`: patch zgui or wrap them before using these in panels), high-DPI scaling of fonts #M16
 - [ ] Watch panel follow-ups of [[M16.5 Watch panel and view rules]]: no UI test clicks, edits or drags (checked by screenshots of the startup state only), watches and rules are not saved with the layout ([[M16.8 Layout persistence and commands]]), no "Add to watch" on plot trace chips, arrays show their first 64 elements only #M16
 - [ ] Live variable sampling follow-ups of [[M16.2 Live variable sampling]]: cost of a `trigger` hit (about 5.9 k host cycles: block exit, one slow-path instruction, re-entry; a hit inline in the decoded block would make 50 kHz ISRs nearly free), VCD export writes late plugin events at the last timestamp (the stream sorts them), `buck_plant.c` publishes no signals, trigger samples are not taken while single-stepping through the address, write-watch streaming stays in the UI backlog #M16
+- [ ] Observable run follow-ups of [[M16.13 Observable headless runs]]: the UI keeps nothing across a detach (plots, watches, breakpoints set again on the next attach), `--dap stdio` cannot be observable, a run held by a lockstep master's handshake (waiting in `accept`) ignores SIGTERM until the master comes or the grant timeout, run text output reaches an attached debugger only from the moment it attaches #M16
 - [ ] Watch stream follow-ups of [[M16.1 Watch protocol]]: attach in FMU runs (`src/fmu` has no DAP path), value of a signal at subscription time mid-run (last value per signal on the bus) #M16
 - [ ] UI follow-ups of [[M16 Debugger and co-simulation UI]]: write-watch streaming of firmware variables (watched page on the slow memory path, one stream record per write, no halt), XY plots, bus decode lanes (I2C, SPI, CAN), DBC decoding in the CAN log (KCD done in [[M16.11 CAN log and command panel]]), per-line hit counts / cycle heat map in the source view, web build (zgui needs the emsdk sysroot headers, emulator link over WebSocket), time cursor driving reverse execution once it exists (not for FMU runs) #M16 #later
 - [ ] F28004x: older drivers read the ADC offset trims at 0x70594 on every part, outside the 0x400-word OTP of F280041 (unmapped read); check on hardware what the one-bank parts return there and model it #later
@@ -30,7 +31,6 @@ kanban-plugin: board
 - [ ] [[M13.5 COFF debug information]] #M13 #later
 - [ ] Host CAN frames received while the debugger holds the CPU stopped: kernel timestamps map before the resume point, so they are delivered at once and reported late; decide drop vs deliver-without-lag #M13
 - [ ] Step with interrupts masked (debugger option, as CCS "step over interrupts") #M13 #later
-- [ ] DAP: `disconnect` with `terminateDebuggee: false` after `attach` (detach and let the run go on); every disconnect ends the run for now #M13 #later
 - [ ] DAP: `continued` event when the run resumes without a client request (none exists yet) #M13 #later
 - [ ] DAP: conditions and hit counts on data breakpoints (ignored), registers of outer stack frames (only the innermost frame has scopes) #M13 #later
 - [ ] DAP expressions: assignment operators in the debug console (`x = 3`), `setExpression`, `sizeof`, decay of multi-dimensional arrays (only `a[i][j]` works) #M13 #later
@@ -44,7 +44,6 @@ kanban-plugin: board
 - [ ] [[M7.10 Fused instruction pairs]]: dropped at the go/no-go gate (top 32 pairs fused: 0.6 % host cycles on the application phase, gate 3 %), reverted #M7
 - [ ] [[M7.12 Per-instruction CPU state]]: no redesign; state stores and `exit_at` check are 8–11 % of host cycles but cost little to remove (store reorder 0 %, `cpu.mem` hoisted 0 % over 5 rounds, probe without `elapsed` / `cycles` stores 2.7 %), reverted; handler entry / dispatch ~15 %, bodies ~25–36 %, devices ~19 %, block rebuilds ~6 % #M7
 - [ ] Device timing follow-ups of [[M7.13 Interrupt entry and device timing]]: ePWM bank event loop (3 % of host cycles, cost per event, recomputes every module's next event at each one); ADC `nextEvent` scans (2.6 %); `syncDevices` bookkeeping (1.9 %); interrupt entry itself < 1 % #M7
-- [ ] CLI: no option can be added to `src/main.zig`: zig_easy_cli's `emitHelp` loops options x fields at compile time and exceeds the 1000 backward-branch quota with one more option (no `@setEvalBranchQuota` there); fix upstream or group options #later
 - [ ] Throughput: production bootloader firmware at ~38 MIPS (0.30x real time) bridged to SocketCAN; host tools see a 3x slower device #later
 - [ ] Production bootloader acceptance run: flash an application over CAN and check it persists (`--flash_image`) and is started on the next run #M6
 - [ ] Protected memory regions (EALLOW, DCSM) with TI behavior on illegal access #later
@@ -136,6 +135,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M16.13 Observable headless runs]] #M16
 - [ ] [[M16.11 CAN log and command panel]] #M16
 - [ ] [[M16.9 Co-simulation panels]] #M16
 - [ ] [[M15.17 Example plant initial state]] #M15

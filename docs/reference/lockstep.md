@@ -100,7 +100,9 @@ progress. A master must use `reached_ps`, never assume the grant.
 
 **Debugger.** With `--dap`, a halt freezes the session: the master waits. The
 grant timeout of the emulator is off by default then; the master should not
-time out either.
+time out either. With `--observable`, the run does not wait for a debugger and
+keeps its grant timeout; a debugger that attaches and detaches without stopping
+the CPU leaves the session unchanged.
 
 **End of run.** The emulator ends the run for the reasons of any run
 (`--max_time`, `--max_cycles`, breakpoint, fault, Ctrl-C), plus two of its own:

@@ -71,6 +71,7 @@ pub const live_watch = @import("live_watch.zig");
 pub const plugin_signals = @import("plugin_signals.zig");
 pub const util = @import("util/root.zig");
 pub const affinity = @import("affinity.zig");
+pub const run_registry = @import("run_registry.zig");
 pub const pacing = @import("pacing.zig");
 pub const wallclock = @import("wallclock.zig");
 pub const vbus = @import("vbus/root.zig");

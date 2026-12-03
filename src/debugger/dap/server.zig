@@ -13,7 +13,16 @@
 //! arguments) or `attach` (built from the command line), depending on the
 //! server's `Mode`; then `configurationDone`, which starts the CPU. The run
 //! ends on its own (`exited` and `terminated` events) or on `terminate` /
-//! `disconnect`. One client per server.
+//! `disconnect`.
+//!
+//! A `launch` server, or one on stdio, has one client, whose leaving ends the
+//! run. An `attach` server on a TCP port is `detachable`: clients connect one
+//! after another (`serveConnection`); `disconnect` without
+//! `terminateDebuggee` detaches (the client's breakpoints, watches and
+//! subscriptions are cleared, a stopped CPU resumes) and the run goes on; a
+//! connection that just closes ends the run. With `run_first`
+//! (`--observable`), the run does not wait for a client at all, `attach`
+//! joins it wherever it is, and a closed connection detaches too.
 //!
 //! Debugging: one thread (CPU1), pause, continue; steps by source line
 //! (`stepping.zig`) or, with the `instruction` granularity, by instruction;
@@ -44,6 +53,7 @@ const device_mod = @import("../../device/root.zig");
 const stepping = @import("../stepping.zig");
 const expression = @import("../expression.zig");
 
+const affinity = @import("../../affinity.zig");
 const watch_stream = @import("../../data_backends/watch.zig");
 const live_watch = @import("../../live_watch.zig");
 const ui_inputs = @import("../../ui_inputs.zig");
@@ -54,6 +64,7 @@ const live_resolve = @import("../live_resolve.zig");
 const Control = control_mod.Control;
 const Program = program_mod.Program;
 const Request = protocol.Request;
+const transport = @import("transport.zig");
 
 /// Request expected to start the run.
 pub const Mode = enum {
@@ -76,8 +87,13 @@ pub const Server = struct {
     gpa: std.mem.Allocator,
     io: Io,
     reader: *Io.Reader,
-    writer: *Io.Writer,
+    /// Null between clients of a `detachable` server: messages are dropped.
+    writer: ?*Io.Writer,
     mode: Mode,
+    /// Clients may leave without ending the run, and others attach later.
+    detachable: bool = false,
+    /// The run starts without a client (and without a hold at entry).
+    run_first: bool = false,
 
     /// Guards `writer` and `next_seq`.
     write_mutex: Io.Mutex = .init,
@@ -89,6 +105,15 @@ pub const Server = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     phase: Phase = .new,
+    /// The connected client sent `initialize`.
+    client_initialized: bool = false,
+    /// The connected client got the run (`launch` / `attach` answered).
+    client_attached: bool = false,
+    /// CPUs of the DAP thread (`placeThreads`), taken at its next request.
+    io_cpus: ?affinity.CpuSet = null,
+    /// The client asked to detach (`disconnect` without `terminateDebuggee`).
+    /// DAP thread.
+    detach_requested: bool = false,
     /// Pending `launch` / `attach`, while `phase` is `.starting`.
     start: ?Start = null,
     /// Why the last start failed (allocated with `gpa`).
@@ -152,6 +177,23 @@ pub const Server = struct {
 
     pub fn init(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, writer: *Io.Writer, mode: Mode) Server {
         return .{ .gpa = gpa, .io = io, .reader = reader, .writer = writer, .mode = mode, .session_arena = .init(gpa), .handles = .init(gpa) };
+    }
+
+    /// `attach` server whose clients connect one after another
+    /// (`serveConnection`); with `run_first`, the run starts without one.
+    pub fn initDetachable(gpa: std.mem.Allocator, io: Io, run_first: bool) Server {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            // Set by `serveConnection`.
+            .reader = undefined,
+            .writer = null,
+            .mode = .attach,
+            .detachable = true,
+            .run_first = run_first,
+            .session_arena = .init(gpa),
+            .handles = .init(gpa),
+        };
     }
 
     pub fn deinit(self: *Server) void {
@@ -239,11 +281,33 @@ pub const Server = struct {
 
     // DAP thread.
 
+    /// Serves the client of `reader` and `writer` until it leaves (see
+    /// `serve`), for `detachable` servers, whose clients come one after
+    /// another.
+    pub fn serveConnection(self: *Server, reader: *Io.Reader, writer: *Io.Writer) void {
+        self.write_mutex.lockUncancelable(self.io);
+        self.reader = reader;
+        self.writer = writer;
+        self.next_seq = 1;
+        self.broken.store(false, .release);
+        self.write_mutex.unlock(self.io);
+        self.serve();
+        self.write_mutex.lockUncancelable(self.io);
+        self.writer = null;
+        self.write_mutex.unlock(self.io);
+    }
+
     /// Answers requests until the client disconnects or its stream ends. A
-    /// run still going on is ended first.
+    /// run still going on is ended first, unless the client detaches from a
+    /// `detachable` server.
     pub fn serve(self: *Server) void {
-        defer self.close();
+        defer self.leave();
+        var pinned = false;
         while (!self.broken.load(.acquire)) {
+            if (!pinned) if (self.ioCpus()) |cpus| {
+                affinity.pinCurrentThread(&cpus) catch {};
+                pinned = true;
+            };
             const body = protocol.readMessage(self.reader, self.gpa) catch |err| switch (err) {
                 // Not a DAP stream: nothing sensible to answer.
                 else => return,
@@ -256,8 +320,26 @@ pub const Server = struct {
         }
     }
 
-    fn close(self: *Server) void {
+    /// The client is gone: the run ends, or the client detaches from a
+    /// `detachable` server when it asked to, or from a `run_first` one
+    /// whatever the way it left (a closed connection: a UI killed). An editor
+    /// or UI that started the run and vanished ends it.
+    fn leave(self: *Server) void {
+        const detach_requested = self.detach_requested;
+        self.detach_requested = false;
+        if (self.detachable and (detach_requested or self.run_first)) return self.detach();
         self.endRun();
+        // Another client may still start the run, or attach to it.
+        if (self.detachable) return self.detach();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.phase = .closed;
+        self.changed.broadcast(self.io);
+    }
+
+    /// Emulation thread, `detachable` servers: no more clients (the run is
+    /// over). `waitStart` returns null from now on.
+    pub fn closeClients(self: *Server) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.phase = .closed;
@@ -270,7 +352,7 @@ pub const Server = struct {
             self.fail(request, "unsupported request");
             return true;
         };
-        if (command != .initialize and command != .disconnect and self.phaseNow() == .new) {
+        if (command != .initialize and command != .disconnect and !self.clientInitialized()) {
             self.fail(request, "initialize first");
             return true;
         }
@@ -284,7 +366,15 @@ pub const Server = struct {
                 self.respond(request, null);
             },
             .disconnect => {
-                self.endRun();
+                // Per DAP, a launched run ends, an attached one goes on.
+                var buffer: [256]u8 = undefined;
+                var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+                const Arguments = struct { terminateDebuggee: ?bool = null };
+                const arguments = request.parseArguments(Arguments, fixed.allocator()) catch Arguments{};
+                const terminate = arguments.terminateDebuggee orelse (self.mode == .launch);
+                if (terminate or !self.detachable) self.endRun();
+                self.detach_requested = !terminate;
+                // Detached in `leave`, once this answer is out.
                 self.respond(request, null);
                 return false;
             },
@@ -395,12 +485,25 @@ pub const Server = struct {
         return self.phase;
     }
 
+    fn ioCpus(self: *Server) ?affinity.CpuSet {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.io_cpus;
+    }
+
+    fn clientInitialized(self: *Server) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.client_initialized;
+    }
+
     fn initialize(self: *Server, request: Request) void {
         const first = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.phase != .new) break :blk false;
-            self.phase = .initialized;
+            if (self.client_initialized) break :blk false;
+            self.client_initialized = true;
+            if (self.phase == .new) self.phase = .initialized;
             break :blk true;
         };
         if (!first) return self.fail(request, "already initialized");
@@ -452,21 +555,51 @@ pub const Server = struct {
         const arguments = request.parseArguments(Arguments, arena.allocator()) catch
             return self.fail(request, "invalid arguments");
         const paths = self.parseSourceMap(request) catch return self.fail(request, "invalid sourceMap: expected an object of path prefixes, as built to local");
-        const ok = blk: {
+        const Outcome = enum { started, joined, refused };
+        const outcome: Outcome = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.phase != .initialized) break :blk false;
+            if (self.client_attached) break :blk .refused;
+            // The run is being built from the command line.
+            if (self.run_first) while (self.phase == .new or self.phase == .initialized) self.changed.waitUncancelable(self.io, &self.mutex);
+            switch (self.phase) {
+                .started, .configured => if (self.detachable) {
+                    // A run left by an earlier client, or started without one.
+                    self.client_attached = true;
+                    self.paths = paths;
+                    // Applies to a run still held at entry only.
+                    self.stop_on_entry = arguments.stop_on_entry;
+                    break :blk .joined;
+                },
+                else => {},
+            }
+            if (self.phase != .initialized) break :blk .refused;
             self.phase = .starting;
             self.start = .{ .request = request };
             self.stop_on_entry = arguments.stop_on_entry;
             self.paths = paths;
             self.changed.broadcast(self.io);
             while (self.phase == .starting) self.changed.waitUncancelable(self.io, &self.mutex);
-            break :blk true;
+            break :blk .started;
         };
-        if (!ok) return self.fail(request, "the run is already started");
+        switch (outcome) {
+            .refused => return self.fail(request, if (self.phaseNow() == .ended) "the run is over" else "the run is already started"),
+            .joined => {
+                if (self.acquire(request)) |target| {
+                    defer self.release();
+                    target.control.setAttended(true);
+                } else return;
+                self.respond(request, null);
+                self.sendEvent("initialized", null);
+                return;
+            },
+            .started => {},
+        }
         switch (self.phaseNow()) {
             .started => {
+                self.mutex.lockUncancelable(self.io);
+                self.client_attached = true;
+                self.mutex.unlock(self.io);
                 self.respond(request, null);
                 // Breakpoints can be set from now on.
                 self.sendEvent("initialized", null);
@@ -498,6 +631,13 @@ pub const Server = struct {
     }
 
     fn configurationDone(self: *Server, request: Request) void {
+        const joined = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.phase == .configured and self.client_attached and self.detachable;
+        };
+        // Joined a run that is going on: nothing is held.
+        if (joined) return self.respond(request, null);
         const control, const stop_on_entry = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -540,6 +680,61 @@ pub const Server = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.phase == .started or self.phase == .configured) self.changed.waitUncancelable(self.io, &self.mutex);
+    }
+
+    /// The client leaves a `detachable` server: what it set in the run goes
+    /// (breakpoints, data breakpoints, exception filters, variable watches,
+    /// stream subscription and speed, a pending pause), a CPU it stopped
+    /// resumes, and the run goes on for the next client. A run held at entry
+    /// stays held.
+    fn detach(self: *Server) void {
+        const target: ?Target = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.client_initialized = false;
+            self.client_attached = false;
+            self.stop_on_entry = false;
+            self.terminating = false;
+            self.paths = .{};
+            switch (self.phase) {
+                .started, .configured => {},
+                else => break :blk null,
+            }
+            self.users += 1;
+            break :blk .{ .control = self.control.?, .program = self.program.? };
+        };
+        self.handles.clear();
+        const current = target orelse return;
+        defer self.release();
+        const Job = struct {
+            server: *Server,
+
+            fn run(job: *@This(), control: *Control) void {
+                const server = job.server;
+                server.mutex.lockUncancelable(server.io);
+                defer server.mutex.unlock(server.io);
+                for (server.breakpoints.items) |*point| point.deinit(server.gpa);
+                server.breakpoints.clearRetainingCapacity();
+                _ = server.installBreakpoints(control);
+                server.data_breakpoints.clearRetainingCapacity();
+                control.clearWatches();
+                control.setExceptions(.empty);
+                if (server.sampler) |sampler| for (0..live_watch.slot_count) |slot| {
+                    const watch = sampler.remove(slot) orelse continue;
+                    if (watch.mode == .trigger) control.clearSampleBreakpoint(watch.trigger_pc);
+                };
+                _ = control.halt_requested.swap(false, .acq_rel);
+            }
+        };
+        var job: Job = .{ .server = self };
+        current.inspect(&job);
+        const hub = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.hub;
+        };
+        if (hub) |stream| stream.dropClient();
+        current.control.setAttended(false);
     }
 
     // Target access (DAP thread).
@@ -2068,7 +2263,8 @@ pub const Server = struct {
 
     /// The run is built, `control` attached to its CPU, `program` its debug
     /// information. The emulation thread then holds it at entry
-    /// (`Control.waitResume(.entry)`) until the client is configured.
+    /// (`Control.waitResume(.entry)`) until the client is configured, except
+    /// with `run_first`.
     /// `control` and `program` must stay valid until `ended`.
     pub fn started(self: *Server, control: *Control, program: *const Program) void {
         self.mutex.lockUncancelable(self.io);
@@ -2078,8 +2274,17 @@ pub const Server = struct {
         self.control = control;
         self.program = program;
         self.start = null;
-        self.phase = .started;
+        // Without a client to configure it, the run is not held at entry.
+        self.phase = if (self.run_first) .configured else .started;
         self.changed.broadcast(self.io);
+    }
+
+    /// Paced runs: the DAP threads go to `cpus` (the host I/O cores), away
+    /// from the emulation core.
+    pub fn placeThreads(self: *Server, cpus: affinity.CpuSet) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.io_cpus = cpus;
     }
 
     /// The run is over: `exited` and `terminated` events. `control` is no
@@ -2178,6 +2383,9 @@ pub const Server = struct {
         /// DAP output category: `stdout`, `stderr`, `console`.
         category: []const u8,
         interface: Io.Writer,
+        /// Also gets the text, flushed with each event (the terminal of a run
+        /// that clients attach to now and then).
+        mirror: ?*Io.Writer = null,
 
         pub fn init(server: *Server, category: []const u8, buffer: []u8) OutputWriter {
             return .{ .server = server, .category = category, .interface = .{
@@ -2205,18 +2413,23 @@ pub const Server = struct {
 
         fn emit(self: *OutputWriter, text: []const u8) void {
             if (text.len == 0) return;
+            if (self.mirror) |mirror| {
+                mirror.writeAll(text) catch {};
+                mirror.flush() catch {};
+            }
             self.server.sendEvent("output", .{ .category = self.category, .output = text });
         }
     };
 
     /// Sends an event. Write failures end the session (`broken`); output to
-    /// a client that is gone is dropped.
+    /// a client that is gone, or between clients, is dropped.
     pub fn sendEvent(self: *Server, event: []const u8, body: anytype) void {
         if (self.broken.load(.acquire)) return;
         var message: Io.Writer.Allocating = .init(self.gpa);
         defer message.deinit();
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        if (self.writer == null) return;
         protocol.encodeEvent(&message.writer, self.takeSeq(), event, body) catch return self.markBroken();
         self.writeLocked(message.written());
     }
@@ -2235,6 +2448,7 @@ pub const Server = struct {
         defer message.deinit();
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        if (self.writer == null) return;
         protocol.encodeResponse(&message.writer, self.takeSeq(), request, outcome, body) catch return self.markBroken();
         self.writeLocked(message.written());
     }
@@ -2248,7 +2462,7 @@ pub const Server = struct {
 
     /// With `write_mutex` held.
     fn writeLocked(self: *Server, message: []const u8) void {
-        protocol.writeMessage(self.writer, message) catch self.markBroken();
+        protocol.writeMessage(self.writer.?, message) catch self.markBroken();
     }
 
     fn markBroken(self: *Server) void {
@@ -2256,10 +2470,93 @@ pub const Server = struct {
     }
 };
 
+/// Clients of a `detachable` server on a TCP port: an accept thread takes
+/// them one at a time, each served on a thread of its own; one connecting
+/// while another is served is turned away (its connection closed).
+pub const Clients = struct {
+    io: Io,
+    server: *Server,
+    listener: *transport.Listener,
+    accept_thread: ?std.Thread = null,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    busy: std.atomic.Value(bool) = .init(false),
+    /// Thread of the client served last (accept thread, then `stop`).
+    serving_thread: ?std.Thread = null,
+    /// Guards `current`.
+    mutex: Io.Mutex = .init,
+    /// Stream of the client being served.
+    current: ?Io.net.Stream = null,
+
+    pub fn start(self: *Clients) !void {
+        self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+    }
+
+    fn acceptLoop(self: *Clients) void {
+        while (true) {
+            const stream = self.listener.accept(self.io) catch return;
+            if (self.stop_requested.load(.acquire)) {
+                stream.close(self.io);
+                return;
+            }
+            if (self.busy.load(.acquire)) {
+                stream.close(self.io);
+                continue;
+            }
+            if (self.serving_thread) |thread| thread.join();
+            self.serving_thread = null;
+            self.busy.store(true, .release);
+            self.mutex.lockUncancelable(self.io);
+            self.current = stream;
+            self.mutex.unlock(self.io);
+            self.serving_thread = std.Thread.spawn(.{}, serveClient, .{ self, stream }) catch {
+                self.mutex.lockUncancelable(self.io);
+                self.current = null;
+                self.mutex.unlock(self.io);
+                stream.close(self.io);
+                self.busy.store(false, .release);
+                continue;
+            };
+        }
+    }
+
+    fn serveClient(self: *Clients, stream: Io.net.Stream) void {
+        var connection: transport.Connection = undefined;
+        connection.initTcp(self.io, stream);
+        self.server.serveConnection(connection.reader(), connection.writer());
+        self.mutex.lockUncancelable(self.io);
+        self.current = null;
+        self.mutex.unlock(self.io);
+        connection.close(self.io);
+        self.busy.store(false, .release);
+    }
+
+    /// The run is over: the client still connected is let go, no other one
+    /// is taken.
+    pub fn stop(self: *Clients) void {
+        const accept_thread = self.accept_thread orelse return;
+        self.accept_thread = null;
+        self.stop_requested.store(true, .release);
+        self.shutdownCurrent();
+        // Unblocks `accept`.
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(self.listener.port()) };
+        if (address.connect(self.io, .{ .mode = .stream })) |poke| poke.close(self.io) else |_| {}
+        accept_thread.join();
+        // A client taken while stopping.
+        self.shutdownCurrent();
+        if (self.serving_thread) |thread| thread.join();
+        self.serving_thread = null;
+    }
+
+    fn shutdownCurrent(self: *Clients) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.current) |stream| stream.shutdown(self.io, .both) catch {};
+    }
+};
+
 // Tests.
 
 const testing = std.testing;
-const transport = @import("transport.zig");
 const memory = @import("../../memory.zig");
 const cpu_mod = @import("../../cpu.zig");
 const loader = @import("../../loader.zig");
@@ -2477,7 +2774,7 @@ test "scripted client: stop on entry, then disconnect ends the run" {
 
     _ = try client.response(try client.request("initialize", .{ .adapterID = "c2kemu" }));
     // `attach` does not match a server started without a program.
-    try testing.expect(!(try client.response(try client.request("attach", null))).get("success").?.bool);
+    try testing.expect(!(try client.response(try client.request("attach", .{ .stop_on_entry = false }))).get("success").?.bool);
     const launch_seq = try client.request("launch", .{ .program = "led_blink.out", .max_cycles = 1_000_000_000, .stop_on_entry = true });
     try testing.expect((try client.response(launch_seq)).get("success").?.bool);
     _ = try client.event("initialized");
@@ -2914,4 +3211,187 @@ test "scripted client: peripheral registers list instances and read values" {
     _ = try client.event("terminated");
     try testing.expect((try client.response(disconnect_seq)).get("success").?.bool);
     try session.finish();
+}
+
+/// Observable run for the tests: `led_blink` runs from the start without a
+/// client; clients attach and detach through `Clients`, until one ends the
+/// run (or a cycle budget, should a test fail).
+const ObservedRun = struct {
+    server: Server,
+    listener: transport.Listener,
+    clients: Clients,
+    emulation_thread: std.Thread,
+    emulation_result: anyerror!void = {},
+    /// Cycles run so far, published after each slice.
+    cycles: std.atomic.Value(u64) = .init(0),
+    /// Set before the first slice is published in `cycles`.
+    control: *Control = undefined,
+
+    const max_cycles = 4_000_000_000;
+
+    fn start(self: *ObservedRun) !u16 {
+        self.* = .{
+            .server = .initDetachable(testing.allocator, testing.io, true),
+            .listener = try .open(testing.io, 0),
+            .clients = undefined,
+            .emulation_thread = undefined,
+        };
+        self.clients = .{ .io = testing.io, .server = &self.server, .listener = &self.listener };
+        try self.clients.start();
+        self.emulation_thread = try .spawn(.{}, emulate, .{self});
+        return self.listener.port();
+    }
+
+    fn emulate(self: *ObservedRun) void {
+        self.emulation_result = self.run();
+    }
+
+    fn run(self: *ObservedRun) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var image = try loader.Image.parse(arena, "led_blink.out", @embedFile("led_blink_elf"), null);
+        var mem = try memory.Memory.init(arena, test_device.regions);
+        var periph: peripherals.Peripherals = .{};
+        try periph.attach(&mem, arena, &test_device.peripherals);
+        try image.load(&mem);
+        var cpu = cpu_mod.Cpu.init(&mem, try image.entryPoint(.auto, test_device.flash_entry));
+        var control: Control = .init(arena, testing.io, &cpu);
+        try control.attach();
+        var program = try Program.init(testing.allocator, &.{&image.elf.?});
+        defer program.deinit(testing.allocator);
+        self.control = &control;
+        control.setAttended(false);
+        self.server.started(&control, &program);
+        var running = true;
+        while (running and cpu.cycles < max_cycles) {
+            if (control.betweenSlices()) |stop| {
+                running = try control.waitResume(stop);
+                continue;
+            }
+            if (try control.runSlice(cpu.cycles + 100_000)) |stop| running = try control.waitResume(stop);
+            self.cycles.store(cpu.cycles, .release);
+        }
+        control.exit();
+        self.server.ended(0);
+    }
+
+    /// Waits until the run is past `count` cycles.
+    fn waitCycles(self: *ObservedRun, count: u64) !void {
+        var attempts: u32 = 0;
+        while (self.cycles.load(.acquire) <= count) : (attempts += 1) {
+            if (attempts == 1000) return error.RunStuck;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+
+    /// Breakpoints set in the CPU, read between slices.
+    fn breakpointCount(self: *ObservedRun) usize {
+        const Job = struct {
+            count: usize = 0,
+            fn run(job: *@This(), control: *Control) void {
+                job.count = control.breakpoints.entries.count();
+            }
+        };
+        var job: Job = .{};
+        self.control.exclusive(&job, Job.run);
+        return job.count;
+    }
+
+    fn finish(self: *ObservedRun) !void {
+        self.emulation_thread.join();
+        self.server.closeClients();
+        self.clients.stop();
+        self.listener.close(testing.io);
+        self.server.deinit();
+        try self.emulation_result;
+    }
+};
+
+test "observable run: starts without a client, a client detaches without ending it, another attaches and ends it" {
+    var run: ObservedRun = undefined;
+    const port = try run.start();
+    // Nobody connected: the run goes on.
+    try run.waitCycles(1_000_000);
+
+    var first: Client = undefined;
+    try first.connect(port);
+    _ = try successBody(&first, try first.request("initialize", .{ .adapterID = "c2kemu" }));
+    // A launch does not apply to the run of the command line.
+    try testing.expect(!(try first.response(try first.request("launch", .{ .program = "led_blink.out" }))).get("success").?.bool);
+    _ = try successBody(&first, try first.request("attach", .{ .stop_on_entry = false }));
+    _ = try first.event("initialized");
+    // The run is going on: nothing to release.
+    _ = try successBody(&first, try first.request("configurationDone", null));
+
+    // One client at a time: another connection is closed at once.
+    var second: Client = undefined;
+    try second.connect(port);
+    _ = second.request("initialize", .{ .adapterID = "c2kemu" }) catch {};
+    if (second.next()) |_| return error.TestUnexpectedResult else |_| {}
+    second.deinit();
+
+    // Stopped at a breakpoint where the CPU is.
+    _ = try successBody(&first, try first.request("pause", .{ .threadId = thread_id }));
+    try testing.expectEqualStrings("pause", (try first.event("stopped")).get("body").?.object.get("reason").?.string);
+    const frame = try topFrame(&first);
+    const pc = frame.get("instructionPointerReference").?.string;
+    const set = try successBody(&first, try first.request("setInstructionBreakpoints", .{ .breakpoints = .{.{ .instructionReference = pc }} }));
+    try testing.expect(set.get("breakpoints").?.array.items[0].object.get("verified").?.bool);
+    try testing.expectEqual(1, run.breakpointCount());
+
+    // Detach: the run resumes without the client's breakpoint, and goes on.
+    _ = try successBody(&first, try first.request("disconnect", null));
+    try testing.expectError(error.EndOfStream, first.next());
+    first.deinit();
+    const detached_at = run.cycles.load(.acquire);
+    try run.waitCycles(detached_at + 1_000_000);
+    try testing.expectEqual(0, run.breakpointCount());
+
+    // Attach again, then end the run.
+    var third: Client = undefined;
+    try third.connect(port);
+    defer third.deinit();
+    _ = try successBody(&third, try third.request("initialize", .{ .adapterID = "c2kemu" }));
+    _ = try successBody(&third, try third.request("attach", .{ .stop_on_entry = false }));
+    _ = try third.event("initialized");
+    _ = try successBody(&third, try third.request("configurationDone", null));
+    _ = try successBody(&third, try third.request("pause", .{ .threadId = thread_id }));
+    try testing.expectEqualStrings("pause", (try third.event("stopped")).get("body").?.object.get("reason").?.string);
+    const disconnect_seq = try third.request("disconnect", .{ .terminateDebuggee = true });
+    _ = try third.event("exited");
+    _ = try third.event("terminated");
+    _ = try successBody(&third, disconnect_seq);
+    try run.finish();
+    try testing.expect(run.cycles.load(.acquire) < ObservedRun.max_cycles);
+}
+
+test "observable run: a client gone without disconnect leaves a stopped run going" {
+    var run: ObservedRun = undefined;
+    const port = try run.start();
+    var first: Client = undefined;
+    try first.connect(port);
+    _ = try successBody(&first, try first.request("initialize", .{ .adapterID = "c2kemu" }));
+    _ = try successBody(&first, try first.request("attach", .{ .stop_on_entry = false }));
+    _ = try first.event("initialized");
+    _ = try successBody(&first, try first.request("configurationDone", null));
+    _ = try successBody(&first, try first.request("pause", .{ .threadId = thread_id }));
+    _ = try first.event("stopped");
+    // Killed: the connection just closes.
+    first.deinit();
+    const stopped_at = run.cycles.load(.acquire);
+    try run.waitCycles(stopped_at + 1_000_000);
+
+    var second: Client = undefined;
+    try second.connect(port);
+    defer second.deinit();
+    _ = try successBody(&second, try second.request("initialize", .{ .adapterID = "c2kemu" }));
+    _ = try successBody(&second, try second.request("attach", .{ .stop_on_entry = false }));
+    _ = try second.event("initialized");
+    // `terminate` ends the run whatever the mode.
+    const terminate_seq = try second.request("terminate", null);
+    _ = try second.event("exited");
+    _ = try second.event("terminated");
+    _ = try successBody(&second, terminate_seq);
+    try run.finish();
 }

@@ -34,8 +34,8 @@
     // internet connectivity.
     .dependencies = .{
         .zig_easy_cli = .{
-            .url = "https://github.com/Hedwyn/zig-easy-cli/archive/470ff6636a9fe1594ed7b7b5f52368fdd3b80f0b.tar.gz",
-            .hash = "zig_easy_cli-0.1.0-PbQFTN_qAQD6loF7R6Ff1gn1YnDW7jkVGIpPIrQHFAkD",
+            .url = "https://github.com/Hedwyn/zig-easy-cli/archive/9a013fb9dfdaf77c15ad2add803b95917a5f8313.tar.gz",
+            .hash = "zig_easy_cli-0.1.0-PbQFTGv6AQBZwA3ZCaVhaqIwfrCxhRVx7TszIxX-jgdR",
         },
         .canzig = .{
             .url = "git+https://github.com/Hedwyn/canzig#da0b3e56ed03e9f2ec9374d6edd53ddf83baca91",
