@@ -23,7 +23,8 @@
 //!
 //! A host frame handled after its due time (`Lag`) means the host sees wrong
 //! timing. Nothing recovers from it, but bridges report it to a `LagHandler`;
-//! `LagLog`, the default one, writes rate-limited warnings.
+//! `LagLog`, the default one, logs rate-limited warnings (`std.log`, scope
+//! `.pacing`).
 //!
 //! @date: 05.11.2026
 //! @author: Baptiste Pestourie
@@ -179,23 +180,25 @@ const max_read_wait: Io.Duration = .fromMicroseconds(500);
 /// Time between two calls of the idle hook during a wait.
 const idle_period: Io.Duration = .fromMilliseconds(1);
 
-/// Default lag handler: warnings on `out`. The first late frame after a
-/// second without any is reported at once; later ones are summed up, at most
-/// one summary per second while frames stay late.
+/// Default lag handler: warnings through `std.log`, scope `.pacing`. The first
+/// late frame after a second without any is reported at once; later ones are
+/// summed up, at most one summary per second while frames stay late.
 pub const LagLog = struct {
     io: Io,
-    out: *Io.Writer,
     /// Prefix of every warning, e.g. `can MCANA`.
     name: []const u8,
+    /// Receives the warnings instead of `std.log` when set (tests).
+    capture: ?*Io.Writer = null,
     last_warning: ?Io.Timestamp = null,
     last_lag: ?Io.Timestamp = null,
     /// Late frames since the last warning, by direction, and the largest
     /// lateness among them.
     pending: std.EnumArray(Lag.Direction, u64) = .initFill(0),
     pending_max_ps: u64 = 0,
-    /// First output error. Warnings are lost, the run goes on.
+    /// First `capture` error. Warnings are lost, the run goes on.
     err: ?Io.Writer.Error = null,
 
+    const log = std.log.scoped(.pacing);
     const period: Io.Duration = .fromSeconds(1);
 
     pub fn handler(self: *LagLog) LagHandler {
@@ -234,35 +237,41 @@ pub const LagLog = struct {
         return start.durationTo(wall).nanoseconds >= period.nanoseconds;
     }
 
+    /// Renders the message with `writeFn`, then logs it as one warning.
     fn output(self: *LagLog, comptime writeFn: anytype, args: anytype) void {
-        @call(.auto, writeFn, args) catch |err| {
+        var buffer: [256]u8 = undefined;
+        var message: Io.Writer = .fixed(&buffer);
+        @call(.auto, writeFn, args ++ .{&message}) catch |err| {
             self.err = self.err orelse err;
             return;
         };
-        self.out.flush() catch |err| {
-            self.err = self.err orelse err;
-        };
+        if (self.capture) |capture| {
+            capture.print("warning: {s}\n", .{message.buffered()}) catch |err| {
+                self.err = self.err orelse err;
+            };
+            return;
+        }
+        log.warn("{s}", .{message.buffered()});
     }
 
-    fn writeLag(self: *LagLog, lag: Lag) Io.Writer.Error!void {
-        try self.out.print("warning: {s}: {s} ", .{ self.name, switch (lag.direction) {
+    fn writeLag(self: *LagLog, lag: Lag, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{s}: {s} ", .{ self.name, switch (lag.direction) {
             .rx => "host frame delivered",
             .tx => "frame sent to the host",
         } });
-        try timebase.formatSeconds(lag.lateness_ps, self.out);
-        try self.out.writeAll(" past its due time (emulated ");
-        try timebase.formatSeconds(lag.now_ps, self.out);
-        try self.out.writeAll(")\n");
+        try timebase.formatSeconds(lag.lateness_ps, w);
+        try w.writeAll(" past its due time (emulated ");
+        try timebase.formatSeconds(lag.now_ps, w);
+        try w.writeAll(")");
     }
 
-    fn writeSummary(self: *LagLog) Io.Writer.Error!void {
-        try self.out.print("warning: {s}: late since the last warning: {d} tx (sent to the host), {d} rx (delivered to the target), max ", .{
+    fn writeSummary(self: *LagLog, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{s}: late since the last warning: {d} tx (sent to the host), {d} rx (delivered to the target), max ", .{
             self.name,
             self.pending.get(.tx),
             self.pending.get(.rx),
         });
-        try timebase.formatSeconds(self.pending_max_ps, self.out);
-        try self.out.writeAll("\n");
+        try timebase.formatSeconds(self.pending_max_ps, w);
     }
 };
 
@@ -436,7 +445,7 @@ test "waits for the wall clock to reach the slice end, counts late slices" {
 test "lag log: first late frame at once, then one summary per second while frames stay late" {
     var buffer: [1024]u8 = undefined;
     var out: Io.Writer = .fixed(&buffer);
-    var log: LagLog = .{ .io = std.testing.io, .out = &out, .name = "can MCANA" };
+    var log: LagLog = .{ .io = std.testing.io, .capture = &out, .name = "can MCANA" };
     const ms = std.time.ns_per_ms;
     log.record(.{ .direction = .tx, .lateness_ps = 2_000_000_000, .now_ps = 5_000_000_000 }, .fromNanoseconds(0));
     log.record(.{ .direction = .tx, .lateness_ps = 3_000_000_000, .now_ps = 6_000_000_000 }, .fromNanoseconds(400 * ms));

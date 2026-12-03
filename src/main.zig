@@ -175,7 +175,6 @@ pub fn main(init: std.process.Init) !void {
     if (observable) return serveAttachable(io, arena, out, init.environ_map, config, .{
         .name = params.options.name orelse "",
         .ui = params.options.ui,
-        .lag_to_stderr = exports_to_stdout,
     });
     if (params.options.name != null) {
         try out.print("--name names an observable run: --observable, --ui or {s}=1\n", .{observable_variable});
@@ -188,12 +187,8 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     }
-    // Lag warnings are written by the I/O thread: own writer, so that it does not
-    // share `out` with the emulation thread. One write per warning.
-    var lag_buffer: [512]u8 = undefined;
-    var lag_file_writer: Io.File.Writer = .initStreaming(if (exports_to_stdout) .stderr() else .stdout(), io, &lag_buffer);
     var failure: Failure = .{};
-    var session: Session = .{ .out = out, .lag_out = &lag_file_writer.interface, .failure = &failure };
+    var session: Session = .{ .out = out, .failure = &failure };
     runSession(io, arena, config, &session) catch |err| switch (err) {
         error.SetupFailed => {
             try out.print("{s}\n", .{failure.message()});
@@ -232,8 +227,6 @@ const Failure = struct {
 const Session = struct {
     /// Text output.
     out: *Io.Writer,
-    /// Lag warnings, written by the host I/O thread.
-    lag_out: *Io.Writer,
     failure: *Failure,
     /// Set when a debugger drives the run.
     dap: ?*emu.dap.Server = null,
@@ -406,7 +399,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     if (options.can) |text| {
         const specs = try emu.data_backends.parsePatterns(arena, text);
         for (specs) |spec| {
-            const bridge = openCanBridge(io, out, arena, &periph, &can_network, spec, options.real_time_mode != .fast, options.can_bit_rate) catch |err| switch (err) {
+            const bridge = openCanBridge(io, arena, &periph, &can_network, spec, options.real_time_mode != .fast, options.can_bit_rate) catch |err| switch (err) {
                 error.UnknownModule => {
                     const set = &device.peripherals;
                     if (set.mcan.len != 0 and set.dcan.len != 0) {
@@ -751,7 +744,6 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .sampler = if (session.dap != null) &live_sampler else null,
         .observable = session.observable,
     };
-    for (bridges.items) |bridge| bridge.lag_log.out = session.lag_out;
     if (paced) for (bridges.items) |bridge| {
         bridge.node.timing = .{
             .pacer = &pacer,
@@ -978,8 +970,6 @@ fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *co
 
     var output_buffer: [4096]u8 = undefined;
     var output: dap.Server.OutputWriter = .init(&server, "stdout", &output_buffer);
-    var lag_buffer: [512]u8 = undefined;
-    var lag_output: dap.Server.OutputWriter = .init(&server, "stderr", &lag_buffer);
     while (server.waitStart()) |start| {
         var failure: Failure = .{};
         const config = switch (server.mode) {
@@ -991,7 +981,6 @@ fn serveDebugger(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *co
         };
         var session: Session = .{
             .out = &output.interface,
-            .lag_out = &lag_output.interface,
             .failure = &failure,
             .dap = &server,
             .stdout_taken = spec == .stdio,
@@ -1014,7 +1003,6 @@ const Observable = struct {
     name: []const u8,
     /// `--ui`: the run opens the UI on itself.
     ui: bool = false,
-    lag_to_stderr: bool,
 };
 
 /// Runs the command line's program for debuggers that attach to it and
@@ -1089,13 +1077,8 @@ fn serveAttachable(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *
     // Observable runs keep their terminal output; attached debuggers get it too.
     var output_buffer: [4096]u8 = undefined;
     var output: dap.Server.OutputWriter = .init(&server, "stdout", &output_buffer);
-    var lag_buffer: [512]u8 = undefined;
-    var lag_output: dap.Server.OutputWriter = .init(&server, "stderr", &lag_buffer);
-    var lag_file_buffer: [512]u8 = undefined;
-    var lag_file_writer: Io.File.Writer = .initStreaming(if (observable != null and observable.?.lag_to_stderr) .stderr() else .stdout(), io, &lag_file_buffer);
     if (observable != null) {
         output.mirror = out;
-        lag_output.mirror = &lag_file_writer.interface;
     }
     defer server.closeClients();
     while (true) {
@@ -1107,7 +1090,6 @@ fn serveAttachable(io: Io, arena: std.mem.Allocator, out: *Io.Writer, environ: *
         }
         var session: Session = .{
             .out = &output.interface,
-            .lag_out = &lag_output.interface,
             .failure = &failure,
             .dap = &server,
             .observable = observable != null,
@@ -1491,7 +1473,7 @@ fn canOpenErrorText(err: anyerror) []const u8 {
 /// Opens the bridge of `spec`, `<module>:<interface>`.
 /// `timestamps`: host frames stamped with their receive time (kernel or driver).
 /// `bit_rate`: host channel bit rate in bit/s, used by backends that set it (PCAN).
-fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, network: *emu.can_network.Network, spec: []const u8, timestamps: bool, bit_rate: u32) !*CanBridge {
+fn openCanBridge(io: Io, arena: std.mem.Allocator, periph: *emu.peripherals.Peripherals, network: *emu.can_network.Network, spec: []const u8, timestamps: bool, bit_rate: u32) !*CanBridge {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return error.InvalidSpec;
     const module = spec[0..colon];
     const interface = spec[colon + 1 ..];
@@ -1505,7 +1487,7 @@ fn openCanBridge(io: Io, out: *Io.Writer, arena: std.mem.Allocator, periph: *emu
         .interface = interface,
         .host = try .open(interface, timestamps, bit_rate),
         .node = undefined,
-        .lag_log = .{ .io = io, .out = out, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
+        .lag_log = .{ .io = io, .name = try std.fmt.allocPrint(arena, "can {s}", .{bus_name}) },
     };
     bridge.node = .init(.of(emu.vbus.can_host.HostCan, &bridge.host));
     try bridge.node.attach(arena, bridge.bus);
