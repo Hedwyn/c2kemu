@@ -566,7 +566,8 @@ pub const Session = struct {
         }
     }
 
-    /// Reads messages until the response to `seq`, dispatching the events met; returns its text.
+    /// Reads messages until the response to `seq`, dispatching the events and other responses met;
+    /// returns its text.
     /// A failed response is an error with its message kept.
     fn expectResponse(self: *Session, connection: *transport.Connection, seq: u32) ![]u8 {
         while (true) {
@@ -583,7 +584,10 @@ pub const Session = struct {
                 self.gpa.free(bytes);
                 continue;
             }
+            // Panels send their requests as soon as the state is set, which
+            // can be before the handshake ends: their responses go to them.
             if ((intOf(object.get("request_seq")) orelse -1) != seq) {
+                self.dispatch(bytes);
                 self.gpa.free(bytes);
                 continue;
             }
