@@ -10,6 +10,7 @@
 #   make closed-loop-plant       docs/tutorials/closed-loop-plant.md: emulator + firmware
 #   make closed-loop-plant-ui    same, then opens the live UI on the plant board
 #   make closed-loop-can-ui      same, on the board with the CAN panel (board_can.toml)
+#   make control-loop-ui         firmware + emulator, then the live UI with Inputs and Board panels (docs/how-to/ui.md)
 
 ZIG      ?= zig
 OPTIMIZE ?= ReleaseFast
@@ -24,9 +25,11 @@ CLOSED_LOOP_PLUGINS  := plugins/eeprom_24xx/eeprom_24xx.zig \
                         plugins/examples/buck_plant.zig \
                         plugins/examples/buck_plant.c
 
+CONTROL_UI_PLUGINS   := plugins/eeprom_24xx/eeprom_24xx.zig
+
 PLANT_BOARD ?= $(CONTROL_DIR)/board_plant.toml
 
-.PHONY: led-blink can-echo co-simulation control-loop closed-loop-plant closed-loop-plant-ui closed-loop-can-ui control-loop-firmware
+.PHONY: led-blink can-echo co-simulation control-loop closed-loop-plant closed-loop-plant-ui closed-loop-can-ui control-loop-ui control-loop-firmware
 
 led-blink:
 	$(MAKE) -C examples/led_blink
@@ -56,3 +59,8 @@ closed-loop-plant-ui: control-loop-firmware
 # Same, on the board with the CAN panel: telemetry decoded, setpoint sent from the UI.
 closed-loop-can-ui: PLANT_BOARD := $(CONTROL_DIR)/board_can.toml
 closed-loop-can-ui: closed-loop-plant-ui
+
+# No plant: the UI drives the current sense with a slider (Inputs panel) and draws an LED and a button (Board panel).
+control-loop-ui: control-loop-firmware
+	$(ZIG) build -Doptimize=$(OPTIMIZE) $(addprefix -Dplugin=,$(CONTROL_UI_PLUGINS)) install ui
+	zig-out/bin/c2kemu-ui $(CONTROL_FIRMWARE) --board $(CONTROL_DIR)/board_ui.toml
