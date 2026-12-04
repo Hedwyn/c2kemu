@@ -63,9 +63,10 @@ pub const Graph = struct {
 /// A graph and what holds its text.
 pub const Loaded = json.Parsed(Graph);
 
-/// Parses a `c2k/system/graph` body; null when it is not one.
+/// Parses a `c2k/system/graph` body; null when it is not one. Strings are copied: the caller frees `body`
+/// while the graph lives on (by default a string without escapes would point into `body`).
 pub fn parse(gpa: std.mem.Allocator, body: []const u8) ?Loaded {
-    return json.parseFromSlice(Graph, gpa, body, .{ .ignore_unknown_fields = true }) catch null;
+    return json.parseFromSlice(Graph, gpa, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
 }
 
 pub const Edge = enum { left, right, top, bottom };
