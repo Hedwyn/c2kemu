@@ -79,6 +79,7 @@ pub const lockstep = @import("lockstep/root.zig");
 pub const ui_inputs = @import("ui_inputs.zig");
 pub const ui_file = @import("ui_file.zig");
 pub const board = @import("board/root.zig");
+pub const system_graph = @import("board/system_graph.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

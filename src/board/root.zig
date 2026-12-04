@@ -156,6 +156,8 @@ pub const CanNode = struct {
     sender: ?*ui_can.Sender = null,
     /// File the received frames of a scripted node are logged to.
     log_path: ?[]const u8 = null,
+    /// The candump file a scripted node replays.
+    script_path: ?[]const u8 = null,
 };
 
 /// Observer on the CAN bus of a module (participant with role `tap`).
@@ -172,6 +174,29 @@ pub const ScaleEntry = struct {
 };
 
 const CanRate = struct { bus: []const u8, rate: u32 };
+
+/// How a model instance is attached to the board.
+pub const Attachment = enum { analog_input, gpio_input, gpio_tap, analog_tap, i2c_target, i2c_tap, can_node, can_tap };
+
+/// A model instance declared by the board file (`[analog]` entry with a plugin source, or `[[participant]]`),
+/// kept for the system view: the instances themselves do not say what they were declared as.
+pub const PluginUse = struct {
+    model: []const u8,
+    attachment: Attachment,
+    /// What it is attached to: analog pin groups (`A2/B6`), `GPIO<n>`, analog outputs (`DACA`), an I2C bus or a CAN module.
+    ports: []const []const u8,
+    /// I2C target address.
+    address: ?u8 = null,
+    params: *const toml.Table,
+};
+
+/// Shape of a constant or square-wave source of a `[gpio]` entry.
+pub const GpioShape = union(enum) {
+    constant: bool,
+    square: struct { freq_hz: u32, duty_pct: u8 },
+};
+
+pub const GpioDeclaration = struct { pin: u8, shape: GpioShape };
 
 pub const Board = struct {
     /// Owns the board, its model instances and its tables.
@@ -203,6 +228,12 @@ pub const Board = struct {
     /// Bit rates set by `[[can]]` entries, one per bus.
     can_rates: []const CanRate = &.{},
     participant_count: usize = 0,
+    /// The file has a `[clock]` section.
+    clock_declared: bool = false,
+    /// Model instances, in file order.
+    plugin_uses: std.ArrayList(PluginUse) = .empty,
+    /// The sources of `[gpio]`, in file order.
+    gpio_declarations: std.ArrayList(GpioDeclaration) = .empty,
     /// Run by `destroy`, last registered first.
     cleanups: std.ArrayList(models.Cleanup) = .empty,
 
@@ -337,6 +368,7 @@ pub const Board = struct {
         self.i2c_buses = try arena.alloc(i2c.Bus, instances.len);
         for (self.i2c_buses, instances) |*bus, entry| bus.* = .init(entry.name);
         if (try root.subTable("clock")) |table| {
+            self.clock_declared = true;
             const clock: toml.Fields = .{ .table = table, .diag = diag, .context = "clock" };
             if (try clock.integer("xtal_hz")) |hz| {
                 xtal_hz = std.math.cast(u64, hz) orelse return diag.fail(table.find("xtal_hz").?.line, "clock.xtal_hz: negative frequency", .{});
@@ -447,7 +479,7 @@ pub const Board = struct {
             };
             node.record = false;
             node.log_interface = module_name;
-            try nodes.append(arena, .{ .bus = module_name, .node = .of(can_scripted.ScriptedNode, node), .scripted = node, .log_path = log_path });
+            try nodes.append(arena, .{ .bus = module_name, .node = .of(can_scripted.ScriptedNode, node), .scripted = node, .log_path = log_path, .script_path = script_path });
         }
         self.can_rates = rates.items;
         // Plugin nodes, added by the participants, come after.
@@ -484,12 +516,17 @@ pub const Board = struct {
             entry.used = true;
             const pin = try self.gpioPin(entry.key, "gpio", entry.line, diag);
             const context = try std.fmt.allocPrint(arena, "gpio.{s}", .{entry.key});
+            var shape: GpioShape = undefined;
             const driver: gpio_input.Driver = switch (entry.value) {
                 .integer => |level| blk: {
                     if (level != 0 and level != 1) return diag.fail(entry.line, "{s}: expected 0 or 1, got {d}", .{ context, level });
+                    shape = .{ .constant = level == 1 };
                     break :blk try self.constantDriver(level == 1);
                 },
-                .boolean => |level| try self.constantDriver(level),
+                .boolean => |level| blk: {
+                    shape = .{ .constant = level };
+                    break :blk try self.constantDriver(level);
+                },
                 .table => |sub| blk: {
                     const fields: toml.Fields = .{ .table = sub, .diag = diag, .context = context };
                     const freq = try fields.integer("freq_hz") orelse return diag.fail(sub.line, "{s}: missing 'freq_hz'", .{context});
@@ -504,11 +541,13 @@ pub const Board = struct {
                         return diag.fail(sub.find("freq_hz").?.line, "{s}.freq_hz: {d} Hz is too fast for the time resolution", .{ context, freq });
                     const stored = try arena.create(gpio_input.Square);
                     stored.* = wave;
+                    shape = .{ .square = .{ .freq_hz = @intCast(freq), .duty_pct = @intCast(duty) } };
                     break :blk .of(gpio_input.Square, stored);
                 },
                 else => return diag.fail(entry.line, "{s}: expected 0, 1 or a table, got {s}", .{ context, entry.value.typeName() }),
             };
             try self.attachGpioInput(pin, driver, "gpio", entry.line, diag);
+            try self.gpio_declarations.append(arena, .{ .pin = pin, .shape = shape });
         }
     }
 
@@ -751,6 +790,7 @@ pub const Board = struct {
         const build_fn = model.analog_input orelse return diag.fail(sub.line, "model '{s}' cannot drive an analog pin", .{model_name});
         const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
         const driver = try self.instantiate(analog_mod.Driver, build_fn, model, params, sub.line);
+        try self.recordUse(model_name, .analog_input, &.{pin}, null, params_table);
         self.participant_count += 1;
         const pin_z = try arena.allocSentinel(u8, pin.len, 0);
         @memcpy(pin_z, pin);
@@ -908,6 +948,7 @@ pub const Board = struct {
             const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
             const driver = try self.instantiate(gpio_input.Driver, build_fn, model, params, table.line);
             try self.attachGpioInput(pin, driver, "participant", bus_line, diag);
+            try self.recordUse(model_name, .gpio_input, &.{bus_name["gpio.".len..]}, null, params_table);
             self.participant_count += 1;
             return;
         }
@@ -940,12 +981,14 @@ pub const Board = struct {
             i2c_bus.attach(target_address, target) catch
                 return diag.fail(table.line, "address 0x{x:0>2} of {s} already taken", .{ target_address, bus_name });
             i2c_bus.setFault(target_address, fault);
+            try self.recordUse(model_name, .i2c_target, &.{bus_name["i2c.".len..]}, target_address, params_table);
         } else if (std.mem.eql(u8, role_name, "tap")) {
             if (address != null) return diag.fail(table.find("address").?.line, "participant.address: taps have no address", .{});
             if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: taps have no fault", .{});
             const build_fn = model.i2c_tap orelse return diag.fail(table.line, "model '{s}' cannot be an I2C tap", .{model_name});
             const tap = try self.instantiate(i2c.Tap, build_fn, model, params, table.line);
             try i2c_bus.attachTap(arena, tap);
+            try self.recordUse(model_name, .i2c_tap, &.{bus_name["i2c.".len..]}, null, params_table);
         } else {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for an I2C bus (target, tap)", .{role_name});
         }
@@ -1017,6 +1060,7 @@ pub const Board = struct {
             const name_z = try arena.dupeSentinel(u8, name, 0);
             try self.taps.add(arena, if (kind == .gpio) "gpio" else "dac", name_z, tap);
         }
+        try self.recordUse(model_name, if (kind == .gpio) .gpio_tap else .analog_tap, names.items, null, params_table);
         self.participant_count += 1;
     }
 
@@ -1052,6 +1096,7 @@ pub const Board = struct {
             @memcpy(nodes[0..self.can_nodes.len], self.can_nodes);
             nodes[self.can_nodes.len] = .{ .bus = module_name, .node = node };
             self.can_nodes = nodes;
+            try self.recordUse(model_name, .can_node, &.{module_name}, null, params_table);
         } else if (std.mem.eql(u8, role, "tap")) {
             const build_fn = model.can_tap orelse return diag.fail(table.line, "model '{s}' cannot be a CAN tap", .{model_name});
             const tap = try self.instantiate(can_bus.Tap, build_fn, model, params, table.line);
@@ -1059,6 +1104,7 @@ pub const Board = struct {
             @memcpy(taps[0..self.can_taps.len], self.can_taps);
             taps[self.can_taps.len] = .{ .bus = module_name, .tap = tap };
             self.can_taps = taps;
+            try self.recordUse(model_name, .can_tap, &.{module_name}, null, params_table);
         } else {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for a CAN bus (node, tap)", .{role_name});
         }
@@ -1072,6 +1118,11 @@ pub const Board = struct {
             for (list) |entry| if (std.mem.eql(u8, entry.name, name)) return true;
         }
         return false;
+    }
+
+    fn recordUse(self: *Board, model: []const u8, attachment: Attachment, ports: []const []const u8, address: ?u8, params: *const toml.Table) !void {
+        const arena = self.arena.allocator();
+        try self.plugin_uses.append(arena, .{ .model = model, .attachment = attachment, .ports = try arena.dupe([]const u8, ports), .address = address, .params = params });
     }
 
     /// Builds a model instance; its parameters must all be read.

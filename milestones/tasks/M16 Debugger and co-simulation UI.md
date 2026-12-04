@@ -42,6 +42,8 @@ Sub-milestones:
 * [[M16.13 Observable headless runs]]: attach the UI to a run started headless, detach, attach again.
 * [[M16.14 Layout files and panel defaults]]: layout files saved and loaded by the user; panels with nothing to show hidden by default.
 * [[M16.15 UI file]]: `[ui]` and `[[component]]` move out of the board file into `ui.toml`.
+* [[M16.17 System view panel]]: diagram of the device and of what the board file wires to it, with live values.
+* [[M16.18 Plugin manifest]]: optional compile-time manifest that lets plugins describe themselves to the System view.
 
 Order: M16.1 then M16.3; M16.2, M16.4 and M16.5 after M16.3, in any order; M16.6 and M16.7 need M16.5's watch
 widgets; M16.8 and M16.9 last.

@@ -109,6 +109,8 @@ kanban-plugin: board
 - [ ] [[M16 Debugger and co-simulation UI]] #M16
 - [ ] [[M16.15 UI file]] #M16
 - [ ] [[M16.16 UI file signals and view]] #M16
+- [ ] [[M16.17 System view panel]] #M16
+- [ ] [[M16.18 Plugin manifest]] #M16
 - [ ] [[M16.6 Source view]] #M16
 - [ ] CAN panel follow-ups of [[M16.11 CAN log and command panel]]: DBC databases, big endian signal position of KCD files unchecked against files from other tools (read as the most significant bit, DBC style; the format text speaks of the least significant bit), `c2k/can/send` answers success before the frame is moved to the node and drops it when the node queue is full, multiplexed signals skipped, FD frames sent but not exercised, resend from a log row #M16
 - [ ] Source view follow-ups of [[M16.6 Source view]]: no click-driven test (checked by screenshots; gutter path exercised through `--break`), DWARF overlay limited to go-to-definition of functions (`c2k/locate`; no colouring of globals/locals/enums, no go-to for variables), disassembly coloured by the assembly lexer instead of decoder operands, no FreeType rasterizer, run to cursor and frame selection not exercised by hand, find highlights only the current match #M16
