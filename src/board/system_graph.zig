@@ -116,9 +116,18 @@ pub const Graph = struct {
     }
 };
 
+/// A CAN module bridged to a host interface by `--can`.
+pub const HostCan = struct { module: []const u8, interface: []const u8 };
+
 /// Builds the graph of `board` and the UI file `ui` loaded on it.
 pub fn build(gpa: Allocator, board: *const Board, ui: ui_file.Loaded) Allocator.Error!Graph {
-    var builder: Builder = .{ .arena = .init(gpa), .board = board, .ui = ui };
+    return buildWithHosts(gpa, board, ui, &.{});
+}
+
+/// As `build`, with the host CAN interfaces of the run drawn on the buses they are bridged to. `module` is the
+/// module name as the device spells it (`MCANA`).
+pub fn buildWithHosts(gpa: Allocator, board: *const Board, ui: ui_file.Loaded, hosts: []const HostCan) Allocator.Error!Graph {
+    var builder: Builder = .{ .arena = .init(gpa), .board = board, .ui = ui, .hosts = hosts };
     errdefer builder.arena.deinit();
     return builder.run();
 }
@@ -155,6 +164,7 @@ const Builder = struct {
     arena: std.heap.ArenaAllocator,
     board: *const Board,
     ui: ui_file.Loaded,
+    hosts: []const HostCan = &.{},
     connectors: std.ArrayList(ConnectorBuild) = .empty,
     nodes: std.ArrayList(NodeBuild) = .empty,
     wires: std.ArrayList(Wire) = .empty,
@@ -584,6 +594,12 @@ const Builder = struct {
             if (entry.script_path) |path| try self.nodeFact(block, "Script", path);
             if (entry.log_path) |path| try self.nodeFact(block, "Log", path);
             if (entry.sender != null) try self.nodeFact(block, "Node", "acknowledges, sends for the UI");
+            try self.wire(block, index, .both);
+        }
+        for (self.hosts) |host| {
+            const index = try self.busConnector(host.module);
+            const block = try self.node(.bus, host.interface);
+            try self.nodeFact(block, "Host CAN", try self.print("{s} <-> {s}", .{ host.module, host.interface }));
             try self.wire(block, index, .both);
         }
         for (self.ui.can.buses) |name| {
@@ -1035,4 +1051,20 @@ test "a plugin without a manifest draws as a block named after its model" {
     const block = graph.nodes[nodeIndex(&graph, .plugin, "plant").?];
     try testing.expectEqual(null, block.display_name);
     try testing.expectEqual(@as(usize, 0), block.flows.len);
+}
+
+test "a host CAN interface is a block on the bus it is bridged to" {
+    const board = try loadBoard(board_head ++ "[[can]]\nbus = 'CANA'\n");
+    defer board.destroy();
+    var graph = try buildWithHosts(testing.allocator, board, .{}, &.{.{ .module = "CANA", .interface = "can0" }});
+    defer graph.deinit();
+    const host = nodeIndex(&graph, .bus, "can0").?;
+    try testing.expectEqualStrings("CANA <-> can0", factOf(graph.nodes[host].facts, "Host CAN").?);
+    try testing.expectEqual(Direction.both, wireOf(&graph, host, "bus.CANA").?.direction);
+    // The bus port is shared with the node of the file.
+    var ports: usize = 0;
+    for (graph.connectors) |item| {
+        if (std.mem.eql(u8, item.key, "bus.CANA")) ports += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ports);
 }

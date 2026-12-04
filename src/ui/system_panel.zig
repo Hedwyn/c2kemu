@@ -222,7 +222,7 @@ pub const Panel = struct {
         defer list.popClipRect();
         const shown = under orelse self.pinned;
         self.drawWires(list, graph, placement, origin, shown);
-        self.drawChip(list, graph, placement, origin);
+        self.drawChip(list, graph, placement, origin, shown);
         self.drawFlows(list, graph, placement, origin, shown);
         for (graph.connectors, 0..) |connector, index| {
             const value = liveValue(session, connector);
@@ -301,6 +301,7 @@ pub const Panel = struct {
             const lit = if (shown) |item| switch (item) {
                 .connector => |index| index == wire.connector,
                 .node => |index| index == wire.node,
+                .chip => false,
             } else false;
             const thickness: f32 = if (node.kind == .bus) 3 else 1.5;
             const color = abgr(nodeColor(node.kind), if (lit) 1 else 0.55);
@@ -329,20 +330,19 @@ pub const Panel = struct {
         }
     }
 
-    fn drawChip(self: *Panel, list: zgui.DrawList, graph: model.Graph, placement: model.Placement, origin: [2]f32) void {
+    fn drawChip(self: *Panel, list: zgui.DrawList, graph: model.Graph, placement: model.Placement, origin: [2]f32, shown: ?model.Hit) void {
         const rect = self.screenRect(origin, placement.chip);
         list.addRectFilled(.{ .pmin = rect.min, .pmax = rect.max, .col = abgr(0x222731, 1), .rounding = 6 });
-        list.addRect(.{ .pmin = rect.min, .pmax = rect.max, .col = abgr(0x3a4050, 1), .rounding = 6, .thickness = 2 });
+        list.addRect(.{ .pmin = rect.min, .pmax = rect.max, .col = if (shown != null and shown.? == .chip) abgr(0xffffff, 1) else abgr(0x3a4050, 1), .rounding = 6, .thickness = 2 });
         const centre_x = (rect.min[0] + rect.max[0]) / 2;
-        var y = (rect.min[1] + rect.max[1]) / 2 - row_height * (1 + @as(f32, @floatFromInt(graph.chip.facts.len))) / 2;
+        var y = (rect.min[1] + rect.max[1]) / 2 - row_height;
         centred(list, centre_x, y, graph.chip.name, abgr(0xe6e8ee, 1));
         y += row_height;
         if (self.view.scale < 0.45) return;
-        var line: [96]u8 = undefined;
+        // Only the package is drawn; the other facts are for the inspector.
         for (graph.chip.facts) |item| {
-            const text = std.fmt.bufPrint(&line, "{s}: {s}", .{ item.key, item.value }) catch continue;
-            centred(list, centre_x, y, text, abgr(0x8b91a0, 1));
-            y += row_height;
+            if (!std.mem.eql(u8, item.key, "Package")) continue;
+            centred(list, centre_x, y, item.value, abgr(0x8b91a0, 1));
         }
     }
 
@@ -423,7 +423,7 @@ pub const Panel = struct {
         list.addTextUnformatted(.{ rect.min[0] + pad, rect.min[1] + pad }, abgr(color, 1), node.name());
         var line: [160]u8 = undefined;
         var y = rect.min[1] + pad + row_height;
-        for (node.facts[0..@min(node.facts.len, model.max_block_lines)]) |item| {
+        for (node.facts[0..model.shownLines(node)]) |item| {
             const text = std.fmt.bufPrint(&line, "{s}: {s}", .{ item.key, item.value }) catch continue;
             list.addTextUnformatted(.{ rect.min[0] + pad, y }, abgr(0x8b91a0, 1), text);
             y += row_height;
@@ -454,6 +454,12 @@ pub const Panel = struct {
                 facts = connector.facts;
                 live = liveValue(session, connector);
                 if (connector.kind == .adc) ui_value = uiAnalogInput(inputs, connector.label);
+            },
+            .chip => {
+                title = graph.chip.name;
+                kind = "Device";
+                color = 0xe6e8ee;
+                facts = graph.chip.facts;
             },
             .node => |index| {
                 const node = graph.nodes[index];

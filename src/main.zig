@@ -819,7 +819,9 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     defer if (system_graph) |*graph| graph.deinit();
     if (session.dap) |server| {
         if (board) |b| {
-            system_graph = try emu.system_graph.build(std.heap.smp_allocator, b, ui_loaded);
+            const hosts = try arena.alloc(emu.system_graph.HostCan, bridges.items.len);
+            for (bridges.items, hosts) |bridge, *host| host.* = .{ .module = bridge.module, .interface = bridge.interface };
+            system_graph = try emu.system_graph.buildWithHosts(std.heap.smp_allocator, b, ui_loaded, hosts);
             server.attachSystemGraph(&system_graph.?);
         }
         server.attachDevice(&device.peripherals);
@@ -1450,6 +1452,8 @@ const BridgeDrain = struct {
 /// and the bridge are nodes of the virtual CAN bus of the module.
 const CanBridge = struct {
     bus: *emu.vbus.can.Bus,
+    /// CAN module as the device spells it (`MCANA`), whatever the case of the `--can` argument.
+    module: []const u8,
     interface: []const u8,
     host: emu.vbus.can_host.HostCan,
     node: emu.vbus.can_bridge.HostBridge,
@@ -1512,6 +1516,7 @@ fn openCanBridge(io: Io, arena: std.mem.Allocator, periph: *emu.peripherals.Peri
     const bridge = try arena.create(CanBridge);
     bridge.* = .{
         .bus = &link.bus,
+        .module = bus_name,
         .interface = interface,
         .host = try .open(interface, timestamps, bit_rate),
         .node = undefined,

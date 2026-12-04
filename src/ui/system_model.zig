@@ -125,8 +125,13 @@ const block_gap: f32 = 14;
 const min_chip_side: f32 = 220;
 const chip_margin: f32 = 24;
 
+/// Fact lines a block shows under its title. A bus shows none: its configuration is for the inspector.
+pub fn shownLines(node: Node) usize {
+    return if (node.kind == .bus) 0 else @min(node.facts.len, max_block_lines);
+}
+
 pub fn blockHeight(node: Node) f32 {
-    const lines: f32 = @floatFromInt(@min(node.facts.len, max_block_lines));
+    const lines: f32 = @floatFromInt(shownLines(node));
     return block_padding * 2 + line_height * (1 + lines);
 }
 
@@ -152,6 +157,7 @@ pub const Placement = struct {
 pub const Hit = union(enum) {
     connector: u32,
     node: u32,
+    chip,
 };
 
 /// The point of a connector on the chip side, where the arrows of a flow start and end.
@@ -306,7 +312,7 @@ pub fn place(gpa: std.mem.Allocator, graph: Graph) std.mem.Allocator.Error!Place
     };
 }
 
-/// What is under `point` (diagram units): connectors first, then blocks.
+/// What is under `point` (diagram units): connectors first, then blocks, then the chip.
 pub fn hit(placement: Placement, point: Point) ?Hit {
     for (placement.connector_rects, 0..) |rect, index| {
         if (rect.contains(point)) return .{ .connector = @intCast(index) };
@@ -314,6 +320,7 @@ pub fn hit(placement: Placement, point: Point) ?Hit {
     for (placement.node_rects, 0..) |rect, index| {
         if (rect.contains(point)) return .{ .node = @intCast(index) };
     }
+    if (placement.chip.contains(point)) return .chip;
     return null;
 }
 
@@ -491,6 +498,7 @@ test "hit testing finds connectors, then blocks" {
     const block = placement.node_rects[2].centre();
     try testing.expectEqual(@as(u32, 2), hit(placement, block).?.node);
     try testing.expectEqual(null, hit(placement, .{ .x = -10_000, .y = 0 }));
+    try testing.expectEqual(Hit.chip, hit(placement, placement.chip.centre()).?);
 }
 
 test "the view fits the diagram and zooms around the cursor" {
