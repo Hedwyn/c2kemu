@@ -23,10 +23,12 @@ pub const Facts = struct {
     component_count: u32 = 0,
     /// CAN buses the UI listens to (UI file `can`).
     can_bus_count: u32 = 0,
+    /// Connectors of the system view (what the board and UI files declare around the device).
+    system_item_count: u32 = 0,
 };
 
 /// Panels that depend on the run; any other panel is always available.
-const Dependent = enum { source, stack, locals, breakpoints, flow, postmortem, signals, plot, inputs, board, can };
+const Dependent = enum { source, stack, locals, breakpoints, flow, postmortem, signals, plot, inputs, board, can, system };
 
 /// Why the panel named `name` (a field name of the application's panel enum) has nothing to show, or null
 /// when it has.
@@ -39,6 +41,7 @@ pub fn reason(facts: Facts, name: []const u8) ?[]const u8 {
         .inputs => if (facts.input_count != 0) null else "no `inputs` in the UI file",
         .board => if (facts.component_count != 0) null else "no `[[component]]` in the UI file",
         .can => if (facts.can_bus_count != 0) null else "no `can` in the UI file",
+        .system => if (facts.system_item_count != 0) null else "the board and UI files declare nothing around the device",
     };
 }
 
@@ -91,6 +94,11 @@ test "signal panels need signals" {
         try testing.expect(reason(.{}, name) != null);
         try testing.expectEqual(null, reason(.{ .signal_count = 1 }, name));
     }
+}
+
+test "the system panel needs a declared item" {
+    try testing.expect(reason(.{}, "system") != null);
+    try testing.expectEqual(null, reason(.{ .system_item_count = 1 }, "system"));
 }
 
 test "board panels need their UI file entries" {

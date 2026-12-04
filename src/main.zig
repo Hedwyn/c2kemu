@@ -815,7 +815,13 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         control.exit();
         server.ended(exit_code);
     };
+    var system_graph: ?emu.system_graph.Graph = null;
+    defer if (system_graph) |*graph| graph.deinit();
     if (session.dap) |server| {
+        if (board) |b| {
+            system_graph = try emu.system_graph.build(std.heap.smp_allocator, b, ui_loaded);
+            server.attachSystemGraph(&system_graph.?);
+        }
         server.attachDevice(&device.peripherals);
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         if (pin_inputs_active) server.attachInputs(&pin_inputs);

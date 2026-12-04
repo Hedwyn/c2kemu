@@ -27,6 +27,7 @@ const source_panel = @import("source_panel.zig");
 const peripheral_panel = @import("peripheral_panel.zig");
 const input_panel = @import("input_panel.zig");
 const board_panel = @import("board_panel.zig");
+const system_panel = @import("system_panel.zig");
 const can_panel = @import("can_panel.zig");
 const console_panel = @import("console_panel.zig");
 const memory_panel = @import("memory_panel.zig");
@@ -67,6 +68,7 @@ const Panel = enum(u8) {
     inputs,
     board,
     can,
+    system,
 
     fn title(self: Panel) [:0]const u8 {
         return switch (self) {
@@ -86,6 +88,7 @@ const Panel = enum(u8) {
             .inputs => "Inputs",
             .board => "Board",
             .can => "CAN",
+            .system => "System",
         };
     }
 };
@@ -118,6 +121,7 @@ fn panelIds() layout.PanelIds {
         .inputs = @intFromEnum(Panel.inputs),
         .board = @intFromEnum(Panel.board),
         .can = @intFromEnum(Panel.can),
+        .system = @intFromEnum(Panel.system),
     };
 }
 
@@ -126,14 +130,14 @@ const view_groups = [_]struct { title: [:0]const u8, panels: []const Panel }{
     .{ .title = "Code", .panels = &.{ .source, .flow, .postmortem } },
     .{ .title = "Data", .panels = &.{ .watch, .signals, .locals, .registers, .memory, .peripherals } },
     .{ .title = "Run", .panels = &.{ .console, .breakpoints, .stack } },
-    .{ .title = "Co-simulation", .panels = &.{ .plot, .inputs, .board, .can } },
+    .{ .title = "Co-simulation", .panels = &.{ .plot, .inputs, .board, .can, .system } },
 };
 
 /// Panels of the default tab group of `panel`, tried when a re-enabled panel has no remembered neighbour.
 fn defaultGroup(panel: Panel) []const Panel {
     return switch (panel) {
         .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console => &.{ .stack, .breakpoints, .flow, .memory, .postmortem, .peripherals, .console },
-        .watch, .locals, .registers, .signals, .inputs, .board, .can => &.{ .watch, .locals, .registers, .signals, .inputs, .board, .can },
+        .watch, .locals, .registers, .signals, .inputs, .board, .can, .system => &.{ .watch, .locals, .registers, .signals, .inputs, .board, .can, .system },
         .source, .plot => &.{},
     };
 }
@@ -241,6 +245,7 @@ const App = struct {
     peripherals: peripheral_panel.Panel,
     inputs: input_panel.Panel,
     board: board_panel.Panel = .{},
+    system: system_panel.Panel,
     can: can_panel.Panel,
     /// Per panel, a panel that shared its group when it was hidden: where it goes back to.
     peers: [panel_count]?u8 = @splat(null),
@@ -588,6 +593,7 @@ fn drawPanel(app: *App, panel: Panel) void {
         .inputs => app.inputs.draw(&app.session),
         .board => app.board.draw(&app.inputs, &app.session),
         .can => app.can.draw(&app.session),
+        .system => app.system.draw(&app.session),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -686,6 +692,8 @@ fn frame(app: *App) void {
     app.peripherals.pump(&app.session, &app.snapshot);
     app.inputs.pump(&app.session, &app.snapshot);
     app.can.pump(&app.session, &app.snapshot);
+    app.system.pump(&app.session, &app.snapshot);
+    system_panel.wheel = rl.getMouseWheelMove();
     pruneEmptyPanels(app);
     const area: layout.Rect = .{
         .x = 0,
@@ -740,7 +748,7 @@ fn pruneEmptyPanels(app: *App) void {
         state.has_lines = parsed.value.hasLines;
         state.has_variables = parsed.value.hasVariables;
     }
-    if (!state.answered or !state.config_answered or !app.inputs.listed or !app.can.listed) return;
+    if (!state.answered or !state.config_answered or !app.inputs.listed or !app.can.listed or !app.system.listed) return;
     state.enabled = false;
     const facts: availability.Facts = .{
         .has_lines = state.has_lines,
@@ -749,6 +757,7 @@ fn pruneEmptyPanels(app: *App) void {
         .input_count = @intCast(app.inputs.inputs.items.len),
         .component_count = @intCast(app.inputs.components.items.len),
         .can_bus_count = if (app.can.catalog) |catalog| @intCast(catalog.buses.len) else 0,
+        .system_item_count = app.system.itemCount(),
     };
     for (state.view.items) |item| {
         if (std.meta.stringToEnum(Panel, item.name) != null) continue;
@@ -1052,6 +1061,7 @@ pub fn main(init: std.process.Init) !void {
         .console = .init(gpa),
         .peripherals = .init(gpa),
         .inputs = .init(gpa),
+        .system = .init(gpa),
         .can = try .init(gpa),
         .source = .init(gpa, init.io, init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR") orelse ""),
         .tree = try layout.defaultTree(gpa, panelIds()),
@@ -1069,6 +1079,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.console.deinit();
     defer app.peripherals.deinit();
     defer app.inputs.deinit();
+    defer app.system.deinit();
     defer app.can.deinit();
     app.source.bind(&app.debug);
     app.watches.bind(&app.debug);

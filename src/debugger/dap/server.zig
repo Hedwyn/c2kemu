@@ -59,6 +59,7 @@ const live_watch = @import("../../live_watch.zig");
 const ui_inputs = @import("../../ui_inputs.zig");
 const ui_can = @import("../../ui_can.zig");
 const ui_file = @import("../../ui_file.zig");
+const system_graph = @import("../../board/system_graph.zig");
 const can_kcd = @import("../../can_db/kcd.zig");
 const live_resolve = @import("../live_resolve.zig");
 
@@ -135,6 +136,8 @@ pub const Server = struct {
     can_wiring: ui_can.Wiring = .{},
     /// What the UI file says the UI opens on (`c2k/ui/config`), set by `attachUiConfig`.
     ui_start: ?*const ui_file.Loaded = null,
+    /// What the board and UI files declare around the device (`c2k/system/graph`), set by `attachSystemGraph`.
+    system: ?*const system_graph.Graph = null,
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -414,6 +417,7 @@ pub const Server = struct {
             .@"c2k/inputs/list" => self.inputsList(request),
             .@"c2k/inputs/set" => self.inputsSet(request),
             .@"c2k/ui/config" => self.uiConfig(request),
+            .@"c2k/system/graph" => self.systemGraph(request),
             .@"c2k/can/list" => self.canList(request),
             .@"c2k/can/frames" => self.canFrames(request),
             .@"c2k/can/send" => self.canSend(request),
@@ -474,6 +478,8 @@ pub const Server = struct {
         /// Custom requests: CAN traffic and commands of the UI (UI file).
         /// Custom request: what the UI opens on (UI file).
         @"c2k/ui/config",
+        /// Custom request: the declared surroundings of the device.
+        @"c2k/system/graph",
         @"c2k/can/list",
         @"c2k/can/frames",
         @"c2k/can/send",
@@ -1587,6 +1593,32 @@ pub const Server = struct {
         self.respond(request, .{
             .preloadedSignals = if (loaded) |found| found.preloaded_signals else &[_][]const u8{},
             .view = view,
+        });
+    }
+
+    /// The run answers `c2k/system/graph` from `graph` (outlives the run).
+    pub fn attachSystemGraph(self: *Server, graph: *const system_graph.Graph) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.system = graph;
+    }
+
+    /// Custom request `c2k/system/graph`: what the board file and the UI file declare around the device:
+    /// `chip` (`name`, `facts`), `connectors` (`key`, `label`, `kind`, `facts`), `nodes` (`kind`, `title`,
+    /// `facts`) and `wires` (`node`, `connector`: indexes, `direction` seen from the device). A fact is
+    /// `key` and `value` text. Fails when the run has no board.
+    fn systemGraph(self: *Server, request: Request) void {
+        const graph: ?*const system_graph.Graph = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.system;
+        };
+        const found = graph orelse return self.fail(request, "no system graph: no board file");
+        self.respond(request, .{
+            .chip = .{ .name = found.chip_name, .facts = found.chip_facts },
+            .connectors = found.connectors,
+            .nodes = found.nodes,
+            .wires = found.wires,
         });
     }
 

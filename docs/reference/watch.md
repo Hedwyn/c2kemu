@@ -72,6 +72,16 @@ What the UI file (see [UI file](ui-file.md)) says the UI opens on; read once at 
 
 Panel names are not checked by the emulator: the UI warns about an unknown one.
 
+## System
+
+What the board file and the UI file declare around the device, for the System panel; built once at link time. A diagram of the configuration, not a netlist.
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/system/graph` | | `chip`: `name`, `facts`. `connectors`: `key` (`analog.A2/B6`, `gpio.GPIO8`, `dac.DACA`, `epwm1.A`, `bus.I2CA`, `system.XRSn`), `label`, `kind` (`adc`, `dac`, `gpio`, `pwm`, `bus`, `system`), `facts`. `nodes`: `kind` (`stimulus`, `plugin`, `bus`, `master`, `parts`, `reset`), `title`, `facts`. `wires`: `node`, `connector` (indexes), `direction` (`to_chip`, `from_chip`, `both`). A fact is `key` and `value` text |
+
+The request fails without a board file. A plugin model is one node however many entries use it.
+
 ## CAN
 
 Frames of the buses the UI file hands to the front end (`can`, see [UI file](ui-file.md); none in lockstep runs).

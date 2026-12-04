@@ -250,10 +250,10 @@ pub fn hashHex(bytes: []const u8) [hash_len]u8 {
 
 const testing = std.testing;
 
-const test_names = [_][]const u8{ "source", "console", "plot", "watch", "signals", "locals", "registers", "stack", "breakpoints", "flow", "memory", "postmortem", "peripherals", "inputs", "board", "can" };
+const test_names = [_][]const u8{ "source", "console", "plot", "watch", "signals", "locals", "registers", "stack", "breakpoints", "flow", "memory", "postmortem", "peripherals", "inputs", "board", "can", "system" };
 
 fn testTree() !layout.Tree {
-    return layout.defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12, .inputs = 13, .board = 14, .can = 15 });
+    return layout.defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12, .inputs = 13, .board = 14, .can = 15, .system = 16 });
 }
 
 test "layout round trip through a document" {

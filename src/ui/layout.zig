@@ -292,7 +292,7 @@ pub const Target = union(enum) {
 };
 
 /// Default arrangement: source and console (with the call stack) on the left, plots on the right over a group of watches and signals.
-pub const PanelIds = struct { source: u8, console: u8, plot: u8, watch: u8, locals: u8, registers: u8, signals: u8, stack: u8, breakpoints: u8, flow: u8, memory: u8, postmortem: u8, peripherals: u8, inputs: u8, board: u8, can: u8 };
+pub const PanelIds = struct { source: u8, console: u8, plot: u8, watch: u8, locals: u8, registers: u8, signals: u8, stack: u8, breakpoints: u8, flow: u8, memory: u8, postmortem: u8, peripherals: u8, inputs: u8, board: u8, can: u8, system: u8 };
 
 pub fn defaultTree(gpa: std.mem.Allocator, panels: PanelIds) !Tree {
     var tree: Tree = .{};
@@ -301,7 +301,7 @@ pub fn defaultTree(gpa: std.mem.Allocator, panels: PanelIds) !Tree {
     const console = try tree.addLeaf(gpa, .init(&.{ panels.stack, panels.breakpoints, panels.flow, panels.memory, panels.postmortem, panels.peripherals, panels.console }));
     const left = try tree.addSplit(gpa, .vertical, 0.55, source, console);
     const plot = try tree.addLeaf(gpa, .init(&.{panels.plot}));
-    const watch = try tree.addLeaf(gpa, .init(&.{ panels.watch, panels.locals, panels.registers, panels.signals, panels.inputs, panels.board, panels.can }));
+    const watch = try tree.addLeaf(gpa, .init(&.{ panels.watch, panels.locals, panels.registers, panels.signals, panels.inputs, panels.board, panels.can, panels.system }));
     const right = try tree.addSplit(gpa, .vertical, 0.6, plot, watch);
     tree.root = try tree.addSplit(gpa, .horizontal, 0.5, left, right);
     return tree;
@@ -310,7 +310,7 @@ pub fn defaultTree(gpa: std.mem.Allocator, panels: PanelIds) !Tree {
 const testing = std.testing;
 
 fn testTree() !Tree {
-    return defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12, .inputs = 13, .board = 14, .can = 15 });
+    return defaultTree(testing.allocator, .{ .source = 0, .console = 1, .plot = 2, .watch = 3, .locals = 5, .registers = 6, .signals = 4, .stack = 7, .breakpoints = 8, .flow = 9, .memory = 10, .postmortem = 11, .peripherals = 12, .inputs = 13, .board = 14, .can = 15, .system = 16 });
 }
 
 fn expectTiled(tree: *const Tree, rects: []const Rect, area: Rect) !void {
@@ -432,7 +432,7 @@ test "removing a tab keeps the group and the active tab" {
     tree.nodes.items[index].leaf.active = 2;
     _ = try tree.removePanel(testing.allocator, 3);
     const leaf = tree.nodes.items[tree.findPanel(5).?].leaf;
-    try testing.expectEqual(@as(u8, 6), leaf.panel_count);
+    try testing.expectEqual(@as(u8, 7), leaf.panel_count);
     try testing.expectEqual(@as(u8, 1), leaf.active);
     try testing.expectEqual(@as(?NodeIndex, null), try tree.removePanel(testing.allocator, 3));
 }

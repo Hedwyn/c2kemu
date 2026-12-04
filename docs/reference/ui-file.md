@@ -51,7 +51,7 @@ when it resumes). The Inputs panel lists the pins of other sources read-only, wi
 ## `[view]`
 
 One boolean per panel, named as in the layout file: `source`, `stack`, `locals`, `breakpoints`,
-`flow`, `postmortem`, `signals`, `plot`, `inputs`, `board`, `can`, `watch`, `registers`,
+`flow`, `postmortem`, `signals`, `plot`, `inputs`, `board`, `can`, `system`, `watch`, `registers`,
 `memory`, `peripherals`, `console`.
 
 | Value | Panel at start |
