@@ -37,13 +37,14 @@
 #define C2K_PLUGIN_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define C2K_PLUGIN_ABI_VERSION 5u
+#define C2K_PLUGIN_ABI_VERSION 6u
 
 /* Emulated time of a call. */
 typedef struct c2k_time {
@@ -277,6 +278,11 @@ typedef struct c2k_plugin {
     const c2k_analog_input_ops *analog_input;
     const c2k_pin_tap_ops *pin_tap;
     const c2k_analog_output_tap_ops *analog_output_tap;
+    /* Manifest: a TOML text embedded in the plugin (`#embed` in C23, a byte array otherwise) that tells the UI
+     * what the plugin is: name, kind, flows between its inputs and outputs, ports, signals. NULL when absent.
+     * Read once at start; it never changes behaviour. */
+    const char *manifest;
+    size_t manifest_len;
 } c2k_plugin;
 
 #ifdef __cplusplus

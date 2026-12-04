@@ -606,7 +606,11 @@ pub const descriptor: c2k.Plugin = .{
     .destroy = destroy,
     .analog_input = &.{ .microvolts = microvolts, .slope = slope },
     .pin_tap = &.{ .on_edge = onEdge },
+    .manifest = manifest.ptr,
+    .manifest_len = manifest.len,
 };
+
+const manifest = @embedFile("buck_plant.manifest.toml");
 
 // Tests.
 

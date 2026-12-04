@@ -13,6 +13,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const toml = @import("toml.zig");
+const manifest_mod = @import("manifest.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const can = @import("../vbus/can/bus.zig");
 const gpio_input = @import("../gpio_input.zig");
@@ -79,6 +80,8 @@ pub const Model = struct {
     /// Builds an observer of analog outputs (changes are signed microvolts).
     /// Null when the model cannot tap analog outputs.
     analog_output_tap: ?*const fn (build: Build) BuildError!pin_tap.Tap = null,
+    /// What the plugin says about itself, for the UI (name, kind, flows, signals). Null without a manifest.
+    manifest: ?*const manifest_mod.Manifest = null,
 };
 
 /// Reads files named by the board file (CAN scripts); the board loader does no

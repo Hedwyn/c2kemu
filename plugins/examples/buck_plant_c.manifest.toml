@@ -1,0 +1,9 @@
+# Manifest of the C version of the buck plant: the same flow, no signals.
+name = "Buck converter (C)"
+description = "Same model as buck_plant, written in C"
+kind = "plant"
+
+[[flow]]
+from = "pin_tap"
+to = "analog_input"
+label = "gates to currents and voltage"

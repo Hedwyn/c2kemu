@@ -105,10 +105,12 @@ const lockstep = @import("../lockstep/root.zig");
 const ui_can = @import("../ui_can.zig");
 const can_scripted = @import("../vbus/can/scripted.zig");
 const can_bus = @import("../vbus/can/bus.zig");
+const manifest_mod = @import("manifest.zig");
 
 pub const toml = @import("toml.zig");
 pub const models = @import("models.zig");
 pub const plugins = @import("plugins.zig");
+pub const plugin_manifest = @import("manifest.zig");
 
 pub const Diagnostic = toml.Diagnostic;
 
@@ -182,6 +184,8 @@ pub const Attachment = enum { analog_input, gpio_input, gpio_tap, analog_tap, i2
 /// kept for the system view: the instances themselves do not say what they were declared as.
 pub const PluginUse = struct {
     model: []const u8,
+    /// What the plugin says about itself, null without a manifest.
+    manifest: ?*const manifest_mod.Manifest = null,
     attachment: Attachment,
     /// What it is attached to: analog pin groups (`A2/B6`), `GPIO<n>`, analog outputs (`DACA`), an I2C bus or a CAN module.
     ports: []const []const u8,
@@ -410,6 +414,7 @@ pub const Board = struct {
 
         for (participant_tables) |value| try self.addParticipant(value.table, registry, diag);
         try self.addCanNodes(can_tables, registry, diag);
+        try self.checkManifestSignals(diag);
     }
 
     /// Reads the `[[can]]` entries.
@@ -790,7 +795,7 @@ pub const Board = struct {
         const build_fn = model.analog_input orelse return diag.fail(sub.line, "model '{s}' cannot drive an analog pin", .{model_name});
         const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
         const driver = try self.instantiate(analog_mod.Driver, build_fn, model, params, sub.line);
-        try self.recordUse(model_name, .analog_input, &.{pin}, null, params_table);
+        try self.recordUse(model, .analog_input, &.{pin}, null, params_table);
         self.participant_count += 1;
         const pin_z = try arena.allocSentinel(u8, pin.len, 0);
         @memcpy(pin_z, pin);
@@ -948,7 +953,7 @@ pub const Board = struct {
             const params: models.Params = .{ .table = params_table, .diag = diag, .context = model_name };
             const driver = try self.instantiate(gpio_input.Driver, build_fn, model, params, table.line);
             try self.attachGpioInput(pin, driver, "participant", bus_line, diag);
-            try self.recordUse(model_name, .gpio_input, &.{bus_name["gpio.".len..]}, null, params_table);
+            try self.recordUse(model, .gpio_input, &.{bus_name["gpio.".len..]}, null, params_table);
             self.participant_count += 1;
             return;
         }
@@ -981,14 +986,14 @@ pub const Board = struct {
             i2c_bus.attach(target_address, target) catch
                 return diag.fail(table.line, "address 0x{x:0>2} of {s} already taken", .{ target_address, bus_name });
             i2c_bus.setFault(target_address, fault);
-            try self.recordUse(model_name, .i2c_target, &.{bus_name["i2c.".len..]}, target_address, params_table);
+            try self.recordUse(model, .i2c_target, &.{bus_name["i2c.".len..]}, target_address, params_table);
         } else if (std.mem.eql(u8, role_name, "tap")) {
             if (address != null) return diag.fail(table.find("address").?.line, "participant.address: taps have no address", .{});
             if (fault_name != null) return diag.fail(table.find("fault").?.line, "participant.fault: taps have no fault", .{});
             const build_fn = model.i2c_tap orelse return diag.fail(table.line, "model '{s}' cannot be an I2C tap", .{model_name});
             const tap = try self.instantiate(i2c.Tap, build_fn, model, params, table.line);
             try i2c_bus.attachTap(arena, tap);
-            try self.recordUse(model_name, .i2c_tap, &.{bus_name["i2c.".len..]}, null, params_table);
+            try self.recordUse(model, .i2c_tap, &.{bus_name["i2c.".len..]}, null, params_table);
         } else {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for an I2C bus (target, tap)", .{role_name});
         }
@@ -1060,7 +1065,7 @@ pub const Board = struct {
             const name_z = try arena.dupeSentinel(u8, name, 0);
             try self.taps.add(arena, if (kind == .gpio) "gpio" else "dac", name_z, tap);
         }
-        try self.recordUse(model_name, if (kind == .gpio) .gpio_tap else .analog_tap, names.items, null, params_table);
+        try self.recordUse(model, if (kind == .gpio) .gpio_tap else .analog_tap, names.items, null, params_table);
         self.participant_count += 1;
     }
 
@@ -1096,7 +1101,7 @@ pub const Board = struct {
             @memcpy(nodes[0..self.can_nodes.len], self.can_nodes);
             nodes[self.can_nodes.len] = .{ .bus = module_name, .node = node };
             self.can_nodes = nodes;
-            try self.recordUse(model_name, .can_node, &.{module_name}, null, params_table);
+            try self.recordUse(model, .can_node, &.{module_name}, null, params_table);
         } else if (std.mem.eql(u8, role, "tap")) {
             const build_fn = model.can_tap orelse return diag.fail(table.line, "model '{s}' cannot be a CAN tap", .{model_name});
             const tap = try self.instantiate(can_bus.Tap, build_fn, model, params, table.line);
@@ -1104,7 +1109,7 @@ pub const Board = struct {
             @memcpy(taps[0..self.can_taps.len], self.can_taps);
             taps[self.can_taps.len] = .{ .bus = module_name, .tap = tap };
             self.can_taps = taps;
-            try self.recordUse(model_name, .can_tap, &.{module_name}, null, params_table);
+            try self.recordUse(model, .can_tap, &.{module_name}, null, params_table);
         } else {
             return diag.fail(table.find("role").?.line, "participant.role: unknown role '{s}' for a CAN bus (node, tap)", .{role_name});
         }
@@ -1120,9 +1125,23 @@ pub const Board = struct {
         return false;
     }
 
-    fn recordUse(self: *Board, model: []const u8, attachment: Attachment, ports: []const []const u8, address: ?u8, params: *const toml.Table) !void {
+    fn recordUse(self: *Board, model: *const models.Model, attachment: Attachment, ports: []const []const u8, address: ?u8, params: *const toml.Table) !void {
         const arena = self.arena.allocator();
-        try self.plugin_uses.append(arena, .{ .model = model, .attachment = attachment, .ports = try arena.dupe([]const u8, ports), .address = address, .params = params });
+        try self.plugin_uses.append(arena, .{ .model = model.name, .manifest = model.manifest, .attachment = attachment, .ports = try arena.dupe([]const u8, ports), .address = address, .params = params });
+    }
+
+    /// The signals a manifest lists must be those its plugin registers (`register_signal`): the instances exist
+    /// now, and a plugin registers its signals when created.
+    fn checkManifestSignals(self: *const Board, diag: *Diagnostic) !void {
+        for (self.plugin_uses.items) |use| {
+            const declared = use.manifest orelse continue;
+            for (declared.signals) |signal| {
+                const registered = for (self.signals.entries.items) |entry| {
+                    if (std.mem.eql(u8, entry.scope, use.model) and std.mem.eql(u8, entry.name, signal.name)) break true;
+                } else false;
+                if (!registered) return diag.fail(0, "plugin '{s}' manifest.signal: '{s}' is not registered by the plugin (register_signal)", .{ use.model, signal.name });
+            }
+        }
     }
 
     /// Builds a model instance; its parameters must all be read.
@@ -1706,6 +1725,43 @@ test "lockstep section: rejected entries" {
     try expectRejected(head ++ "[lockstep]\ninputs = ['gpio.GPIO8']\nsample_stops = ['gpio.GPIO8']\n", 4, "lockstep.sample_stops: 'gpio.GPIO8' is not an analog input of the master (list it in inputs)");
     try expectRejected(head ++ "[lockstep]\noutputs = 3\n", 3, "lockstep.outputs: expected an array of names");
     try expectRejected(head ++ "[lockstep]\noutput = []\n", 3, "lockstep: unknown key 'output'");
+}
+
+/// Analog input registering the signal `il_mA`, with a manifest listing signals.
+const TestSignalPlant = struct {
+    var constant: TestSignalPlant = .{};
+    unused: u8 = 0,
+
+    pub fn microvolts(_: *TestSignalPlant, _: u64, _: [*:0]const u8) i64 {
+        return 0;
+    }
+
+    pub fn trend(_: *TestSignalPlant, _: u64, _: [*:0]const u8) analog_mod.Trend {
+        return .{ .slope = 0, .until_ps = null };
+    }
+
+    fn create(build: models.Build) models.BuildError!analog_mod.Driver {
+        _ = try build.signals.add(build.arena, build.model.name, "il_mA");
+        return analog_mod.Driver.of(TestSignalPlant, &constant);
+    }
+
+    fn manifestWith(comptime signal: []const u8) manifest_mod.Manifest {
+        return .{ .name = "Plant", .description = "", .kind = .plant, .flows = &.{}, .ports = &.{}, .signals = &.{.{ .name = signal, .unit = "mA", .label = "current" }} };
+    }
+
+    const good = manifestWith("il_mA");
+    const missing = manifestWith("vout_mV");
+};
+
+test "manifest signals must be registered by the plugin" {
+    const source = "preset = 'LAUNCHXL-F280049C'\n[analog]\nA2 = { source = 'plugin', model = 'plant' }\n";
+    var diag: Diagnostic = .{};
+    const good: models.Registry = .{ .native = &.{}, .plugins = &.{.{ .name = "plant", .analog_input = TestSignalPlant.create, .manifest = &TestSignalPlant.good }} };
+    const board = try Board.load(testing.allocator, source, good, &diag);
+    board.destroy();
+    const bad: models.Registry = .{ .native = &.{}, .plugins = &.{.{ .name = "plant", .analog_input = TestSignalPlant.create, .manifest = &TestSignalPlant.missing }} };
+    try testing.expectError(error.InvalidInput, Board.load(testing.allocator, source, bad, &diag));
+    try testing.expectEqualStrings("plugin 'plant' manifest.signal: 'vout_mV' is not registered by the plugin (register_signal)", diag.message);
 }
 
 test "pin taps" {

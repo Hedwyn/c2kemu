@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins of every language share one C ABI, version 5:
+Plugins of every language share one C ABI, version 6:
 
 * C and C++: `include/c2k_plugin.h`
 * Zig: module `c2k_plugin` (`include/c2k_plugin.zig`), same types in Zig
@@ -27,8 +27,41 @@ One per plugin, defined with `C2K_PLUGIN_DESCRIPTOR` in C/C++, or as
 | `analog_input` | analog input callbacks, `NULL` when the role is not supported |
 | `pin_tap` | pin tap callbacks, `NULL` when the role is not supported |
 | `analog_output_tap` | analog output tap callbacks, `NULL` when the role is not supported |
+| `manifest`, `manifest_len` | [manifest](#manifest) text and its length, `NULL` and 0 when absent |
 
 One instance is created per participant of the board file naming the plugin.
+
+## Manifest
+
+An optional TOML text embedded in the plugin (`@embedFile` in Zig, `#embed` in C23, which clang accepts in C11
+with a warning, or an `xxd -i` array). It tells the UI what the plugin is; the System panel draws it in place of
+what the board file alone says. It is read once at start and never changes behaviour. Only `name` is required.
+
+```toml
+name = "Buck converter"          # display name
+description = "Three-phase buck stage with an RL load"
+kind = "plant"                   # plant, memory, sensor, load, source, node or other
+
+[[flow]]                         # inputs the plugin reads feed outputs it drives
+from = "pin_tap"                 # a role of the plugin (names of the roles table)
+to = "analog_input"
+label = "gates to currents and voltage"
+
+[[port]]                         # what a role accepts, shown in the inspector
+role = "analog_input"
+name = "quantity"
+meaning = "sense, vout, il1, il2 or il3"
+
+[[signal]]                       # signals the plugin registers
+name = "il1_mA"
+unit = "mA"
+label = "inductor current, phase 1"
+```
+
+The emulator checks it at start and refuses to run on a manifest with an unknown key, a kind or a role that does
+not exist, or a flow or port naming a role the descriptor has no callbacks for. Each message cites the plugin and
+the key. A signal the manifest lists must be registered with `register_signal` by the instances of the board file;
+otherwise the board is rejected.
 
 ## Roles
 

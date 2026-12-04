@@ -17,6 +17,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const board_mod = @import("root.zig");
 const toml = @import("toml.zig");
+const manifest_mod = @import("manifest.zig");
+const c2k = @import("c2k_plugin");
 const analog_mod = @import("../analog.zig");
 const ui_file = @import("../ui_file.zig");
 const ui_inputs = @import("../ui_inputs.zig");
@@ -58,10 +60,24 @@ pub const Connector = struct {
     facts: []const Fact,
 };
 
+/// What a plugin computes, from its manifest: the connectors of its inputs feed those of its outputs.
+pub const Flow = struct {
+    label: []const u8,
+    /// Indexes in `Graph.connectors`.
+    from: []const u32,
+    to: []const u32,
+};
+
 pub const Node = struct {
     kind: NodeKind,
     title: []const u8,
     facts: []const Fact,
+    /// From the manifest of a plugin; null without one.
+    display_name: ?[]const u8 = null,
+    /// Manifest kind (`plant`, `memory`...).
+    class: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    flows: []const Flow = &.{},
 };
 
 pub const Wire = struct {
@@ -120,6 +136,10 @@ const NodeBuild = struct {
     kind: NodeKind,
     title: []const u8,
     facts: FactList = .empty,
+    display_name: ?[]const u8 = null,
+    class: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    flows: std.ArrayList(Flow) = .empty,
 };
 
 /// Who feeds an input of the board.
@@ -155,7 +175,15 @@ const Builder = struct {
             out.* = .{ .key = item.key, .label = item.label, .kind = item.kind, .facts = item.facts.items };
         }
         const nodes = try gpa.alloc(Node, self.nodes.items.len);
-        for (nodes, self.nodes.items) |*out, item| out.* = .{ .kind = item.kind, .title = item.title, .facts = item.facts.items };
+        for (nodes, self.nodes.items) |*out, item| out.* = .{
+            .kind = item.kind,
+            .title = item.title,
+            .facts = item.facts.items,
+            .display_name = item.display_name,
+            .class = item.class,
+            .description = item.description,
+            .flows = item.flows.items,
+        };
         return .{
             .arena = self.arena,
             .chip_name = self.board.device.name,
@@ -440,17 +468,78 @@ const Builder = struct {
             const where = if (use.address) |address| try self.print("{s} @ 0x{x:0>2}", .{ ports, address }) else ports;
             try self.nodeFact(block, try self.print("{s} {s}", .{ role, where }), try self.paramsText(use.params));
             for (use.ports) |port| {
-                const index = switch (use.attachment) {
-                    .analog_input => try self.adcConnector(port),
-                    .gpio_input, .gpio_tap => try self.gpioConnector(port),
-                    .analog_tap => try self.dacConnector(port),
-                    .i2c_target, .i2c_tap, .can_node, .can_tap => try self.busConnector(port),
-                };
+                const index = try self.useConnector(use, port);
                 if (use.address) |address| {
                     try self.connectorFact(index, try self.print("Target @ 0x{x:0>2}", .{address}), use.model);
                 }
                 try self.wire(block, index, direction);
             }
+        }
+        for (self.board.plugin_uses.items) |use| {
+            const manifest = use.manifest orelse continue;
+            const block = try self.pluginNode(use.model);
+            if (self.nodes.items[block].display_name != null) continue;
+            try self.mergeManifest(block, manifest);
+        }
+    }
+
+    fn useConnector(self: *Builder, use: board_mod.PluginUse, port: []const u8) Allocator.Error!u32 {
+        return switch (use.attachment) {
+            .analog_input => try self.adcConnector(port),
+            .gpio_input, .gpio_tap => try self.gpioConnector(port),
+            .analog_tap => try self.dacConnector(port),
+            .i2c_target, .i2c_tap, .can_node, .can_tap => try self.busConnector(port),
+        };
+    }
+
+    fn roleOf(attachment: board_mod.Attachment) c2k.Role {
+        return switch (attachment) {
+            .analog_input => .analog_input,
+            .gpio_input => .gpio_input,
+            .gpio_tap => .pin_tap,
+            .analog_tap => .analog_output_tap,
+            .i2c_target => .i2c_target,
+            .i2c_tap => .i2c_tap,
+            .can_node => .can_node,
+            .can_tap => .can_tap,
+        };
+    }
+
+    /// The connectors the instances of the plugin `model` have for `role`.
+    fn roleConnectors(self: *Builder, model: []const u8, role: c2k.Role) Allocator.Error![]const u32 {
+        var list: std.ArrayList(u32) = .empty;
+        for (self.board.plugin_uses.items) |use| {
+            if (!std.mem.eql(u8, use.model, model) or roleOf(use.attachment) != role) continue;
+            for (use.ports) |port| {
+                const index = try self.useConnector(use, port);
+                if (std.mem.indexOfScalar(u32, list.items, index) == null) try list.append(self.arena.allocator(), index);
+            }
+        }
+        return list.items;
+    }
+
+    /// Name, kind, description, ports, signal labels and flows of a plugin's manifest into its block.
+    fn mergeManifest(self: *Builder, block: u32, manifest: *const manifest_mod.Manifest) Allocator.Error!void {
+        const gpa = self.arena.allocator();
+        const item = &self.nodes.items[block];
+        item.display_name = manifest.name;
+        item.class = @tagName(manifest.kind);
+        if (manifest.description.len != 0) item.description = manifest.description;
+        for (manifest.ports) |port| {
+            try self.nodeFact(block, try self.print("Port {s} {s}", .{ @tagName(port.role), port.name }), port.meaning);
+        }
+        for (manifest.signals) |signal| {
+            const text = if (signal.unit.len != 0 and signal.label.len != 0)
+                try self.print("{s} ({s})", .{ signal.label, signal.unit })
+            else if (signal.label.len != 0) signal.label else signal.unit;
+            try self.nodeFact(block, try self.print("Signal {s}.{s}", .{ item.title, signal.name }), text);
+        }
+        for (manifest.flows) |flow| {
+            const from = try self.roleConnectors(item.title, flow.from);
+            const to = try self.roleConnectors(item.title, flow.to);
+            // A flow whose ends the board file does not use draws nothing.
+            if (from.len == 0 or to.len == 0) continue;
+            try self.nodes.items[block].flows.append(gpa, .{ .label = flow.label, .from = from, .to = to });
         }
     }
 
@@ -570,6 +659,7 @@ const testing = std.testing;
 
 const models = board_mod.models;
 const pin_tap = @import("../pin_tap.zig");
+const i2c = @import("../vbus/i2c/bus.zig");
 
 /// Model with an analog input and a pin tap, like a plant.
 const TestPlant = struct {
@@ -804,4 +894,145 @@ test "a preset crystal alone draws no clock connector" {
     var graph = try build(testing.allocator, board, .{});
     defer graph.deinit();
     try testing.expect(connectorOf(&graph, "system.X1X2") == null);
+}
+
+/// Stand-ins for the plugins of `examples/control_loop/board_plant.toml`.
+const PlantStand = struct {
+    var instance: TestPlant = .{};
+
+    fn analogInput(build_info: models.Build) models.BuildError!analog_mod.Driver {
+        const params = build_info.params;
+        _ = try params.string("quantity");
+        _ = try params.integer("r_mohm");
+        _ = try params.string("trace");
+        return analog_mod.Driver.of(TestPlant, &instance);
+    }
+};
+
+const EepromStand = struct {
+    var instance: EepromStand = .{};
+    unused: u8 = 0,
+
+    fn create(build_info: models.Build) models.BuildError!i2c.Target {
+        _ = try build_info.params.string("part");
+        return .of(EepromStand, &instance);
+    }
+
+    pub fn onStart(_: *EepromStand, _: i2c.Time, _: i2c.Direction) bool {
+        return true;
+    }
+    pub fn onWrite(_: *EepromStand, _: i2c.Time, _: u8) bool {
+        return true;
+    }
+    pub fn onRead(_: *EepromStand, _: i2c.Time, _: bool) u8 {
+        return 0;
+    }
+};
+
+test "board_plant.toml: the chip shows its pins and the bus, one plant block, the EEPROM on I2CA" {
+    const registry: models.Registry = .{
+        .native = &.{},
+        .plugins = &.{
+            .{ .name = "buck_plant", .analog_input = PlantStand.analogInput, .pin_tap = TestPlant.tap },
+            .{ .name = "eeprom_24xx", .i2c_target = EepromStand.create },
+        },
+    };
+    var diag: board_mod.Diagnostic = .{};
+    const board = Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog]
+        \\A2 = { source = "plugin", model = "buck_plant", params = { quantity = "sense", r_mohm = 1200, trace = "buck_plant.vcd" } }
+        \\A3 = { source = "plugin", model = "buck_plant", params = { quantity = "vout", r_mohm = 1, trace = "x" } }
+        \\A4 = { source = "plugin", model = "buck_plant", params = { quantity = "il1", r_mohm = 1, trace = "x" } }
+        \\[gpio]
+        \\GPIO8 = 1
+        \\[[participant]]
+        \\bus = "gpio"
+        \\role = "tap"
+        \\pins = ["GPIO0", "GPIO2", "GPIO4"]
+        \\model = "buck_plant"
+        \\[[participant]]
+        \\bus = "i2c.I2CA"
+        \\address = 0x50
+        \\model = "eeprom_24xx"
+        \\params = { part = "24LC256" }
+    , registry, &diag) catch |err| {
+        std.debug.print("{t} line {d}: {s}\n", .{ err, diag.line, diag.message });
+        return err;
+    };
+    defer board.destroy();
+    var graph = try build(testing.allocator, board, .{});
+    defer graph.deinit();
+
+    const expected = [_][]const u8{ "analog.A2/B6", "analog.A3", "analog.A4/B8", "gpio.GPIO8", "gpio.GPIO0", "gpio.GPIO2", "gpio.GPIO4", "bus.I2CA" };
+    try testing.expectEqual(expected.len, graph.connectors.len);
+    for (expected) |key| try testing.expect(connectorOf(&graph, key) != null);
+    const plant = nodeIndex(&graph, .plugin, "buck_plant").?;
+    var plants: usize = 0;
+    var wires_of_plant: usize = 0;
+    for (graph.nodes) |item| {
+        if (item.kind == .plugin and std.mem.eql(u8, item.title, "buck_plant")) plants += 1;
+    }
+    for (graph.wires) |item| {
+        if (item.node == plant) wires_of_plant += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), plants);
+    try testing.expectEqual(@as(usize, 6), wires_of_plant);
+    const eeprom = nodeIndex(&graph, .plugin, "eeprom_24xx").?;
+    try testing.expectEqual(Direction.both, wireOf(&graph, eeprom, "bus.I2CA").?.direction);
+    try testing.expectEqualStrings("eeprom_24xx", factOf(connectorOf(&graph, "bus.I2CA").?.facts, "Target @ 0x50").?);
+}
+
+const test_manifest: manifest_mod.Manifest = .{
+    .name = "Buck converter",
+    .description = "Buck stage",
+    .kind = .plant,
+    .flows = &.{
+        .{ .from = .pin_tap, .to = .analog_input, .label = "gates to sense" },
+        // The board file does not use this role: no arrow.
+        .{ .from = .i2c_tap, .to = .analog_input, .label = "unused" },
+    },
+    .ports = &.{.{ .role = .analog_input, .name = "quantity", .meaning = "sense or vout" }},
+    .signals = &.{},
+};
+
+test "a plugin manifest names the block and draws its flows" {
+    const registry: models.Registry = .{
+        .native = &.{},
+        .plugins = &.{.{ .name = "plant", .analog_input = TestPlant.analogInput, .pin_tap = TestPlant.tap, .manifest = &test_manifest }},
+    };
+    var diag: board_mod.Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F280049C"
+        \\[analog]
+        \\A2 = { source = "plugin", model = "plant" }
+        \\[[participant]]
+        \\bus = "gpio"
+        \\role = "tap"
+        \\pins = ["GPIO0", "GPIO2"]
+        \\model = "plant"
+    , registry, &diag);
+    defer board.destroy();
+    var graph = try build(testing.allocator, board, .{});
+    defer graph.deinit();
+    const block = graph.nodes[nodeIndex(&graph, .plugin, "plant").?];
+    // The block stays identified by its model; the manifest gives the display name.
+    try testing.expectEqualStrings("plant", block.title);
+    try testing.expectEqualStrings("Buck converter", block.display_name.?);
+    try testing.expectEqualStrings("plant", block.class.?);
+    try testing.expectEqualStrings("sense or vout", factOf(block.facts, "Port analog_input quantity").?);
+    try testing.expectEqual(@as(usize, 1), block.flows.len);
+    try testing.expectEqualStrings("gates to sense", block.flows[0].label);
+    try testing.expectEqual(@as(usize, 2), block.flows[0].from.len);
+    try testing.expectEqual(graph.connectorIndex("analog.A2/B6").?, block.flows[0].to[0]);
+}
+
+test "a plugin without a manifest draws as a block named after its model" {
+    const board = try loadBoard(board_head ++ "[analog]\nA2 = { source = 'plugin', model = 'plant' }\n");
+    defer board.destroy();
+    var graph = try build(testing.allocator, board, .{});
+    defer graph.deinit();
+    const block = graph.nodes[nodeIndex(&graph, .plugin, "plant").?];
+    try testing.expectEqual(null, block.display_name);
+    try testing.expectEqual(@as(usize, 0), block.flows.len);
 }

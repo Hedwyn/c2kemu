@@ -23,10 +23,27 @@ pub const Connector = struct {
     facts: []const Fact = &.{},
 };
 
+/// What a plugin computes (from its manifest): the connectors of its inputs feed those of its outputs.
+pub const Flow = struct {
+    label: []const u8 = "",
+    from: []const u32 = &.{},
+    to: []const u32 = &.{},
+};
+
 pub const Node = struct {
     kind: NodeKind,
     title: []const u8,
     facts: []const Fact = &.{},
+    /// From the manifest of a plugin, all optional.
+    display_name: ?[]const u8 = null,
+    class: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    flows: []const Flow = &.{},
+
+    /// What the block is called: the manifest's name, else the title.
+    pub fn name(self: Node) []const u8 {
+        return self.display_name orelse self.title;
+    }
 };
 
 pub const Wire = struct { node: u32, connector: u32, direction: Direction };
@@ -135,6 +152,18 @@ pub const Hit = union(enum) {
     connector: u32,
     node: u32,
 };
+
+/// The point of a connector on the chip side, where the arrows of a flow start and end.
+pub fn inner(rect: Rect, edge: Edge) Point {
+    const depth: f32 = connector_size + 8;
+    const middle = rect.centre();
+    return switch (edge) {
+        .left => .{ .x = rect.x + rect.w + depth, .y = middle.y },
+        .right => .{ .x = rect.x - depth, .y = middle.y },
+        .top => .{ .x = middle.x, .y = rect.y + rect.h + depth },
+        .bottom => .{ .x = middle.x, .y = rect.y - depth },
+    };
+}
 
 /// The point of a connector a wire ends on: the outer middle of its square.
 fn tip(rect: Rect, edge: Edge) Point {
@@ -407,6 +436,34 @@ test "wires are orthogonal and join the block to the connector" {
         const end = points[3];
         try testing.expect(end.x >= connector.x - 0.01 and end.x <= connector.x + connector.w + 0.01);
         try testing.expect(end.y >= connector.y - 0.01 and end.y <= connector.y + connector.h + 0.01);
+    }
+}
+
+test "a manifest names the block and gives flows between connectors" {
+    const loaded = parse(testing.allocator,
+        \\{"connectors":[{"key":"analog.A2/B6","label":"A2/B6","kind":"adc"},{"key":"gpio.GPIO0","label":"GPIO0","kind":"gpio"}],
+        \\"nodes":[{"kind":"plugin","title":"buck_plant","display_name":"Buck converter","class":"plant","description":"d",
+        \\"flows":[{"label":"gates to sense","from":[1],"to":[0]}]},{"kind":"plugin","title":"other"}],"wires":[]}
+    ).?;
+    defer loaded.deinit();
+    const nodes = loaded.value.nodes;
+    try testing.expectEqualStrings("Buck converter", nodes[0].name());
+    try testing.expectEqualStrings("plant", nodes[0].class.?);
+    try testing.expectEqual(@as(u32, 1), nodes[0].flows[0].from[0]);
+    // A plugin without a manifest keeps its model name.
+    try testing.expectEqualStrings("other", nodes[1].name());
+    try testing.expectEqual(null, nodes[1].display_name);
+    try testing.expectEqual(@as(usize, 0), nodes[1].flows.len);
+}
+
+test "flow arrows start and end inside the chip" {
+    const loaded = parse(testing.allocator, sample).?;
+    defer loaded.deinit();
+    const placement = try place(testing.allocator, loaded.value);
+    defer placement.deinit(testing.allocator);
+    for (placement.connector_rects, placement.connector_edges) |rect, edge| {
+        const point = inner(rect, edge);
+        try testing.expect(placement.chip.contains(point));
     }
 }
 

@@ -289,4 +289,8 @@ pub const descriptor: c2k.Plugin = .{
         .on_reset = onReset,
         .on_persist = onPersist,
     },
+    .manifest = manifest.ptr,
+    .manifest_len = manifest.len,
 };
+
+const manifest = @embedFile("eeprom_24xx.manifest.toml");

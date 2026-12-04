@@ -1,0 +1,9 @@
+# Manifest of the eeprom_24xx plugin: what the UI shows about it (System panel).
+name = "24xx serial EEPROM"
+description = "Microchip 24xx EEPROM with a 16-bit word address, page writes and write-cycle NACKs"
+kind = "memory"
+
+[[port]]
+role = "i2c_target"
+name = "address"
+meaning = "7-bit I2C address (0x50 with the address pins low)"

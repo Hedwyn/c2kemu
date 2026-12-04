@@ -13,6 +13,8 @@
 const std = @import("std");
 const zgui = @import("zgui");
 const model = @import("system_model.zig");
+const input_model = @import("input_model.zig");
+const input_panel = @import("input_panel.zig");
 const plot_panel = @import("plot_panel.zig");
 const session_mod = @import("session.zig");
 const theme = @import("theme.zig");
@@ -22,6 +24,10 @@ const palette = theme.palette;
 
 /// Mouse wheel movement of the frame, set by the application before drawing.
 pub var wheel: f32 = 0;
+
+/// Panel a click on a bus port asks the application to bring forward; the application takes it.
+pub const Target = enum { can, console };
+pub var open_request: ?Target = null;
 
 fn abgr(hex: u24, alpha: f32) u32 {
     const a: u32 = @intFromFloat(std.math.clamp(alpha, 0, 1) * 255);
@@ -168,6 +174,19 @@ pub const Panel = struct {
         return null;
     }
 
+    /// The analog input the UI drives on the pin group `label` (`A2/B6`): the list names the pin as the UI file does.
+    fn uiAnalogInput(inputs: *const input_panel.Panel, label: []const u8) ?input_model.Input {
+        for (inputs.inputs.items) |input| {
+            if (input.kind != .analog or input.owner != .ui) continue;
+            const dot = std.mem.indexOfScalar(u8, input.name, '.') orelse continue;
+            var members = std.mem.splitScalar(u8, label, '/');
+            while (members.next()) |member| {
+                if (std.ascii.eqlIgnoreCase(member, input.name[dot + 1 ..])) return input;
+            }
+        }
+        return null;
+    }
+
     /// Brightness of a connector, 0 to 1: the level of GPIO and PWM, the voltage over 3.3 V for a DAC.
     fn brightness(connector: model.Connector, value: ?f64) f32 {
         const live = value orelse return 0.8;
@@ -177,7 +196,7 @@ pub const Panel = struct {
         };
     }
 
-    pub fn draw(self: *Panel, session: *Session) void {
+    pub fn draw(self: *Panel, session: *Session, inputs: *const input_panel.Panel) void {
         const loaded = self.loaded orelse {
             zgui.textColored(palette.text_disabled, "No system view (no run, no board file, or nothing declared)", .{});
             return;
@@ -204,12 +223,13 @@ pub const Panel = struct {
         const shown = under orelse self.pinned;
         self.drawWires(list, graph, placement, origin, shown);
         self.drawChip(list, graph, placement, origin);
+        self.drawFlows(list, graph, placement, origin, shown);
         for (graph.connectors, 0..) |connector, index| {
             const value = liveValue(session, connector);
             self.drawConnector(list, connector, placement, origin, @intCast(index), brightness(connector, value), shown);
         }
         for (graph.nodes, 0..) |node, index| self.drawNode(list, node, placement.node_rects[index], origin, shown, @intCast(index));
-        self.drawInspector(list, session, graph, origin, shown);
+        self.drawInspector(list, session, inputs, graph, origin, shown);
     }
 
     fn screen(self: *const Panel, origin: [2]f32, point: model.Point) [2]f32 {
@@ -254,6 +274,10 @@ pub const Panel = struct {
             if (!self.moved) {
                 const same = if (under != null and self.pinned != null) std.meta.eql(under.?, self.pinned.?) else false;
                 self.pinned = if (same) null else under;
+                if (under) |item| if (item == .connector) {
+                    const connector = graph.connectors[item.connector];
+                    if (connector.kind == .bus) open_request = if (std.mem.startsWith(u8, connector.label, "I2C")) .console else .can;
+                };
             }
         }
         // A signal connector goes to the Plot panel by drag and drop, as from the Signals panel.
@@ -322,6 +346,40 @@ pub const Panel = struct {
         }
     }
 
+    /// Arrows over the chip face from the inputs of a plugin to the outputs its manifest says they feed.
+    fn drawFlows(self: *Panel, list: zgui.DrawList, graph: model.Graph, placement: model.Placement, origin: [2]f32, shown: ?model.Hit) void {
+        for (graph.nodes, 0..) |node, node_index| {
+            for (node.flows) |flow| {
+                var lit = isShown(shown, .node, @intCast(node_index));
+                if (shown) |item| if (item == .connector) {
+                    for (flow.from) |index| lit = lit or index == item.connector;
+                    for (flow.to) |index| lit = lit or index == item.connector;
+                };
+                const color = abgr(nodeColor(node.kind), if (lit) 0.95 else 0.3);
+                for (flow.from) |from_index| for (flow.to) |to_index| {
+                    if (from_index >= graph.connectors.len or to_index >= graph.connectors.len) continue;
+                    const start = model.inner(placement.connector_rects[from_index], placement.connector_edges[from_index]);
+                    const end = model.inner(placement.connector_rects[to_index], placement.connector_edges[to_index]);
+                    list.addLine(.{ .p1 = self.screen(origin, start), .p2 = self.screen(origin, end), .col = color, .thickness = if (lit) 2 else 1.2 });
+                    const dx = end.x - start.x;
+                    const dy = end.y - start.y;
+                    const length = @sqrt(dx * dx + dy * dy);
+                    if (length < 1) continue;
+                    const ux = dx / length;
+                    const uy = dy / length;
+                    const size: f32 = 8;
+                    const base: model.Point = .{ .x = end.x - ux * size, .y = end.y - uy * size };
+                    list.addTriangleFilled(.{
+                        .p1 = self.screen(origin, end),
+                        .p2 = self.screen(origin, .{ .x = base.x - uy * size / 2, .y = base.y + ux * size / 2 }),
+                        .p3 = self.screen(origin, .{ .x = base.x + uy * size / 2, .y = base.y - ux * size / 2 }),
+                        .col = color,
+                    });
+                };
+            }
+        }
+    }
+
     fn centred(list: zgui.DrawList, centre_x: f32, y: f32, text: []const u8, color: u32) void {
         const width = zgui.calcTextSize(text, .{})[0];
         list.addTextUnformatted(.{ centre_x - width / 2, y }, color, text);
@@ -362,7 +420,7 @@ pub const Panel = struct {
         list.pushClipRect(.{ .pmin = rect.min, .pmax = rect.max, .intersect_with_current = true });
         defer list.popClipRect();
         const pad = model.block_padding * self.view.scale;
-        list.addTextUnformatted(.{ rect.min[0] + pad, rect.min[1] + pad }, abgr(color, 1), node.title);
+        list.addTextUnformatted(.{ rect.min[0] + pad, rect.min[1] + pad }, abgr(color, 1), node.name());
         var line: [160]u8 = undefined;
         var y = rect.min[1] + pad + row_height;
         for (node.facts[0..@min(node.facts.len, model.max_block_lines)]) |item| {
@@ -372,7 +430,7 @@ pub const Panel = struct {
         }
     }
 
-    fn drawInspector(self: *Panel, list: zgui.DrawList, session: *Session, graph: model.Graph, origin: [2]f32, shown: ?model.Hit) void {
+    fn drawInspector(self: *Panel, list: zgui.DrawList, session: *Session, inputs: *const input_panel.Panel, graph: model.Graph, origin: [2]f32, shown: ?model.Hit) void {
         _ = self;
         const size = zgui.getContentRegionAvail();
         const item = shown orelse {
@@ -384,6 +442,9 @@ pub const Panel = struct {
         var color: u24 = undefined;
         var facts: []const model.Fact = undefined;
         var live: ?f64 = null;
+        var ui_value: ?input_model.Input = null;
+        var note: ?[]const u8 = null;
+        var model_name: ?[]const u8 = null;
         switch (item) {
             .connector => |index| {
                 const connector = graph.connectors[index];
@@ -392,16 +453,19 @@ pub const Panel = struct {
                 color = connectorColor(connector.kind);
                 facts = connector.facts;
                 live = liveValue(session, connector);
+                if (connector.kind == .adc) ui_value = uiAnalogInput(inputs, connector.label);
             },
             .node => |index| {
                 const node = graph.nodes[index];
-                title = node.title;
-                kind = @tagName(node.kind);
+                title = node.name();
+                kind = if (node.class) |class| class else @tagName(node.kind);
                 color = nodeColor(node.kind);
                 facts = node.facts;
+                note = node.description;
+                if (node.display_name != null) model_name = node.title;
             },
         }
-        const rows: f32 = @floatFromInt(facts.len + @intFromBool(live != null));
+        const rows: f32 = @floatFromInt(facts.len + @intFromBool(live != null) + @intFromBool(ui_value != null) + @intFromBool(note != null) + @intFromBool(model_name != null));
         const height = 16 + row_height * (2 + rows);
         const x = origin[0] + size[0] - inspector_width - 10;
         const y = origin[1] + 10;
@@ -415,8 +479,22 @@ pub const Panel = struct {
         list.addTextUnformatted(.{ x + 10, row }, abgr(color, 1), kind);
         row += row_height;
         var line: [160]u8 = undefined;
+        if (model_name) |text| {
+            const shown_text = std.fmt.bufPrint(&line, "Model: {s}", .{text}) catch "";
+            list.addTextUnformatted(.{ x + 10, row }, abgr(0xc0c4d0, 1), shown_text);
+            row += row_height;
+        }
+        if (note) |text| {
+            list.addTextUnformatted(.{ x + 10, row }, abgr(0x8b91a0, 1), text);
+            row += row_height;
+        }
         if (live) |value| {
             const text = std.fmt.bufPrint(&line, "Live: {d}", .{value}) catch "";
+            list.addTextUnformatted(.{ x + 10, row }, abgr(0x5ccf6a, 1), text);
+            row += row_height;
+        }
+        if (ui_value) |input| {
+            const text = std.fmt.bufPrint(&line, "UI value: {d} {s}", .{ input.value, if (input.unit.len == 0) "V" else input.unit }) catch "";
             list.addTextUnformatted(.{ x + 10, row }, abgr(0x5ccf6a, 1), text);
             row += row_height;
         }

@@ -78,9 +78,9 @@ What the board file and the UI file declare around the device, for the System pa
 
 | Request | Arguments | Response body |
 |---|---|---|
-| `c2k/system/graph` | | `chip`: `name`, `facts`. `connectors`: `key` (`analog.A2/B6`, `gpio.GPIO8`, `dac.DACA`, `epwm1.A`, `bus.I2CA`, `system.XRSn`), `label`, `kind` (`adc`, `dac`, `gpio`, `pwm`, `bus`, `system`), `facts`. `nodes`: `kind` (`stimulus`, `plugin`, `bus`, `master`, `parts`, `reset`), `title`, `facts`. `wires`: `node`, `connector` (indexes), `direction` (`to_chip`, `from_chip`, `both`). A fact is `key` and `value` text |
+| `c2k/system/graph` | | `chip`: `name`, `facts`. `connectors`: `key` (`analog.A2/B6`, `gpio.GPIO8`, `dac.DACA`, `epwm1.A`, `bus.I2CA`, `system.XRSn`), `label`, `kind` (`adc`, `dac`, `gpio`, `pwm`, `bus`, `system`), `facts`. `nodes`: `kind` (`stimulus`, `plugin`, `bus`, `master`, `parts`, `reset`), `title`, `facts`, and for a plugin with a [manifest](plugin-api.md#manifest) `display_name`, `class` (its kind), `description` and `flows` (`label`, `from`, `to`: connector indexes of the inputs that feed the outputs). `wires`: `node`, `connector` (indexes), `direction` (`to_chip`, `from_chip`, `both`). A fact is `key` and `value` text |
 
-The request fails without a board file. A plugin model is one node however many entries use it.
+The request fails without a board file. A plugin model is one node however many entries use it; the manifest adds its ports and signal labels to the node facts (`Port <role> <name>`, `Signal <model>.<name>`).
 
 ## CAN
 

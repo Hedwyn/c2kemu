@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const c2k = @import("c2k_plugin");
 const models = @import("models.zig");
+const manifest_mod = @import("manifest.zig");
 const toml = @import("toml.zig");
 const i2c = @import("../vbus/i2c/bus.zig");
 const can = @import("../vbus/can/bus.zig");
@@ -27,7 +28,7 @@ const pin_tap = @import("../pin_tap.zig");
 const plugin_signals = @import("../plugin_signals.zig");
 
 /// Board models of the plugin `descriptors`, after the startup checks: ABI
-/// version, names unique among plugins and `native` models.
+/// version, names unique among plugins and `native` models, manifests.
 pub fn toModels(
     arena: Allocator,
     descriptors: []const *const c2k.Plugin,
@@ -49,6 +50,7 @@ pub fn toModels(
         }
         model.* = .{
             .name = name,
+            .manifest = try manifest_mod.load(arena, descriptor, diag),
             .context = descriptor,
             .i2c_target = if (descriptor.i2c_target != null) buildTarget else null,
             .i2c_tap = if (descriptor.i2c_tap != null) buildTap else null,
@@ -445,7 +447,7 @@ test "startup checks" {
     const good: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "good", .create = noCreate, .i2c_tap = &tap_ops };
     const old: c2k.Plugin = .{ .abi_version = 0, .name = "old", .create = noCreate };
     const clash: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "native", .create = noCreate };
-    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 5");
+    try expectRejected(&.{ &good, &old }, "plugin 'old': ABI version 0, the emulator expects 6");
     try expectRejected(&.{ &good, &good }, "plugin 'good': compiled in twice");
     try expectRejected(&.{&clash}, "plugin 'native': name taken by a native model");
 
@@ -459,6 +461,32 @@ test "startup checks" {
     var buffer: [32]u8 = undefined;
     try testing.expectEqualStrings("i2c tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &good }}));
     try testing.expectEqualStrings("can node, can tap", try std.fmt.bufPrint(&buffer, "{f}", .{RoleList{ .descriptor = &CanPluginState.descriptor }}));
+}
+
+const test_manifest =
+    \\name = "Tap"
+    \\kind = "sensor"
+    \\[[flow]]
+    \\from = "i2c_tap"
+    \\to = "i2c_tap"
+    \\label = "bus to itself"
+;
+
+test "manifests: read at startup, absent without one, checked against the roles" {
+    const tap_ops: c2k.I2cTapOps = .{ .on_event = undefined };
+    const with: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "with", .create = noCreate, .i2c_tap = &tap_ops, .manifest = test_manifest.ptr, .manifest_len = test_manifest.len };
+    const without: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "without", .create = noCreate, .i2c_tap = &tap_ops };
+    const wrong = "name = \"x\"\n[[flow]]\nfrom = \"pin_tap\"\nto = \"i2c_tap\"\n";
+    const bad: c2k.Plugin = .{ .abi_version = c2k.abi_version, .name = "bad", .create = noCreate, .i2c_tap = &tap_ops, .manifest = wrong.ptr, .manifest_len = wrong.len };
+    try expectRejected(&.{&bad}, "plugin 'bad' manifest.flow.from: the plugin has no role 'pin_tap'");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var diag: toml.Diagnostic = .{};
+    const result = try toModels(arena_state.allocator(), &.{ &with, &without }, &.{}, &diag);
+    try testing.expectEqualStrings("Tap", result[0].manifest.?.name);
+    try testing.expectEqual(manifest_mod.Kind.sensor, result[0].manifest.?.kind);
+    try testing.expectEqual(null, result[1].manifest);
 }
 
 test "register_signal: a plugin's signal reaches the bus with the time it gives" {

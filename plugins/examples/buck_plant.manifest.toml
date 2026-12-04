@@ -1,0 +1,39 @@
+# Manifest of the buck_plant plugin: what the UI shows about it (System panel).
+name = "Buck converter"
+description = "Three-phase buck stage with an RL load: the gates of the phases set the inductor currents and the output voltage"
+kind = "plant"
+
+[[flow]]
+from = "pin_tap"
+to = "analog_input"
+label = "gates to currents and voltage"
+
+[[port]]
+role = "pin_tap"
+name = "pins"
+meaning = "GPIO0, GPIO2, GPIO4: high-side gates of phases 1 to 3"
+
+[[port]]
+role = "analog_input"
+name = "quantity"
+meaning = "sense, vout, il1, il2 or il3"
+
+[[signal]]
+name = "il1_mA"
+unit = "mA"
+label = "inductor current, phase 1"
+
+[[signal]]
+name = "il2_mA"
+unit = "mA"
+label = "inductor current, phase 2"
+
+[[signal]]
+name = "il3_mA"
+unit = "mA"
+label = "inductor current, phase 3"
+
+[[signal]]
+name = "vout_mV"
+unit = "mV"
+label = "output voltage"

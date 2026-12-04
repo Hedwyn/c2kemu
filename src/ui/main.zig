@@ -234,6 +234,8 @@ const App = struct {
     runs: []const emu.run_registry.Entry = &.{},
     /// Development aid: tab to bring forward in its group during the first frames.
     startup_panel: ?Panel = null,
+    /// Panel to bring forward on this frame (a click-through of the System panel).
+    select_panel: ?Panel = null,
     frame_count: u32 = 0,
     plots: plot_panel.Panel,
     browser: signal_browser.Browser,
@@ -593,7 +595,7 @@ fn drawPanel(app: *App, panel: Panel) void {
         .inputs => app.inputs.draw(&app.session),
         .board => app.board.draw(&app.inputs, &app.session),
         .can => app.can.draw(&app.session),
-        .system => app.system.draw(&app.session),
+        .system => app.system.draw(&app.session, &app.inputs),
         .signals => app.browser.draw(&app.session, &app.plots, &app.watches),
     }
 }
@@ -610,7 +612,7 @@ fn drawLeaf(app: *App, index: usize, leaf: layout.Node.Leaf, rect: layout.Rect) 
             if (zgui.beginTabBar("##tabs", .{})) {
                 for (leaf.panels[0..leaf.panel_count]) |panel_id| {
                     const panel: Panel = @enumFromInt(panel_id);
-                    const selected = app.startup_panel == panel and app.frame_count < 5;
+                    const selected = (app.startup_panel == panel and app.frame_count < 5) or app.select_panel == panel;
                     var open = true;
                     if (zgui.beginTabItem(panel.title(), .{ .p_open = &open, .flags = .{ .set_selected = selected } })) {
                         drawPanel(app, panel);
@@ -693,6 +695,15 @@ fn frame(app: *App) void {
     app.inputs.pump(&app.session, &app.snapshot);
     app.can.pump(&app.session, &app.snapshot);
     app.system.pump(&app.session, &app.snapshot);
+    if (system_panel.open_request) |target| {
+        system_panel.open_request = null;
+        const panel: Panel = switch (target) {
+            .can => .can,
+            .console => .console,
+        };
+        app.showPanel(panel);
+        app.select_panel = panel;
+    }
     system_panel.wheel = rl.getMouseWheelMove();
     pruneEmptyPanels(app);
     const area: layout.Rect = .{
@@ -710,6 +721,7 @@ fn frame(app: *App) void {
     drawTopBar(app, display[0]);
     drawStatusBar(app, display[0], display[1] - status_bar_height);
     drawPopups(app);
+    app.select_panel = null;
 }
 
 /// Once the run is linked and its lists answered, hides the panels that have nothing to show and says so in the

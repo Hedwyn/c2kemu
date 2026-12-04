@@ -353,6 +353,26 @@ variable of the plugin's source file. See `plugins/test/taps.c`, and
 `plugins/examples/buck_plant.zig` for a complete model closing the loop around
 `control_loop` ([tutorial](../tutorials/closed-loop-plant.md)).
 
+## Describe it to the UI
+
+A plugin may embed a manifest: a TOML file that gives the System panel its name, kind, a description, which
+inputs feed which outputs and the labels of its signals. Without one it is drawn as a block named after its model.
+
+1. Write `<plugin>.manifest.toml` next to the source (see `plugins/examples/buck_plant.manifest.toml`):
+
+    ```toml
+    name = "24xx serial EEPROM"
+    kind = "memory"
+    ```
+
+2. Embed it in the descriptor: in Zig `.manifest = manifest.ptr, .manifest_len = manifest.len` with
+   `const manifest = @embedFile("<plugin>.manifest.toml");`; in C
+   `static const char manifest[] = {\n#embed "<plugin>.manifest.toml"\n};` with `.manifest = manifest,
+   .manifest_len = sizeof manifest`.
+
+The keys are in the [plugin API reference](../reference/plugin-api.md#manifest). A mistake in the manifest stops
+the run at start with the plugin and the key named.
+
 ## Rules
 
 * Callbacks run inside the emulation and must not block.

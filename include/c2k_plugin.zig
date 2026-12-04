@@ -8,7 +8,7 @@
 //! @author: Baptiste Pestourie
 //! SPDX-License-Identifier: MIT
 
-pub const abi_version: u32 = 5;
+pub const abi_version: u32 = 6;
 
 pub const Time = extern struct {
     /// CPU cycle count.
@@ -214,4 +214,8 @@ pub const Plugin = extern struct {
     analog_input: ?*const AnalogInputOps = null,
     pin_tap: ?*const PinTapOps = null,
     analog_output_tap: ?*const AnalogOutputTapOps = null,
+    /// Manifest: a TOML text embedded in the plugin that tells the UI what the plugin is (name, kind, flows,
+    /// ports, signals). Null when absent. Read once at start; it never changes behaviour.
+    manifest: ?[*]const u8 = null,
+    manifest_len: usize = 0,
 };

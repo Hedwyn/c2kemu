@@ -577,6 +577,11 @@ static const c2k_analog_input_ops analog_input_ops = {
 
 static const c2k_pin_tap_ops pin_tap_ops = {.on_edge = on_edge};
 
+/* Manifest for the UI (System panel), embedded at compile time (#embed is C23; clang accepts it under C11). */
+static const char manifest[] = {
+#embed "buck_plant_c.manifest.toml"
+};
+
 C2K_PLUGIN_DESCRIPTOR = {
     .abi_version = C2K_PLUGIN_ABI_VERSION,
     .name = "buck_plant_c",
@@ -584,4 +589,6 @@ C2K_PLUGIN_DESCRIPTOR = {
     .destroy = destroy,
     .analog_input = &analog_input_ops,
     .pin_tap = &pin_tap_ops,
+    .manifest = manifest,
+    .manifest_len = sizeof manifest,
 };
