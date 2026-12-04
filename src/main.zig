@@ -820,6 +820,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         if (pin_inputs_active) server.attachInputs(&pin_inputs);
         if (ui_can_active) server.attachCan(&ui_can_state, ui_loaded.can);
+        server.attachUiConfig(&ui_loaded);
         server.started(&control, &program);
         session.started = true;
     }

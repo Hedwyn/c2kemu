@@ -20,6 +20,11 @@ Not combined with `--lockstep`: the master drives the pins and the CAN buses.
 inputs = ["analog.A2", "gpio.GPIO8"]
 can = ["MCANA"]
 can_db = "commands.kcd"
+preloaded_signals = ["gpio.GPIO23", "buck_plant.il1_mA"]
+
+[view]
+source = false
+can = true
 
 [[component]]
 kind = "led"
@@ -37,9 +42,30 @@ Unknown keys are rejected; errors name the file and the line.
 | `can` | array of strings | CAN modules (`MCANA`, `CANA`, ...) the CAN panel shows and sends frames on. Each needs a node on the board: a [`[[can]]`](board-file.md#can) entry without `script`, which acknowledges frames in every run and sends what the panel queues |
 | `can_db` | string | signal database in KCD (Kayak XML) format (relative paths as for `[[can]]` scripts). The panel names and decodes the frames of its messages and builds frames from signal values. The `<Bus>` of the file named like the module is used, or the only bus of the file. Needs `can` |
 
+| `preloaded_signals` | array of strings | signals the UI follows and plots (one plot each) as soon as the run lists them, named by their label as with `--plot` (no globs). Added to the `--plot` options. A name the run does not list gives a console warning |
+
 The UI sets a value at any time; the emulator applies it at the start of its next run slice,
 stamped with the emulated time reached then (a value set while the run is stopped applies
 when it resumes). The Inputs panel lists the pins of other sources read-only, with their owner.
+
+## `[view]`
+
+One boolean per panel, named as in the layout file: `source`, `stack`, `locals`, `breakpoints`,
+`flow`, `postmortem`, `signals`, `plot`, `inputs`, `board`, `can`, `watch`, `registers`,
+`memory`, `peripherals`, `console`.
+
+| Value | Panel at start |
+|---|---|
+| `false` | hidden |
+| `true` | shown, even with nothing to show |
+| absent | hidden when it has nothing to show (no line information, no signals, no `inputs`...), shown otherwise |
+
+An unknown panel name gives a console warning and is ignored.
+
+`preloaded_signals` and `[view]` apply once, when the UI links to the run; the View menu and
+the plots stay the user's afterwards. With `--layout <file>` on the UI neither applies: the
+layout file holds the plots and the panel visibility. An emulator without the `c2k/ui/config`
+request leaves the availability rule alone.
 
 ## `[[component]]`
 

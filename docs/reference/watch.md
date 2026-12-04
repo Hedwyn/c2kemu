@@ -62,6 +62,16 @@ Pins the UI file hands to the front end (`inputs` and `[[component]]`, see [UI f
 A request for a pin another source owns, an unknown pin or a value outside `min` to `max`
 fails. The value applies at the start of the next run slice.
 
+## UI start
+
+What the UI file (see [UI file](ui-file.md)) says the UI opens on; read once at link time, by a UI started without a layout file.
+
+| Request | Arguments | Response body |
+|---|---|---|
+| `c2k/ui/config` | | `preloadedSignals`: signal labels to plot; `view`: panel name to boolean (shown or hidden). Both empty without a UI file |
+
+Panel names are not checked by the emulator: the UI warns about an unknown one.
+
 ## CAN
 
 Frames of the buses the UI file hands to the front end (`can`, see [UI file](ui-file.md); none in lockstep runs).

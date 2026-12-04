@@ -58,6 +58,7 @@ const watch_stream = @import("../../data_backends/watch.zig");
 const live_watch = @import("../../live_watch.zig");
 const ui_inputs = @import("../../ui_inputs.zig");
 const ui_can = @import("../../ui_can.zig");
+const ui_file = @import("../../ui_file.zig");
 const can_kcd = @import("../../can_db/kcd.zig");
 const live_resolve = @import("../live_resolve.zig");
 
@@ -132,6 +133,8 @@ pub const Server = struct {
     /// CAN traffic and commands of the UI (`c2k/can/*`), set by `attachCan`.
     can_ui: ?*ui_can.Ui = null,
     can_wiring: ui_can.Wiring = .{},
+    /// What the UI file says the UI opens on (`c2k/ui/config`), set by `attachUiConfig`.
+    ui_start: ?*const ui_file.Loaded = null,
     /// DAP-thread handlers holding `control` (`acquire`): `ended` waits for
     /// them before the run goes away.
     users: u32 = 0,
@@ -410,6 +413,7 @@ pub const Server = struct {
             .@"c2k/watch/figures" => self.watchFigures(request),
             .@"c2k/inputs/list" => self.inputsList(request),
             .@"c2k/inputs/set" => self.inputsSet(request),
+            .@"c2k/ui/config" => self.uiConfig(request),
             .@"c2k/can/list" => self.canList(request),
             .@"c2k/can/frames" => self.canFrames(request),
             .@"c2k/can/send" => self.canSend(request),
@@ -468,6 +472,8 @@ pub const Server = struct {
         @"c2k/inputs/list",
         @"c2k/inputs/set",
         /// Custom requests: CAN traffic and commands of the UI (UI file).
+        /// Custom request: what the UI opens on (UI file).
+        @"c2k/ui/config",
         @"c2k/can/list",
         @"c2k/can/frames",
         @"c2k/can/send",
@@ -1553,6 +1559,35 @@ pub const Server = struct {
             error.OutOfRange => "value outside the range of the pin",
         });
         self.respond(request, .{});
+    }
+
+    /// The run answers `c2k/ui/config` from `loaded` (UI file data, outlives the run).
+    pub fn attachUiConfig(self: *Server, loaded: *const ui_file.Loaded) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.ui_start = loaded;
+    }
+
+    /// Custom request `c2k/ui/config`: what the UI file says the UI opens on:
+    /// `preloadedSignals` (signal labels to plot) and `view` (panel name to
+    /// shown). Both empty without a UI file. Panel names are not checked here.
+    fn uiConfig(self: *Server, request: Request) void {
+        const loaded: ?*const ui_file.Loaded = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk self.ui_start;
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var view: std.json.ArrayHashMap(bool) = .{};
+        if (loaded) |found| for (found.view) |entry| {
+            view.map.put(arena, entry.name, entry.shown) catch return self.fail(request, "out of memory");
+        };
+        self.respond(request, .{
+            .preloadedSignals = if (loaded) |found| found.preloaded_signals else &[_][]const u8{},
+            .view = view,
+        });
     }
 
     /// The run exposes the CAN buses of the UI to `c2k/can/*` requests until

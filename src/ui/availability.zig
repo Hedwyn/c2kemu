@@ -42,7 +42,29 @@ pub fn reason(facts: Facts, name: []const u8) ?[]const u8 {
     };
 }
 
+/// What to do with a panel that starts shown.
+pub const Decision = union(enum) {
+    keep,
+    /// Hide it; the text says why.
+    hide: []const u8,
+    /// Show it (it may be hidden by the layout default).
+    show,
+};
+
+/// `explicit` is the value the UI file gives the panel, if any: it prevails over availability.
+pub fn decide(facts: Facts, name: []const u8, explicit: ?bool) Decision {
+    if (explicit) |shown| return if (shown) .show else .{ .hide = "set by the UI file" };
+    return if (reason(facts, name)) |why| .{ .hide = why } else .keep;
+}
+
 const testing = std.testing;
+
+test "an explicit value beats availability" {
+    try testing.expectEqual(Decision.show, decide(.{}, "source", true));
+    try testing.expectEqualStrings("set by the UI file", decide(.{ .has_lines = true }, "source", false).hide);
+    try testing.expectEqualStrings("the image has no line information", decide(.{}, "source", null).hide);
+    try testing.expectEqual(Decision.keep, decide(.{ .has_lines = true }, "source", null));
+}
 
 test "panels without run dependence are always available" {
     for ([_][]const u8{ "watch", "registers", "memory", "peripherals", "console", "unknown" }) |name| {

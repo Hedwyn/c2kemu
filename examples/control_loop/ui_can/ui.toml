@@ -1,3 +1,9 @@
 # CAN panel of board.toml: CANA, frames decoded with control_loop.kcd.
 can = ["CANA"]
 can_db = "examples/control_loop/control_loop.kcd"
+
+# Opens on the regulated current, without the Peripherals panel.
+preloaded_signals = ["buck_plant.il1_mA"]
+
+[view]
+peripherals = false

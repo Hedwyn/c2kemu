@@ -17,6 +17,7 @@ const zgui = @import("zgui");
 const layout = @import("layout.zig");
 const layout_file = @import("layout_file.zig");
 const availability = @import("availability.zig");
+
 const session_mod = @import("session.zig");
 const theme = @import("theme.zig");
 const plot_panel = @import("plot_panel.zig");
@@ -165,6 +166,9 @@ const speeds = [_]struct { label: [:0]const u8, factor: f64 }{
     .{ .label = "x0.01", .factor = 0.01 },
 };
 
+/// A panel the UI file forces shown or hidden.
+const ViewEntry = struct { name: []u8, shown: bool };
+
 /// One-shot hiding of the panels without data, for a project opened without a layout file.
 const Prune = struct {
     /// Armed at start; cleared once the panels were pruned.
@@ -175,6 +179,31 @@ const Prune = struct {
     answered: bool = false,
     has_lines: bool = false,
     has_variables: bool = false,
+    /// `c2k/ui/config` asked and answered (or refused).
+    config_tag: u32 = 0,
+    config_answered: bool = false,
+    /// Signals to plot from the UI file.
+    preloaded: std.ArrayList(Preloaded) = .empty,
+    /// Panels forced shown or hidden by the UI file.
+    view: std.ArrayList(ViewEntry) = .empty,
+    /// Frames since the run answered, for the missing-signal warning.
+    frames_waiting: u32 = 0,
+
+    const Preloaded = struct { label: []u8, plotted: bool = false, warned: bool = false };
+
+    fn deinit(self: *Prune, gpa: std.mem.Allocator) void {
+        for (self.preloaded.items) |item| gpa.free(item.label);
+        self.preloaded.deinit(gpa);
+        for (self.view.items) |item| gpa.free(item.name);
+        self.view.deinit(gpa);
+    }
+
+    fn explicit(self: *const Prune, name: []const u8) ?bool {
+        for (self.view.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return item.shown;
+        }
+        return null;
+    }
 };
 
 const App = struct {
@@ -685,12 +714,20 @@ fn pruneEmptyPanels(app: *App) void {
         state.asked = true;
         state.tag = session_mod.debugTag(.info, 1);
         app.session.call("c2k/info", null, state.tag);
+        state.config_tag = session_mod.debugTag(.info, 2);
+        app.session.call("c2k/ui/config", null, state.config_tag);
     }
     var answers: std.ArrayList(session_mod.Answer) = .empty;
     defer answers.deinit(app.gpa);
     app.session.takeAnswers(&answers, .{ .debug = .info });
     defer for (answers.items) |answer| app.session.freeAnswer(answer);
     for (answers.items) |answer| {
+        if (answer.tag == state.config_tag and state.config_tag != 0) {
+            // An emulator without the request keeps the availability rule.
+            state.config_answered = true;
+            if (answer.ok) readUiConfig(app, answer.text);
+            continue;
+        }
         if (answer.tag != state.tag) continue;
         state.answered = true;
         // An emulator that cannot tell keeps every debug panel.
@@ -703,7 +740,7 @@ fn pruneEmptyPanels(app: *App) void {
         state.has_lines = parsed.value.hasLines;
         state.has_variables = parsed.value.hasVariables;
     }
-    if (!state.answered or !app.inputs.listed or !app.can.listed) return;
+    if (!state.answered or !state.config_answered or !app.inputs.listed or !app.can.listed) return;
     state.enabled = false;
     const facts: availability.Facts = .{
         .has_lines = state.has_lines,
@@ -713,15 +750,49 @@ fn pruneEmptyPanels(app: *App) void {
         .component_count = @intCast(app.inputs.components.items.len),
         .can_bus_count = if (app.can.catalog) |catalog| @intCast(catalog.buses.len) else 0,
     };
+    for (state.view.items) |item| {
+        if (std.meta.stringToEnum(Panel, item.name) != null) continue;
+        var buffer: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "ui file: [view] has no panel named '{s}', ignored", .{item.name}) catch continue;
+        app.session.logLines(.console, line);
+    }
     for (view_groups) |group| {
         for (group.panels) |panel| {
-            const reason = availability.reason(facts, @tagName(panel)) orelse continue;
-            if (!app.isShown(panel)) continue;
-            app.hidePanel(panel);
-            var buffer: [160]u8 = undefined;
-            const line = std.fmt.bufPrint(&buffer, "{s} panel hidden: {s} (View menu restores it)", .{ panel.title(), reason }) catch continue;
-            app.session.logLines(.console, line);
+            switch (availability.decide(facts, @tagName(panel), state.explicit(@tagName(panel)))) {
+                .keep => {},
+                .show => {
+                    if (app.isShown(panel)) continue;
+                    app.showPanel(panel);
+                    var buffer: [160]u8 = undefined;
+                    const line = std.fmt.bufPrint(&buffer, "{s} panel shown: set by the UI file", .{panel.title()}) catch continue;
+                    app.session.logLines(.console, line);
+                },
+                .hide => |reason| {
+                    if (!app.isShown(panel)) continue;
+                    app.hidePanel(panel);
+                    var buffer: [160]u8 = undefined;
+                    const line = std.fmt.bufPrint(&buffer, "{s} panel hidden: {s} (View menu restores it)", .{ panel.title(), reason }) catch continue;
+                    app.session.logLines(.console, line);
+                },
+            }
         }
+    }
+}
+
+/// Keeps the `preloadedSignals` and `view` of a `c2k/ui/config` body.
+fn readUiConfig(app: *App, text: []const u8) void {
+    const Config = struct { preloadedSignals: []const []const u8 = &.{}, view: std.json.ArrayHashMap(bool) = .{} };
+    const parsed = std.json.parseFromSlice(Config, app.gpa, text, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    const state = &app.prune;
+    for (parsed.value.preloadedSignals) |label| {
+        const copy = app.gpa.dupe(u8, label) catch return;
+        state.preloaded.append(app.gpa, .{ .label = copy }) catch return app.gpa.free(copy);
+    }
+    var entries = parsed.value.view.map.iterator();
+    while (entries.next()) |entry| {
+        const copy = app.gpa.dupe(u8, entry.key_ptr.*) catch return;
+        state.view.append(app.gpa, .{ .name = copy, .shown = entry.value_ptr.* }) catch return app.gpa.free(copy);
     }
 }
 
@@ -747,7 +818,34 @@ fn applyStartupPlots(app: *App, options: Options, plotted: *[max_plot_options]bo
             app.plots.addSignal(&app.session, id, null);
         }
     }
+    // Signals of the UI file: a plant signal shows up once its plugin is loaded, so a missing one is
+    // reported after a while.
+    const state = &app.prune;
+    if (state.preloaded.items.len != 0) state.frames_waiting +|= 1;
+    for (state.preloaded.items) |*item| {
+        if (item.plotted) continue;
+        var found: ?u16 = null;
+        {
+            app.session.data.lock();
+            defer app.session.data.unlock();
+            for (app.session.data.sources.items) |source| {
+                if (std.mem.eql(u8, source.label, item.label)) found = source.id;
+            }
+        }
+        if (found) |id| {
+            item.plotted = true;
+            app.plots.addSignal(&app.session, id, null);
+        } else if (state.frames_waiting > preloaded_grace_frames and !item.warned) {
+            item.warned = true;
+            var buffer: [200]u8 = undefined;
+            const line = std.fmt.bufPrint(&buffer, "ui file: preloaded signal '{s}' is not in the run's signal list", .{item.label}) catch continue;
+            app.session.logLines(.console, line);
+        }
+    }
 }
+
+/// Frames a `preloaded_signals` name may stay unlisted before the console warns.
+const preloaded_grace_frames = 300;
 
 const synthetic_frames = 130;
 
@@ -981,6 +1079,7 @@ pub fn main(init: std.process.Init) !void {
     // without data; only the bare UI and `--layout` involve a layout file.
     app.prune.enabled = (options.image != null or options.attach != null) and options.layout == null and
         options.synthetic == null and options.screenshot == null;
+    defer app.prune.deinit(gpa);
     var persistence = Persistence.resolve(gpa, init.io, init.environ_map, options);
     defer if (persistence) |*found| found.deinit(gpa);
     if (persistence) |*found| loadLayout(&app, init.io, found);
