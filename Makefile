@@ -9,7 +9,7 @@
 #   make control-loop            docs/tutorials/control-loop.md: emulator + firmware
 #   make closed-loop-plant       docs/tutorials/closed-loop-plant.md: emulator + firmware
 #   make closed-loop-plant-ui    same, then opens the live UI on the plant board
-#   make closed-loop-can-ui      same, on the board with the CAN panel (board_can.toml)
+#   make closed-loop-can-ui      same, on the board with the CAN panel (ui_can/)
 #   make control-loop-ui         firmware + emulator, then the live UI with Inputs and Board panels (docs/how-to/ui.md)
 
 ZIG      ?= zig
@@ -57,10 +57,10 @@ closed-loop-plant-ui: control-loop-firmware
 	zig-out/bin/c2kemu-ui $(CONTROL_FIRMWARE) --board $(PLANT_BOARD)
 
 # Same, on the board with the CAN panel: telemetry decoded, setpoint sent from the UI.
-closed-loop-can-ui: PLANT_BOARD := $(CONTROL_DIR)/board_can.toml
+closed-loop-can-ui: PLANT_BOARD := $(CONTROL_DIR)/ui_can/board.toml
 closed-loop-can-ui: closed-loop-plant-ui
 
 # No plant: the UI drives the current sense with a slider (Inputs panel) and draws an LED and a button (Board panel).
 control-loop-ui: control-loop-firmware
 	$(ZIG) build -Doptimize=$(OPTIMIZE) $(addprefix -Dplugin=,$(CONTROL_UI_PLUGINS)) install ui
-	zig-out/bin/c2kemu-ui $(CONTROL_FIRMWARE) --board $(CONTROL_DIR)/board_ui.toml
+	zig-out/bin/c2kemu-ui $(CONTROL_FIRMWARE) --board $(CONTROL_DIR)/ui_inputs/board.toml

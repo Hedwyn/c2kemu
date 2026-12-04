@@ -1,4 +1,4 @@
-//! Board panel: the LEDs, buttons and 7-segment displays of the board file.
+//! Board panel: the LEDs, buttons and 7-segment displays of the UI file.
 //! LEDs and displays follow the levels of their GPIO pins, taken from the
 //! sample stream; a button holds its pin at the pressed level while the mouse
 //! button is down.
@@ -28,7 +28,7 @@ pub const Panel = struct {
 
     pub fn draw(self: *Panel, inputs: *input_panel.Panel, session: *Session) void {
         if (inputs.components.items.len == 0) {
-            zgui.textColored(palette.text_disabled, "No components (no run, or no [[component]] in the board file)", .{});
+            zgui.textColored(palette.text_disabled, "No components (no run, or no [[component]] in the UI file)", .{});
             return;
         }
         for (inputs.components.items, 0..) |component, index| {

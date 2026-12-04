@@ -46,6 +46,7 @@ nav = [
   { "Reference" = [
     { "Command line" = "reference/cli.md" },
     { "Board file" = "reference/board-file.md" },
+    { "UI file" = "reference/ui-file.md" },
     { "Plugin API" = "reference/plugin-api.md" },
     { "Lockstep session" = "reference/lockstep.md" },
     { "Watch protocol" = "reference/watch.md" },

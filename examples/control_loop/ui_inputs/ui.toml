@@ -1,0 +1,14 @@
+# UI of board.toml: the current sense (A2) is a slider of the Inputs panel, in
+# amperes; LED1 (GPIO23) and a button on GPIO12 are drawn by the Board panel.
+inputs = ["analog.A2"]
+
+[[component]]
+kind = "led"
+pin = "GPIO23"
+label = "LED1"
+
+[[component]]
+kind = "button"
+pin = "GPIO12"
+label = "Button"
+active_low = true

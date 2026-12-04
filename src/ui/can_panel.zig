@@ -1,7 +1,6 @@
-//! CAN panel: the frames on the buses the board file hands to the UI (`[ui]
-//! can`) with their emulated times, decoded with the signal database when the
-//! board file has one, and a form sending a frame (raw, or a database message
-//! built from signal values) as a node of the bus.
+//! CAN panel: the frames on the buses the UI file lists (`can`) with their
+//! emulated times, decoded with the signal database when the UI file has one, and a form sending a frame (raw, or a database message
+//! built from signal values) through the node of the board on the bus.
 //!
 //! @date: 02.12.2026
 //! @author: Baptiste Pestourie
@@ -123,7 +122,7 @@ pub const Panel = struct {
             if (reply.tag == self.frames_tag) self.waiting = false;
             if (reply.tag == self.list_tag) self.listed = true;
             if (!reply.ok) {
-                // The emulator lists no CAN bus when the board file has none: not an error to show.
+                // The emulator lists no CAN bus when the UI file lists none: not an error to show.
                 if (reply.tag != self.list_tag) self.setMessage(reply.text);
                 continue;
             }
@@ -175,7 +174,7 @@ pub const Panel = struct {
 
     pub fn draw(self: *Panel, session: *Session) void {
         const catalog = &(self.catalog orelse {
-            zgui.textColored(palette.text_disabled, "No CAN bus (no run, or no `can` key in the [ui] section of the board file)", .{});
+            zgui.textColored(palette.text_disabled, "No CAN bus (no run, or no `can` key in the UI file)", .{});
             return;
         });
         self.drawToolbar(catalog);

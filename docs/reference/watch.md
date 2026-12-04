@@ -52,7 +52,7 @@ slice.
 
 ## Inputs
 
-Pins the board file hands to the front end (`[ui]`, see [Board file](board-file.md#ui-and-component)):
+Pins the UI file hands to the front end (`inputs` and `[[component]]`, see [UI file](ui-file.md)):
 
 | Request | Arguments | Response body |
 |---|---|---|
@@ -64,7 +64,7 @@ fails. The value applies at the start of the next run slice.
 
 ## CAN
 
-Frames of the buses the board file hands to the front end (`[ui] can`; none in lockstep runs).
+Frames of the buses the UI file hands to the front end (`can`, see [UI file](ui-file.md); none in lockstep runs).
 
 | Request | Arguments | Response body |
 |---|---|---|

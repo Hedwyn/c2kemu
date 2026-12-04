@@ -80,8 +80,12 @@ over a socket (`docs/tutorials/co-simulation.md`). `board_fmu_sync.toml` and
 `plant/BuckPlantSync.mo` give the same loop a synchronous half bridge (low gates,
 current reversal, dead-time conduction; `docs/how-to/synchronous-plant.md`).
 
-`board_can.toml` closes the loop on the plant and opens CANA in the UI CAN panel
-(`c2kemu-ui ... --board examples/control_loop/board_can.toml --run`): the telemetry
+`ui_inputs/` is a LaunchPad driven from the UI (`c2kemu-ui ... --board
+examples/control_loop/ui_inputs/board.toml --run`): `ui.toml` makes the current
+sense a slider and draws LED1 and a button.
+
+`ui_can/` closes the loop on the plant and opens CANA in the UI CAN panel
+(`c2kemu-ui ... --board examples/control_loop/ui_can/board.toml --run`): the telemetry
 frame (0x200) is decoded with `control_loop.kcd`, a script sends a 5 A setpoint
 command (0x110, 0.1 A, 16 bits little endian) at 30 ms, and the panel sends others
 that the regulated current follows.

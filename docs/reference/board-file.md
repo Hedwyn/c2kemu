@@ -159,45 +159,6 @@ lists (the `bindings` frame carries the names). A bound CAN bus uses the bit
 rate of the bus (`bit_rate` of a [`[[can]]`](#can) entry, else 500 kbit/s) and
 exists in lockstep runs only.
 
-## `[ui]` and `[[component]]`
-
-What the [UI](../how-to/ui.md) of a debug session (`--dap`, `--observable`) drives and draws. Without a UI
-the pins sit at their idle level (a GPIO pin low, an analog pin at mid-scale), as for
-`[lockstep]`.
-
-```toml
-[ui]
-inputs = ["analog.A2", "gpio.GPIO8"]
-
-[[component]]
-kind = "led"
-pin = "GPIO23"
-label = "LED1"
-```
-
-| Key | Type | Description |
-|---|---|---|
-| `inputs` | array of strings | pins the UI drives, named as in [`[lockstep]`](#lockstep): `analog.<pin>` (set in the quantity of the pin when it has an `[analog_scale]`, in volts otherwise) or `gpio.GPIO<n>`. A pin takes one source: it cannot also be in `[analog]`, `[gpio]` or `[lockstep]`, nor a participant |
-| `can` | array of strings | CAN modules (`MCANA`, `CANA`, ...) the UI shows in its CAN panel and sends frames on, as one more node of their bus. The node is on the bus in every run of the board, a UI attached or not, and acknowledges frames as a CAN tool plugged into the bus would. Not available in lockstep runs |
-| `can_db` | string | signal database in KCD (Kayak XML) format, read with the board file (relative paths as for `[[can]]` scripts). The panel names and decodes the frames of its messages and builds frames from signal values. The `<Bus>` of the file named like the module is used, or the only bus of the file. Needs `can` |
-
-The UI sets a value at any time; the emulator applies it at the start of its next run slice,
-stamped with the emulated time reached then (a value set while the run is stopped applies
-when it resumes). The Inputs panel lists the pins of other sources read-only, with their owner.
-
-`[[component]]` entries are parts of the board the Board panel draws:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `kind` | string | required | `"led"` (follows its pin), `"button"` (holds its pin at the pressed level while the mouse button is down; the pin is an input of the UI), `"segment7"` (a 7-segment display) |
-| `pin` | string | required for `led`, `button` | `GPIO<n>` |
-| `pins` | array of strings | required for `segment7` | eight `GPIO<n>`: segments a to g, then the decimal point |
-| `label` | string | the pin | name shown next to the part |
-| `active_low` | boolean | `false` | lit (or pressed) when the pin is low; a button idles high, a display is a common anode |
-
-LEDs and displays read the pin level from the [sample stream](watch.md), which the panel
-subscribes to when it draws them.
-
 ## `[identity]`
 
 Device identification registers firmware reads (`SysCtl_getDeviceParametric()`,
@@ -245,16 +206,19 @@ External reset applied during the run. Repeatable.
 
 ## `[[can]]`
 
-Scripted node on the CAN bus of a module: the rest of a CAN network (a host
-controller, other ECUs) replaying a candump log on the emulated time base.
-Repeatable, with any number of nodes per bus. It works in every run mode and
+Node on the CAN bus of a module. With `script`, a scripted node: the rest of a
+CAN network (a host controller, other ECUs) replaying a candump log on the
+emulated time base. Without it, a node that only acknowledges frames, as a CAN
+tool plugged into the bus would: the node the [UI](ui-file.md) of a debug session
+sends through. It is on the bus in every run, a UI attached or not. Repeatable,
+with any number of scripted nodes per bus and one node without script. It works in every run mode and
 does not need a host interface; the run is the same in a plain and a
 [lockstep](lockstep.md) run.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `bus` | string | required | CAN module of the device: `"MCANA"`, `"MCANB"` (F28P65x), `"CANA"`, `"CANB"` (as the device has them); `"can.<module>"` is accepted too |
-| `script` | string | required | candump log file (`(seconds) interface ID#DATA`, as written by `candump -L` and by `--log_bus`), relative to the working directory. CAN FD lines (`##`) are accepted |
+| `script` | string | | candump log file (`(seconds) interface ID#DATA`, as written by `candump -L` and by `--log_bus`), relative to the working directory. CAN FD lines (`##`) are accepted. Without it, `timing`, `offset`, `interface`, `repeat` and `log` are rejected |
 | `bit_rate` | integer | `500000` | nominal bit rate of the bus, in bit/s. It belongs to the bus: nodes of the same bus that set it must agree |
 | `timing` | string | `"absolute"` | `"absolute"`: the time stamps are emulated times. `"relative"`: relative to the first frame of the file (replay of a capture) |
 | `offset` | duration string | `"0s"` | added to every frame time |

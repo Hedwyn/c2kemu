@@ -77,6 +77,7 @@ pub const wallclock = @import("wallclock.zig");
 pub const vbus = @import("vbus/root.zig");
 pub const lockstep = @import("lockstep/root.zig");
 pub const ui_inputs = @import("ui_inputs.zig");
+pub const ui_file = @import("ui_file.zig");
 pub const board = @import("board/root.zig");
 
 test {

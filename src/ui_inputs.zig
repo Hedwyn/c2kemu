@@ -1,7 +1,7 @@
 //! Pin stimuli given by the UI of a debug session: the front end acts as one
 //! more co-simulation client, next to a lockstep master.
 //!
-//! The pins listed in the board file `[ui]` section are driven by the same
+//! The pins listed in the UI file (`inputs` and button components) are driven by the same
 //! input drivers as a lockstep master's (`lockstep/inputs.zig`). Requests of
 //! the debugger thread only park the value in a mailbox; the run loop moves it
 //! into the driver between slices, stamped with the emulated time it reaches
@@ -60,7 +60,7 @@ pub const Component = struct {
     active_low: bool = false,
 };
 
-/// What the UI can drive and show, from the board file.
+/// What the UI can drive and show, from the UI file.
 pub const Wiring = struct {
     slots: []const Slot = &.{},
     foreign: []const Foreign = &.{},

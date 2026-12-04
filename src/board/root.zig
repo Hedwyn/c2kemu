@@ -58,10 +58,11 @@
 //! B3 = { table = [["0s", 0], ["1ms", 1000], ["2ms", 500]], noise_mv = 3 }
 //! B4 = { source = "plugin", model = "thermistor", params = { beta = 3950 } }
 //!
-//! [[can]]                          # one per scripted node on a CAN bus
+//! [[can]]                          # a node on a CAN bus
 //! bus = "MCANA"                    # CAN module (MCANA, CANA, ...)
 //! bit_rate = 500_000               # bus nominal bit rate (default 500000), same for every node of the bus
-//! script = "traffic.log"           # candump log replayed by the node
+//! script = "traffic.log"           # candump log replayed by the node; without it, a node that only
+//!                                  # acknowledges frames (the one the UI of a debug session sends through)
 //! timing = "absolute"              # absolute (default: stamps are emulated times) or relative (to the first frame)
 //! offset = "10ms"                  # added to every frame time (default 0s)
 //! interface = "can0"               # replays the lines of this interface only (default: all)
@@ -74,16 +75,6 @@
 //! can = ["MCANA"]                        # CAN buses it sends frames on and receives from
 //! sample_stops = ["analog.A2"]           # analog inputs the run returns for before each conversion
 //!
-//! [ui]                             # pins the UI of a debug session drives (one source per pin)
-//! inputs = ["analog.A2", "gpio.GPIO8"]
-//! can = ["MCANA"]                  # CAN buses the UI shows and sends on
-//! can_db = "commands.kcd"          # signal database (KCD) naming and decoding the frames
-//!
-//! [[component]]                    # a part of the board the UI draws
-//! kind = "led"                     # led, button (drives its pin) or segment7 (pins a to g, then dp)
-//! pin = "GPIO23"                   # pins = [...] for segment7
-//! label = "LED1"                   # default: the pin
-//! active_low = false               # lit / pressed when the pin is low
 //! ```
 //!
 //! Buses are those of the device: `i2c.<name>` for its I2C modules (`i2c.I2CA`),
@@ -111,9 +102,7 @@ const plugin_signals = @import("../plugin_signals.zig");
 const devid = @import("../devid.zig");
 const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
-const ui_inputs = @import("../ui_inputs.zig");
 const ui_can = @import("../ui_can.zig");
-const can_kcd = @import("../can_db/kcd.zig");
 const can_scripted = @import("../vbus/can/scripted.zig");
 const can_bus = @import("../vbus/can/bus.zig");
 
@@ -162,6 +151,9 @@ pub const CanNode = struct {
     node: can_bus.Node,
     /// The script of a scripted node.
     scripted: ?*can_scripted.ScriptedNode = null,
+    /// The node of a `[[can]]` entry without script: it acknowledges the
+    /// frames and sends those the UI of a debug session queues.
+    sender: ?*ui_can.Sender = null,
     /// File the received frames of a scripted node are logged to.
     log_path: ?[]const u8 = null,
 };
@@ -205,10 +197,6 @@ pub const Board = struct {
     signals: plugin_signals.Registry = .{},
     /// What a lockstep master drives and watches (`[lockstep]`).
     lockstep: lockstep.Wiring = .{},
-    /// What the UI of a debug session drives (`[ui]`).
-    ui: ui_inputs.Wiring = .{},
-    /// CAN buses and signal database of the UI (`[ui]`).
-    ui_can: ui_can.Wiring = .{},
     /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
     can_nodes: []const CanNode = &.{},
     can_taps: []const CanTap = &.{},
@@ -363,14 +351,11 @@ pub const Board = struct {
         if (try root.subTable("analog")) |table| try self.addAnalog(table, registry, diag);
         if (try root.subTable("gpio")) |table| try self.addGpio(table, diag);
         if (try root.subTable("lockstep")) |table| try self.addLockstep(table, diag);
-        if (try root.subTable("ui")) |table| try self.addUi(table, registry, diag);
 
         const reset_tables = try root.tables("reset");
         const participant_tables = try root.tables("participant");
         const can_tables = try root.tables("can");
-        const component_tables = try root.tables("component");
         try root.finish();
-        try self.addComponents(component_tables, diag);
 
         const resets = try arena.alloc(ResetStimulus, reset_tables.len);
         for (resets, reset_tables) |*stimulus, value| {
@@ -419,7 +404,22 @@ pub const Board = struct {
                 }
                 try rates.append(arena, .{ .bus = module_name, .rate = rate });
             }
-            const script_path = try fields.string("script") orelse return diag.fail(table.line, "can: missing 'script'", .{});
+            const log_path = try fields.string("log");
+            const script_path = try fields.string("script") orelse {
+                // No script: a node that only acknowledges frames.
+                for ([_][]const u8{ "timing", "offset", "interface", "repeat", "log" }) |key| {
+                    if (table.find(key)) |entry| return diag.fail(entry.line, "can.{s}: needs 'script'", .{key});
+                }
+                try fields.finish();
+                for (nodes.items) |other| {
+                    if (other.sender != null and std.mem.eql(u8, other.bus, module_name))
+                        return diag.fail(table.line, "can: {s} already has a node without script", .{module_name});
+                }
+                const sender = try arena.create(ui_can.Sender);
+                sender.* = .{};
+                try nodes.append(arena, .{ .bus = module_name, .node = .of(ui_can.Sender, sender), .sender = sender });
+                continue;
+            };
             var options: can_scripted.ScriptedNode.Options = .{};
             if (try fields.string("timing")) |name| {
                 options.timing = std.meta.stringToEnum(can_scripted.ScriptedNode.Timing, name) orelse
@@ -433,7 +433,6 @@ pub const Board = struct {
                     return diag.fail(table.find("repeat").?.line, "can.repeat: invalid duration '{s}' (e.g. 100ms, 250us)", .{text});
                 if (options.period_ps == 0) return diag.fail(table.find("repeat").?.line, "can.repeat: the period must be positive", .{});
             }
-            const log_path = try fields.string("log");
             try fields.finish();
 
             const files = registry.files orelse return diag.fail(table.find("script").?.line, "can.script: files are not available here", .{});
@@ -456,6 +455,14 @@ pub const Board = struct {
         self.can_nodes = nodes.items;
     }
 
+    /// The node without script of the bus of module `name` (`[[can]]` entry).
+    pub fn canSender(self: *const Board, name: []const u8) ?*ui_can.Sender {
+        for (self.can_nodes) |entry| {
+            if (entry.sender != null and std.mem.eql(u8, entry.bus, name)) return entry.sender;
+        }
+        return null;
+    }
+
     /// Nominal bit rate of the bus of module `name`.
     pub fn canBitRate(self: *const Board, name: []const u8) u32 {
         for (self.can_rates) |entry| if (std.mem.eql(u8, entry.bus, name)) return entry.rate;
@@ -463,7 +470,7 @@ pub const Board = struct {
     }
 
     /// Name of the CAN module `name` (`MCANA`), ignoring case.
-    fn canModuleName(self: *const Board, name: []const u8) ?[]const u8 {
+    pub fn canModuleName(self: *const Board, name: []const u8) ?[]const u8 {
         inline for (.{ self.device.peripherals.mcan, self.device.peripherals.dcan }) |list| {
             for (list) |entry| if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.name;
         }
@@ -597,178 +604,8 @@ pub const Board = struct {
         self.lockstep = .{ .inputs = slots.items, .outputs = outputs, .can = ports.items };
     }
 
-    /// Reads the `[ui]` section: the inputs become stimuli of their pins, fed
-    /// by the UI of a debug session.
-    fn addUi(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
-        const arena = self.arena.allocator();
-        const fields: toml.Fields = .{ .table = table, .diag = diag, .context = "ui" };
-        var slots: std.ArrayList(ui_inputs.Slot) = .empty;
-        var added: std.ArrayList(analog_mod.Entry) = .empty;
-        if (table.get("inputs")) |entry| {
-            for (try self.nameList(entry, "ui.inputs", diag)) |name| {
-                for (slots.items) |other| {
-                    if (std.mem.eql(u8, other.name, name)) return diag.fail(entry.line, "ui.inputs: '{s}' listed twice", .{name});
-                }
-                const dot = std.mem.indexOfScalar(u8, name, '.') orelse
-                    return diag.fail(entry.line, "ui.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
-                const kind = name[0..dot];
-                const pin_name = name[dot + 1 ..];
-                if (std.mem.eql(u8, kind, "gpio")) {
-                    const pin = try self.gpioPin(pin_name, "ui.inputs", entry.line, diag);
-                    const input = try arena.create(ui_inputs.GpioInput);
-                    input.* = .{ .gpa = arena };
-                    try self.attachGpioInput(pin, input.driver(), "ui.inputs", entry.line, diag);
-                    self.gpio_inputs.items[self.gpio_inputs.items.len - 1].live = true;
-                    try slots.append(arena, .{ .name = name, .driver = .{ .gpio = input } });
-                } else if (std.mem.eql(u8, kind, "analog")) {
-                    const pin = try self.analogPin(arena, pin_name, entry.line, diag);
-                    for (self.analog.entries) |other| {
-                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "ui.inputs: pin {s} already has a stimulus in [analog] or [lockstep]", .{pin});
-                    }
-                    for (added.items) |other| {
-                        if (std.mem.eql(u8, other.pin, pin)) return diag.fail(entry.line, "ui.inputs: pin {s} listed twice", .{pin});
-                    }
-                    const scale = self.scaleOf(pin);
-                    const input = try arena.create(ui_inputs.AnalogInput);
-                    input.* = .{ .gpa = arena };
-                    if (scale) |known| input.idle = known.microUnits(analog_mod.idle_uv);
-                    const pin_z = try arena.allocSentinel(u8, pin.len, 0);
-                    @memcpy(pin_z, pin);
-                    try added.append(arena, .{ .pin = pin, .scale = scale, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
-                    try slots.append(arena, .{ .name = name, .driver = .{ .analog = input }, .scale = scale });
-                } else {
-                    return diag.fail(entry.line, "ui.inputs: '{s}' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)", .{name});
-                }
-            }
-        }
-        try self.addUiCan(table, registry, diag);
-        try fields.finish();
-        if (added.items.len != 0) {
-            const merged = try arena.alloc(analog_mod.Entry, self.analog.entries.len + added.items.len);
-            @memcpy(merged[0..self.analog.entries.len], self.analog.entries);
-            @memcpy(merged[self.analog.entries.len..], added.items);
-            self.analog.entries = merged;
-        }
-        self.ui = .{ .slots = slots.items };
-    }
-
-    /// Reads the CAN keys of `[ui]`: `can` (modules) and `can_db` (KCD file).
-    fn addUiCan(self: *Board, table: *toml.Table, registry: models.Registry, diag: *Diagnostic) !void {
-        const arena = self.arena.allocator();
-        var buses: std.ArrayList([]const u8) = .empty;
-        if (table.get("can")) |entry| {
-            for (try self.nameList(entry, "ui.can", diag)) |name| {
-                const module = self.canModuleName(name) orelse
-                    return diag.fail(entry.line, "ui.can: unknown CAN module '{s}' (CAN modules: {f})", .{ name, CanModuleList{ .device = self.device } });
-                for (buses.items) |other| {
-                    if (std.mem.eql(u8, other, module)) return diag.fail(entry.line, "ui.can: '{s}' listed twice", .{name});
-                }
-                try buses.append(arena, module);
-            }
-        }
-        var database: ?*const can_kcd.Database = null;
-        if (table.get("can_db")) |entry| {
-            const path = switch (entry.value) {
-                .string => |text| text,
-                else => return diag.fail(entry.line, "ui.can_db: expected a file name", .{}),
-            };
-            if (buses.items.len == 0) return diag.fail(entry.line, "ui.can_db: needs 'can' (the buses it describes)", .{});
-            const files = registry.files orelse return diag.fail(entry.line, "ui.can_db: files are not available here", .{});
-            const text = files.read(arena, path) catch |err|
-                return diag.fail(entry.line, "ui.can_db: {s}: {t}", .{ path, err });
-            const parsed = try arena.create(can_kcd.Database);
-            var error_line: usize = 0;
-            parsed.* = can_kcd.Database.parse(arena, text, &error_line) catch |err|
-                return diag.fail(entry.line, "ui.can_db: {s}, line {d}: {t}", .{ path, error_line, err });
-            database = parsed;
-        }
-        self.ui_can = .{ .buses = buses.items, .database = database };
-    }
-
-    /// Reads the `[[component]]` entries: parts the UI draws. A button gets
-    /// its pin as an input of the UI.
-    fn addComponents(self: *Board, tables: []const toml.Value, diag: *Diagnostic) !void {
-        const arena = self.arena.allocator();
-        var components: std.ArrayList(ui_inputs.Component) = .empty;
-        var slots: std.ArrayList(ui_inputs.Slot) = .empty;
-        try slots.appendSlice(arena, self.ui.slots);
-        for (tables) |value| {
-            const line = value.table.line;
-            const fields: toml.Fields = .{ .table = value.table, .diag = diag, .context = "component" };
-            const kind_name = try fields.string("kind") orelse return diag.fail(line, "component: missing 'kind' (led, button or segment7)", .{});
-            const kind = std.meta.stringToEnum(ui_inputs.Component.Type, kind_name) orelse
-                return diag.fail(value.table.find("kind").?.line, "component.kind: unknown kind '{s}' (led, button, segment7)", .{kind_name});
-            const active_low = try fields.boolean("active_low") orelse false;
-            var pins: std.ArrayList([]const u8) = .empty;
-            const single = kind != .segment7;
-            if (single) {
-                const name = try fields.string("pin") orelse return diag.fail(line, "component: a {s} needs 'pin' (GPIO<n>)", .{kind_name});
-                const number = try self.gpioPin(name, "component.pin", value.table.find("pin").?.line, diag);
-                try pins.append(arena, try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{number}));
-            } else {
-                const entry = value.table.get("pins") orelse return diag.fail(line, "component: a segment7 needs 'pins' (8 pins: a to g, then dp)", .{});
-                for (try self.nameList(entry, "component.pins", diag)) |name| {
-                    const number = try self.gpioPin(name, "component.pins", entry.line, diag);
-                    try pins.append(arena, try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{number}));
-                }
-                if (pins.items.len != 8) return diag.fail(entry.line, "component.pins: a segment7 has 8 pins (a to g, then dp), got {d}", .{pins.items.len});
-            }
-            const label = try fields.string("label") orelse if (single) pins.items[0]["gpio.".len..] else "7-segment";
-            try fields.finish();
-            if (kind == .button) {
-                const pin = try self.gpioPin(pins.items[0]["gpio.".len..], "component.pin", value.table.find("pin").?.line, diag);
-                const input = try arena.create(ui_inputs.GpioInput);
-                // Released: high on an active-low button.
-                input.* = .{ .gpa = arena, .level_now = active_low };
-                try self.attachGpioInput(pin, input.driver(), "component.pin", value.table.find("pin").?.line, diag);
-                self.gpio_inputs.items[self.gpio_inputs.items.len - 1].live = true;
-                try slots.append(arena, .{ .name = pins.items[0], .driver = .{ .gpio = input } });
-            }
-            try components.append(arena, .{ .kind = kind, .label = label, .pins = pins.items, .active_low = active_low });
-        }
-        self.ui.slots = slots.items;
-        self.ui.components = components.items;
-    }
-
-    /// The UI wiring with every other input of the board listed read-only.
-    /// Call once the board is loaded; the lists live as long as the board.
-    pub fn uiWiring(self: *Board) !ui_inputs.Wiring {
-        const arena = self.arena.allocator();
-        var foreign: std.ArrayList(ui_inputs.Foreign) = .empty;
-        for (self.gpio_inputs.items) |input| {
-            const owned = for (self.ui.slots) |slot| {
-                if (slot.driver == .gpio and slot.driver.gpio.driver().ptr == input.driver.ptr) break true;
-            } else false;
-            if (owned) continue;
-            const owner: ui_inputs.Owner = for (self.lockstep.inputs) |slot| {
-                if (slot.driver == .gpio and slot.driver.gpio.driver().ptr == input.driver.ptr) break .lockstep;
-            } else .board;
-            try foreign.append(arena, .{ .name = try std.fmt.allocPrint(arena, "gpio.GPIO{d}", .{input.pin}), .kind = .gpio, .owner = owner });
-        }
-        for (self.analog.entries) |entry| {
-            var owner: ui_inputs.Owner = .board;
-            if (entry.source == .plugin) {
-                const ptr = entry.source.plugin.driver.ptr;
-                for (self.ui.slots) |slot| {
-                    if (slot.driver == .analog and slot.driver.analog.driver().ptr == ptr) owner = .ui;
-                }
-                for (self.lockstep.inputs) |slot| {
-                    if (slot.driver == .analog and slot.driver.analog.driver().ptr == ptr) owner = .lockstep;
-                }
-            }
-            if (owner == .ui) continue;
-            try foreign.append(arena, .{
-                .name = try std.fmt.allocPrint(arena, "analog.{s}", .{entry.pin}),
-                .kind = .analog,
-                .owner = owner,
-                .unit = if (entry.scale) |scale| scale.unit else null,
-            });
-        }
-        return .{ .slots = self.ui.slots, .foreign = foreign.items, .components = self.ui.components };
-    }
-
     /// The strings of the array `entry`.
-    fn nameList(self: *Board, entry: *toml.Entry, context: []const u8, diag: *Diagnostic) ![]const []const u8 {
+    pub fn nameList(self: *Board, entry: *toml.Entry, context: []const u8, diag: *Diagnostic) ![]const []const u8 {
         const list = switch (entry.value) {
             .array => |array| array.items.items,
             else => return diag.fail(entry.line, "{s}: expected an array of names", .{context}),
@@ -788,7 +625,7 @@ pub const Board = struct {
     }
 
     /// Pin number of `GPIO<n>` (`key`), which the device must have.
-    fn gpioPin(self: *Board, key: []const u8, context: []const u8, line: u32, diag: *Diagnostic) !u8 {
+    pub fn gpioPin(self: *Board, key: []const u8, context: []const u8, line: u32, diag: *Diagnostic) !u8 {
         const digits = if (std.mem.startsWith(u8, key, "GPIO")) key["GPIO".len..] else "";
         const number = std.fmt.parseInt(u8, digits, 10) catch return diag.fail(line, "{s}.{s}: not a GPIO pin (GPIO<n>, e.g. GPIO12)", .{ context, key });
         if (self.device.peripherals.gpio.ports >> @intCast(number / 32) & 1 == 0)
@@ -796,7 +633,7 @@ pub const Board = struct {
         return number;
     }
 
-    fn attachGpioInput(self: *Board, pin: u8, driver: gpio_input.Driver, context: []const u8, line: u32, diag: *Diagnostic) !void {
+    pub fn attachGpioInput(self: *Board, pin: u8, driver: gpio_input.Driver, context: []const u8, line: u32, diag: *Diagnostic) !void {
         for (self.gpio_inputs.items) |other| {
             if (other.pin == pin) return diag.fail(line, "{s}: GPIO{d} already has a source", .{ context, pin });
         }
@@ -922,7 +759,7 @@ pub const Board = struct {
 
     /// Pin group (or single channel) named by `key`, a channel such as `A2` of
     /// an ADC the device has.
-    fn analogPin(self: *Board, arena: Allocator, key: []const u8, line: u32, diag: *Diagnostic) ![]const u8 {
+    pub fn analogPin(self: *Board, arena: Allocator, key: []const u8, line: u32, diag: *Diagnostic) ![]const u8 {
         const set = self.device.peripherals.adc;
         const valid = key.len >= 2 and key.len <= 3 and std.ascii.isAlphabetic(key[0]) and
             std.ascii.toUpper(key[0]) - 'A' < set.modules.len and
@@ -935,7 +772,7 @@ pub const Board = struct {
     }
 
     /// Scale of the pin group `pin`, null when it has none.
-    fn scaleOf(self: *const Board, pin: []const u8) ?analog_mod.Scale {
+    pub fn scaleOf(self: *const Board, pin: []const u8) ?analog_mod.Scale {
         for (self.analog_scales) |entry| {
             if (std.mem.eql(u8, entry.pin, pin)) return entry.scale;
         }
@@ -1338,7 +1175,7 @@ pub const BusList = struct {
 pub const default_can_bit_rate: u32 = 500_000;
 
 /// CAN module names (`MCANA, MCANB`).
-const CanModuleList = struct {
+pub const CanModuleList = struct {
     device: *const device_mod.Device,
 
     pub fn format(self: CanModuleList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1459,7 +1296,6 @@ const TestScripts = struct {
 
     fn read(_: *anyopaque, _: Allocator, path: []const u8) anyerror![]const u8 {
         if (std.mem.eql(u8, path, "keep.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#02\n";
-        if (std.mem.eql(u8, path, "ui.kcd")) return "<NetworkDefinition><Bus name=\"CANA\"><Message id=\"0x110\" length=\"2\"><Signal name=\"x\" offset=\"0\" length=\"8\"/></Message></Bus></NetworkDefinition>";
         if (std.mem.eql(u8, path, "bad.log")) return "(0.001000) can0 100#01\n(0.002000) can0 101#0\n";
         return error.FileNotFound;
     }
@@ -1792,104 +1628,6 @@ test "lockstep section: inputs become stimuli of their pins, outputs are names" 
     try testing.expectEqualStrings("gpio.GPIO0", board.lockstep.outputs[1]);
 }
 
-test "ui section: inputs are stimuli of their pins, the others are listed read-only" {
-    var diag: Diagnostic = .{};
-    const board = try Board.load(testing.allocator,
-        \\preset = "LAUNCHXL-F280049C"
-        \\[analog_scale]
-        \\A2 = { unit = "A", gain = 0.1, offset = 1.7 }
-        \\[analog]
-        \\A3 = 1000
-        \\[gpio]
-        \\GPIO9 = 1
-        \\[ui]
-        \\inputs = ["analog.A2", "gpio.GPIO8"]
-    , test_registry, &diag);
-    defer board.destroy();
-    try testing.expectEqual(@as(usize, 2), board.ui.slots.len);
-    try testing.expectEqualStrings("A", board.ui.slots[0].scale.?.unit);
-    const wiring = try board.uiWiring();
-    try testing.expectEqual(@as(usize, 2), wiring.foreign.len);
-    try testing.expectEqualStrings("gpio.GPIO9", wiring.foreign[0].name);
-    try testing.expectEqual(ui_inputs.Owner.board, wiring.foreign[0].owner);
-    try testing.expectEqualStrings("analog.A3", wiring.foreign[1].name);
-    const input = board.ui.slots[0].driver.analog;
-    try input.push(10, 8_000_000, 0, 100);
-    try testing.expectEqual(@as(i64, 2_500_000), board.analog.pinMicrovolts("A2", 50));
-}
-
-test "ui section: CAN buses and database" {
-    var diag: Diagnostic = .{};
-    const board = try Board.load(testing.allocator,
-        \\preset = "LAUNCHXL-F280049C"
-        \\[ui]
-        \\can = ["CANA"]
-        \\can_db = "ui.kcd"
-    , test_registry, &diag);
-    defer board.destroy();
-    try testing.expectEqual(@as(usize, 1), board.ui_can.buses.len);
-    const database = board.ui_can.database.?;
-    try testing.expect(database.busFor("CANA").?.find(0x110, false) != null);
-}
-
-test "ui section: rejected CAN entries" {
-    const head = "preset = 'LAUNCHXL-F280049C'\n";
-    try expectRejected(head ++ "[ui]\ncan = ['MCANZ']\n", 3, "ui.can: unknown CAN module 'MCANZ' (CAN modules: CANA, CANB)");
-    try expectRejected(head ++ "[ui]\ncan = ['CANA', 'CANA']\n", 3, "ui.can: 'CANA' listed twice");
-    try expectRejected(head ++ "[ui]\ncan_db = 'ui.kcd'\n", 3, "ui.can_db: needs 'can' (the buses it describes)");
-    try expectRejected(head ++ "[ui]\ncan = ['CANA']\ncan_db = 'nope.kcd'\n", 4, "ui.can_db: nope.kcd: FileNotFound");
-}
-
-test "ui section: rejected entries" {
-    const head = "preset = 'LAUNCHXL-F280049C'\n";
-    try expectRejected(head ++ "[gpio]\nGPIO8 = 1\n[ui]\ninputs = ['gpio.GPIO8']\n", 5, "ui.inputs: GPIO8 already has a source");
-    try expectRejected(head ++ "[analog]\nA2 = 1000\n[ui]\ninputs = ['analog.A2']\n", 5, "ui.inputs: pin A2/B6 already has a stimulus in [analog] or [lockstep]");
-    try expectRejected(head ++ "[lockstep]\ninputs = ['analog.A2']\n[ui]\ninputs = ['analog.A2']\n", 5, "ui.inputs: pin A2/B6 already has a stimulus in [analog] or [lockstep]");
-    try expectRejected(head ++ "[ui]\ninputs = ['gpio.GPIO8', 'gpio.GPIO8']\n", 3, "ui.inputs: 'gpio.GPIO8' listed twice");
-    try expectRejected(head ++ "[ui]\ninputs = ['dac.DACA']\n", 3, "ui.inputs: 'dac.DACA' is not an input (gpio.GPIO<n> or analog.<pin>, e.g. analog.A2)");
-    try expectRejected(head ++ "[ui]\ninput = []\n", 3, "ui: unknown key 'input'");
-}
-
-test "component entries: LED, button input, 7-segment" {
-    var diag: Diagnostic = .{};
-    const board = try Board.load(testing.allocator,
-        \\preset = "LAUNCHXL-F280049C"
-        \\[[component]]
-        \\kind = "led"
-        \\pin = "GPIO23"
-        \\label = "LED1"
-        \\active_low = true
-        \\[[component]]
-        \\kind = "button"
-        \\pin = "GPIO12"
-        \\active_low = true
-        \\[[component]]
-        \\kind = "segment7"
-        \\pins = ["GPIO0", "GPIO1", "GPIO2", "GPIO3", "GPIO4", "GPIO5", "GPIO6", "GPIO7"]
-    , test_registry, &diag);
-    defer board.destroy();
-    try testing.expectEqual(@as(usize, 3), board.ui.components.len);
-    try testing.expectEqualStrings("LED1", board.ui.components[0].label);
-    try testing.expectEqualStrings("gpio.GPIO23", board.ui.components[0].pins[0]);
-    try testing.expect(board.ui.components[0].active_low);
-    try testing.expectEqualStrings("GPIO12", board.ui.components[1].label);
-    // Only the button takes its pin; it idles released (high, active low).
-    try testing.expectEqual(@as(usize, 1), board.ui.slots.len);
-    try testing.expectEqualStrings("gpio.GPIO12", board.ui.slots[0].name);
-    try testing.expect(board.ui.slots[0].driver.gpio.level_now);
-    try testing.expectEqual(@as(usize, 8), board.ui.components[2].pins.len);
-}
-
-test "component entries: rejected" {
-    const head = "preset = 'LAUNCHXL-F280049C'\n[[component]]\n";
-    try expectRejected(head ++ "pin = 'GPIO1'\n", 2, "component: missing 'kind' (led, button or segment7)");
-    try expectRejected(head ++ "kind = 'lamp'\n", 3, "component.kind: unknown kind 'lamp' (led, button, segment7)");
-    try expectRejected(head ++ "kind = 'led'\n", 2, "component: a led needs 'pin' (GPIO<n>)");
-    try expectRejected(head ++ "kind = 'segment7'\npins = ['GPIO1']\n", 4, "component.pins: a segment7 has 8 pins (a to g, then dp), got 1");
-    try expectRejected(head ++ "kind = 'led'\npin = 'LED'\n", 4, "component.pin.LED: not a GPIO pin (GPIO<n>, e.g. GPIO12)");
-    try expectRejected("preset = 'LAUNCHXL-F280049C'\n[gpio]\nGPIO12 = 1\n[[component]]\nkind = 'button'\npin = 'GPIO12'\n", 6, "component.pin: GPIO12 already has a source");
-}
-
 test "lockstep section: sample_stops marks the pin of an analog input" {
     var diag: Diagnostic = .{};
     const board = try Board.load(testing.allocator,
@@ -2015,7 +1753,9 @@ test "scripted CAN nodes" {
 test "scripted CAN nodes: rejected entries" {
     const head = "preset = 'LAUNCHXL-F28P65X'\n[[can]]\n";
     try expectRejected(head ++ "script = 'keep.log'\n", 2, "can: missing 'bus'");
-    try expectRejected(head ++ "bus = 'MCANA'\n", 2, "can: missing 'script'");
+    try expectRejected(head ++ "bus = 'MCANA'\nlog = 'rx.log'\n", 4, "can.log: needs 'script'");
+    try expectRejected(head ++ "bus = 'MCANA'\nrepeat = '1ms'\n", 4, "can.repeat: needs 'script'");
+    try expectRejected(head ++ "bus = 'MCANA'\n[[can]]\nbus = 'mcana'\n", 4, "can: MCANA already has a node without script");
     try expectRejected(head ++ "bus = 'MCANZ'\nscript = 'keep.log'\n", 3, "can.bus: unknown CAN module 'MCANZ' (CAN modules: MCANA, MCANB, CANA)");
     try expectRejected(head ++ "bus = 'MCANA'\nscript = 'nothing.log'\n", 4, "can.script: nothing.log: FileNotFound");
     try expectRejected(head ++ "bus = 'MCANA'\nscript = 'bad.log'\n", 4, "can.script: bad.log, line 2: InvalidFrame");
@@ -2028,6 +1768,22 @@ test "scripted CAN nodes: rejected entries" {
         8,
         "can.bit_rate: 250000 differs from 500000, set by another node of MCANA",
     );
+}
+
+test "CAN node without script" {
+    var diag: Diagnostic = .{};
+    const board = try Board.load(testing.allocator,
+        \\preset = "LAUNCHXL-F28P65X"
+        \\[[can]]
+        \\bus = "MCANB"
+        \\bit_rate = 250_000
+    , test_registry, &diag);
+    defer board.destroy();
+    try testing.expectEqual(1, board.can_nodes.len);
+    try testing.expect(board.can_nodes[0].scripted == null);
+    try testing.expect(board.canSender("MCANB") == board.can_nodes[0].sender.?);
+    try testing.expect(board.canSender("MCANA") == null);
+    try testing.expectEqual(250_000, board.canBitRate("MCANB"));
 }
 
 test "lockstep CAN buses" {

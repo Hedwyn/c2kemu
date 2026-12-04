@@ -92,6 +92,8 @@ const Options = struct {
     watch_write: ?[]const u8 = null,
     observable: bool = false,
     ui: bool = false,
+    // After `ui`: short flags come from name prefixes, `ui` must take `u` first.
+    ui_file: ?[]const u8 = null,
     name: ?[]const u8 = null,
 };
 
@@ -113,6 +115,7 @@ const opt_doc = [_]easycli.OptionInfo{
     .{ .name = "flush_ms", .help = "Wall-clock time between writes of exports streamed to stdout or a named pipe (default: 50)" },
     .{ .name = "stats", .help = "Prints executed instructions and emulation speed at the end of the run" },
     .{ .name = "board", .help = "Board file (TOML): device, crystal frequency, external resets, parts on the virtual buses" },
+    .{ .name = "ui_file", .help = "UI file (TOML): pins the UI drives, parts it draws, CAN buses it shows (needs --board; default: ui.toml next to the board file, read by runs with --dap, --observable or --ui)" },
     .{ .name = "list_plugins", .help = "Lists the plugins compiled into the emulator (zig build -Dplugin=<file>) and exits" },
     .{ .name = "load", .help = "Other program image loaded after the program, executable or Intel hex, repeatable (e.g. a bootloader)" },
     .{ .name = "flash_image", .help = "Flash/OTP content file: restored before loading program images (when it exists), saved at the end of the run" },
@@ -294,6 +297,26 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
             else => return err,
         };
     }
+    // UI file, loaded on the built board: the inputs are stimuli of pins, which
+    // must be attached before the run starts, whether a UI attaches later or not.
+    // A plain headless run does not read it.
+    var ui_loaded: emu.ui_file.Loaded = .{};
+    if (options.ui_file != null and board == null) return failure.fail("--ui_file needs --board", .{});
+    if (options.ui_file != null and options.lockstep != null) return failure.fail("--ui_file is not available with --lockstep: the master drives the pins and the CAN buses", .{});
+    if (board) |b| if (options.lockstep == null and (options.ui_file != null or session.dap != null)) {
+        const explicit = options.ui_file != null;
+        const path = options.ui_file orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(options.board.?) orelse "", emu.ui_file.default_name });
+        if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))) |source| {
+            var board_files: BoardFiles = .{ .io = io };
+            ui_loaded = emu.ui_file.load(b, source, board_files.files(), &diag) catch |err| switch (err) {
+                error.InvalidInput => return failure.fail("ui file {s}: {f}", .{ path, diag }),
+                else => return err,
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => if (explicit) return failure.fail("--ui_file {s}: {t}", .{ path, err }),
+            else => return failure.fail("ui file {s}: {t}", .{ path, err }),
+        }
+    };
 
     // The program, then each `--load`, in order.
     const image_paths = config.image_paths;
@@ -377,21 +400,20 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         }
     }
     defer can_network.finishLogs(io) catch {};
-    // CAN buses of the UI (board file `[ui]`). The UI's node is on these buses
-    // in every run, a UI attached or not, as a CAN tool plugged into the bus:
-    // it acknowledges the frames of the device, which must not depend on
-    // whether the run can be observed. Not in a lockstep run: the master owns
-    // the timeline and the traffic.
+    // CAN buses of the UI (UI file `can`). The UI sends through the node of the
+    // board on each bus (`[[can]]` without script), which acknowledges the
+    // frames of the device in every run, a UI attached or not. Not in a
+    // lockstep run: the master owns the timeline and the traffic.
     var ui_can_state: emu.ui_can.Ui = undefined;
     var ui_can_active = false;
     defer if (ui_can_active) ui_can_state.deinit();
-    if (lockstep_spec == null) if (board) |b| if (b.ui_can.buses.len != 0) {
+    if (lockstep_spec == null) if (board) |b| if (ui_loaded.can.buses.len != 0) {
         ui_can_state = try .init(std.heap.smp_allocator, io);
         ui_can_active = true;
-        for (b.ui_can.buses) |name| {
+        for (ui_loaded.can.buses) |name| {
             const link = try can_network.link(&periph, name, .{ .bit_rate = b.canBitRate(name) });
             // The controller of the device is the first node of its bus.
-            try ui_can_state.connect(&link.bus, 0);
+            try ui_can_state.connectNode(&link.bus, 0, b.canSender(name).?);
         }
     };
     var bridges: std.ArrayList(*CanBridge) = .empty;
@@ -674,13 +696,12 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         // The sender sorts and encodes the stream: not on the emulation core.
         if (placement) |p| watch_hub.io_cpus = p.io_cpus;
     }
-    // Pins the UI of a debug session drives (board file `[ui]`).
+    // Pins the UI of a debug session drives (UI file `inputs`).
     var pin_inputs: emu.ui_inputs.Inputs = undefined;
     var pin_inputs_active = false;
     defer if (pin_inputs_active) pin_inputs.deinit(std.heap.smp_allocator);
     if (session.dap != null) {
-        const wiring: emu.ui_inputs.Wiring = if (board) |b| try b.uiWiring() else .{};
-        pin_inputs = try .init(std.heap.smp_allocator, io, wiring);
+        pin_inputs = try .init(std.heap.smp_allocator, io, ui_loaded.inputs);
         pin_inputs_active = true;
     }
     var live_sampler: emu.live_watch.Sampler = undefined;
@@ -798,7 +819,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         server.attachDevice(&device.peripherals);
         if (watch_active) server.attachWatch(&watch_hub, &live_sampler);
         if (pin_inputs_active) server.attachInputs(&pin_inputs);
-        if (ui_can_active) server.attachCan(&ui_can_state, board.?.ui_can);
+        if (ui_can_active) server.attachCan(&ui_can_state, ui_loaded.can);
         server.started(&control, &program);
         session.started = true;
     }

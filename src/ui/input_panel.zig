@@ -1,5 +1,5 @@
-//! Inputs panel: sliders and toggles bound to the pins the board file hands
-//! to the UI (`[ui]`), the pins of other sources listed read-only with their
+//! Inputs panel: sliders and toggles bound to the pins the UI file hands
+//! to the UI (`inputs`), the pins of other sources listed read-only with their
 //! owner. A change is sent at once (`c2k/inputs/set`) and applied by the
 //! emulator at its next run slice.
 //!
@@ -19,7 +19,7 @@ const palette = theme.palette;
 pub const Panel = struct {
     gpa: std.mem.Allocator,
     inputs: std.ArrayList(model.Input) = .empty,
-    /// LEDs, buttons and displays of the board file, drawn by the Board panel.
+    /// LEDs, buttons and displays of the UI file, drawn by the Board panel.
     components: std.ArrayList(model.Component) = .empty,
     answers: std.ArrayList(session_mod.Answer) = .empty,
     list_tag: u32 = 0,
@@ -100,7 +100,7 @@ pub const Panel = struct {
     pub fn draw(self: *Panel, session: *Session) void {
         if (self.message_len > 0) zgui.textColored(palette.fault, "{s}", .{self.message[0..self.message_len]});
         if (self.inputs.items.len == 0) {
-            zgui.textColored(palette.text_disabled, "No inputs (no run, or no [ui] section in the board file)", .{});
+            zgui.textColored(palette.text_disabled, "No inputs (no run, or no `inputs` in the UI file)", .{});
             return;
         }
         if (!zgui.beginTable("##inputs", .{ .column = 3, .flags = .{ .row_bg = true, .sizing = .stretch_prop } })) return;

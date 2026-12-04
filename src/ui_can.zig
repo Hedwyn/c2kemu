@@ -22,7 +22,7 @@ const Io = std.Io;
 const can = @import("vbus/can/bus.zig");
 const kcd = @import("can_db/kcd.zig");
 
-/// What the board file `[ui]` section gives the UI on the CAN side.
+/// What the UI file gives the UI on the CAN side.
 pub const Wiring = struct {
     /// CAN modules the UI listens to and sends on (`MCANA`).
     buses: []const []const u8 = &.{},
@@ -125,9 +125,11 @@ const Tap = struct {
 /// Frames a node can hold before the UI is told the queue is full.
 pub const queue_len = 32;
 
-/// The node of the UI on a bus: sends the frames queued by `Ui.drain`, in
-/// order, each one again until acknowledged (as a controller would).
-const Sender = struct {
+/// A node on a bus that acknowledges every frame and sends the frames queued
+/// by `Ui.drain`, in order, each one again until acknowledged (as a
+/// controller would). The board file creates it (`[[can]]` without script),
+/// so the bus has it in every run; the UI of a debug session sends through it.
+pub const Sender = struct {
     frames: [queue_len]Frame = undefined,
     ready_ps: [queue_len]u64 = undefined,
     head: usize = 0,
@@ -162,7 +164,9 @@ pub const SendError = error{ UnknownBus, QueueFull };
 const UiBus = struct {
     name: []const u8,
     bus: *can.Bus,
-    sender: Sender = .{},
+    sender: *Sender,
+    /// Holds the node when the UI created it (`connect`).
+    own_sender: Sender = .{},
     tap: Tap,
     /// Frames posted by the debugger thread, guarded by `Ui.mutex`.
     mailbox: [queue_len]Frame = undefined,
@@ -189,20 +193,33 @@ pub const Ui = struct {
         self.log.deinit(self.gpa);
     }
 
-    /// Puts the UI on `bus`: a tap recording the frames, and the sending node.
-    /// `device_node` is the controller of the device on that bus.
+    /// Puts the UI on `bus`: a tap recording the frames, and a sending node
+    /// of its own. `device_node` is the controller of the device on that bus.
     pub fn connect(self: *Ui, bus: *can.Bus, device_node: can.NodeId) !void {
+        try self.add(bus, device_node, null);
+    }
+
+    /// As `connect`, sending through `sender`, a node already on `bus`.
+    pub fn connectNode(self: *Ui, bus: *can.Bus, device_node: can.NodeId, sender: *Sender) !void {
+        try self.add(bus, device_node, sender);
+    }
+
+    fn add(self: *Ui, bus: *can.Bus, device_node: can.NodeId, sender: ?*Sender) !void {
         const index = self.buses.items.len;
         const entry = try self.gpa.create(UiBus);
         errdefer self.gpa.destroy(entry);
         entry.* = .{
             .name = bus.name,
             .bus = bus,
+            .sender = sender orelse undefined,
             .tap = .{ .log = &self.log, .bus = @intCast(index), .device_node = device_node },
         };
         try self.buses.append(self.gpa, entry);
         errdefer _ = self.buses.pop();
-        _ = try bus.attach(self.gpa, .of(Sender, &entry.sender));
+        if (sender == null) {
+            entry.sender = &entry.own_sender;
+            _ = try bus.attach(self.gpa, .of(Sender, entry.sender));
+        }
         try bus.attachTap(self.gpa, .of(Tap, &entry.tap));
     }
 

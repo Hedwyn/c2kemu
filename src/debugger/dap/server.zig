@@ -464,10 +464,10 @@ pub const Server = struct {
         @"c2k/watch/unsubscribe",
         @"c2k/watch/speed",
         @"c2k/watch/figures",
-        /// Custom requests: pins driven by the UI (board file `[ui]`).
+        /// Custom requests: pins driven by the UI (UI file).
         @"c2k/inputs/list",
         @"c2k/inputs/set",
-        /// Custom requests: CAN traffic and commands of the UI (board file `[ui]`).
+        /// Custom requests: CAN traffic and commands of the UI (UI file).
         @"c2k/can/list",
         @"c2k/can/frames",
         @"c2k/can/send",
@@ -1549,7 +1549,7 @@ pub const Server = struct {
         const arguments = self.argumentsOf(request, Arguments, arena_state.allocator()) orelse return;
         inputs.set(arguments.name, arguments.value) catch |err| return self.fail(request, switch (err) {
             error.UnknownInput => "unknown input (c2k/inputs/list names them)",
-            error.NotDrivenByUi => "the pin has another source: the board file [ui] section hands a pin to the UI",
+            error.NotDrivenByUi => "the pin has another source: the UI file hands a pin to the UI",
             error.OutOfRange => "value outside the range of the pin",
         });
         self.respond(request, .{});
@@ -1577,7 +1577,7 @@ pub const Server = struct {
             break :blk found;
         };
         return can_ui orelse {
-            self.fail(request, "no CAN buses: no run, none listed in the board file [ui] section, or a lockstep run");
+            self.fail(request, "no CAN buses: no run, none listed in the UI file, or a lockstep run");
             return null;
         };
     }
