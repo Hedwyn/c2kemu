@@ -561,6 +561,9 @@ pub const Controller = struct {
 
     fn nacked(self: *Controller) void {
         self.setStatus(str_nack, true);
+        // The registers are free again after a NACK: firmware polling ARDY to retry
+        // (EEPROM acknowledge polling during a write cycle) relies on it.
+        self.setStatus(str_ardy, true);
         if (self.regs.get("MDR") & mdr_stp != 0) return self.beginStop();
         self.step = .hold;
     }
@@ -948,7 +951,8 @@ test "address NACK: stop with STP, hold without" {
     f.mdrOr(mdr_stt);
     f.mdrOr(mdr_stp);
     f.run(20_000 + 2_000);
-    try f.expectStatus(str_nack | str_scd, str_bb);
+    // ARDY with the NACK: firmware retrying a start (EEPROM acknowledge polling) waits for it.
+    try f.expectStatus(str_nack | str_scd | str_ardy, str_bb);
     // STP on an idle bus: no effect.
     f.mdrOr(mdr_stp);
     try testing.expectEqual(0, f.get("MDR") & mdr_stp);
