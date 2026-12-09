@@ -22,8 +22,8 @@
 //! the repeated start goes out once the bytes in flight are done, i.e. when a
 //! write runs out of data, after the current byte of a read, or when the count
 //! runs out. Its direction is TRX at that time. A NACK (address or
-//! written byte) sets NACK and ends with a stop if STP is set, holds the bus
-//! otherwise. The controller NACKs the last byte of a read ending with a stop.
+//! written byte) sets NACK and ARDY (firmware polling a busy target waits for
+//! it) and ends with a stop if STP is set, holds the bus otherwise. The controller NACKs the last byte of a read ending with a stop.
 //!
 //! Repeat mode flags (CNT unused): STT starts the address phase; with no data
 //! written, ARDY is set when it ends and the clock is held (XSMT clear) until
