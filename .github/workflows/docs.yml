@@ -7,15 +7,13 @@
 
 name: Documentation
 on:
-  # Push trigger disabled until GitHub Pages is enabled on the repository;
-  # restore it then. Manual runs remain available.
-  # push:
-  #   branches:
-  #     - master
-  #   paths:
-  #     - docs/**
-  #     - zensical.toml
-  #     - .github/workflows/docs.yml
+  push:
+    branches:
+      - master
+    paths:
+      - docs/**
+      - zensical.toml
+      - .github/workflows/docs.yml
   workflow_dispatch:
 permissions:
   contents: read
