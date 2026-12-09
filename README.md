@@ -1,5 +1,7 @@
 # c2kemu
 
+**Documentation: <https://hedwyn.github.io/c2kemu/>**
+
 Emulator for Texas Instruments C2000 (C28x) devices. It takes executables built
 for a C2000 target (`.out` ELF or COFF files from the TI linker) and runs them with
 cycle-accurate timing, virtual peripherals and debugger features.
@@ -7,6 +9,9 @@ cycle-accurate timing, virtual peripherals and debugger features.
 Devices: F28P650DK and F28004x (F280049, F280041), CPU1 only (no CLA)
 
 ## Documentation
+
+Online: <https://hedwyn.github.io/c2kemu/> (install, tutorials, how-to guides,
+reference, device support).
 
 To run the documentation locally (requires `uvx`):
 `uvx zensical serve`
@@ -29,14 +34,15 @@ core covers the instructions the compiler emits for the firmware in `examples/`
 image for missing ones. The peripherals `led_blink` and `flash_blink` use
 (watchdog, clock tree and PLL, DCC, GPIO, flash wrapper) are modelled, so both run
 their main loop and their LED pin changes are reported with cycle count and
-emulated time. The I2C modules (I2CA, I2CB) run controller-mode transfers on
-virtual I2C buses, where the board file places off-chip parts (see below). The
-MCAN modules (MCANA, MCANB, classic CAN) and DCAN modules (CANA, CANB) are
-modelled against virtual CAN buses, which can be bridged to host CAN interfaces
-(see below). Flash,
-OTP and ROM ignore CPU writes; firmware programs flash through TI's Flash API,
-whose functions run as a model of the flash state machine (see below). Other
-peripherals are plain memory.
+emulated time. Interrupts (PIE), CPU timers, the watchdog, GPIO, I2C, MCAN,
+DCAN, SPI, FSI, ePWM, ADC, CMPSS and DAC are modelled; the I2C modules run
+controller-mode transfers on virtual I2C buses, where the board file places
+off-chip parts (see below). The MCAN and DCAN modules are modelled against
+virtual CAN buses, which can be bridged to host CAN interfaces (see below).
+Flash, OTP and ROM ignore CPU writes; firmware programs flash through TI's
+Flash API, whose functions run as a model of the flash state machine (see
+below). CPU2 and the CLA are not emulated; other peripherals are plain memory.
+The per-device list is in `docs/reference/device-support.md`.
 
 Device resets (watchdog expiry, service outside the window or wrong `WDCHK`
 write, `SIMRESET` writes) restart execution

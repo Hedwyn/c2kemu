@@ -1,5 +1,8 @@
 # c2kemu
 
+Emulator for Texas Instruments C2000 (C28x) microcontrollers: it runs firmware built for
+a C2000 device on a PC, with cycle counts, virtual peripherals and debugger support.
+
 ## The C2000 family
 
 C2000 is Texas Instruments' family of real-time microcontrollers, built around
@@ -45,8 +48,9 @@ F280041; LAUNCHXL-F280049C board preset), CPU1.
   (e.g. bootloader and application)
 * Boot from flash or from RAM, device resets (watchdog, reset pin, power
   cycle) with RAM kept across warm resets
+* Interrupts (PIE), with nesting and `IDLE` wake-up
 * On-chip peripherals: clocks and PLL, watchdog, GPIO, CPU timers, I2C, MCAN
-  and DCAN (classic CAN), flash
+  and DCAN (classic CAN), SPI, FSI, ePWM, ADC, CMPSS, DAC, flash
 * Flash programming through TI's Flash API, flash content kept across runs
 * Board file (TOML): crystal, external resets, parts on the I2C buses
 * Plugins in Zig, C or C++ to model off-chip parts; a 24xx EEPROM is included
@@ -56,9 +60,9 @@ F280041; LAUNCHXL-F280049C board preset), CPU1.
 
 !!! warning "Current limits"
 
-    Interrupts (PIE), CPU2 and the CLA are not emulated yet: firmware has to
-    poll its peripherals. [Device support](reference/device-support.md) lists
-    what is modelled.
+    CPU2 and the CLA are not emulated, and peripherals without a model (SCI,
+    eCAP, eQEP, DMA, ...) are plain memory. [Device support](reference/device-support.md)
+    lists what is modelled.
 
 ## Where to start
 
