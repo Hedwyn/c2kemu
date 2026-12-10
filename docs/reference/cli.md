@@ -39,7 +39,7 @@ Durations are written as a number and a unit: `10s`, `250ms`, `50us`.
 | Option | Value | Default | Description |
 |---|---|---|---|
 | `--board` | file | LAUNCHXL-F28P65X, no external part | [board file](board-file.md) |
-| `--ui_file` | path | `ui.toml` beside the board file | [UI file](ui-file.md): pins the UI drives, parts it draws, CAN buses it shows. Needs `--board`; read by runs with `--dap`, `--observable` or `--ui`, or when given; not combined with `--lockstep` |
+| `--ui_file` | path | `ui.toml` beside the board file | [UI file](ui-file.md): pins the UI drives, parts it draws, CAN buses it shows. Needs `--board`; read by runs with `--dap`, `--observable` or `--ui`, or when given; under `--lockstep`, rejected if it uses `inputs`, `can`, `can_db` or button components (the master drives them) |
 | `--can` | `<module>:<interface>[,...]` | none | bridges CAN modules of the device (F28P65x: `MCANA`, `MCANB`, `CANA`; F28004x: `CANA`, `CANB`) to host CAN interfaces: SocketCAN on Linux, PEAK PCAN channels (`PCAN_USBBUS1`...) on Windows |
 | `--can_bit_rate` | bit/s | 500000 | Windows only: bit rate of the PCAN channels opened by `--can`; ignored on Linux |
 | `--list_plugins` | flag | | lists the plugins compiled in and exits |

@@ -71,9 +71,20 @@ pub const Loaded = struct {
 /// Loads the UI file `source` on `board`: the inputs become stimuli of their
 /// pins. Rejected files are described in `diag` (`error.InvalidInput`).
 pub fn load(board: *Board, source: []const u8, files: ?models.Files, diag: *Diagnostic) !Loaded {
+    return loadFor(board, source, files, diag, false);
+}
+
+/// `load` for a run that may be under a lockstep master (`lockstep`): the master
+/// drives the pins and the CAN buses, so the features that drive them
+/// (`inputs`, `can`, `can_db`, button components) are rejected.
+pub fn loadFor(board: *Board, source: []const u8, files: ?models.Files, diag: *Diagnostic, lockstep: bool) !Loaded {
     const arena = board.arena.allocator();
     const root: toml.Fields = .{ .table = try toml.parse(arena, source, diag), .diag = diag, .context = "ui file" };
-    var state: State = .{ .board = board, .diag = diag };
+    var state: State = .{ .board = board, .diag = diag, .lockstep = lockstep };
+    if (lockstep) for ([_][]const u8{ "inputs", "can", "can_db" }) |key| {
+        if (root.table.get(key)) |entry|
+            return diag.fail(entry.line, "{s}: not available under --lockstep (the master drives the pins and the CAN buses)", .{key});
+    };
     if (root.table.get("inputs")) |entry| try state.addInputs(entry);
     const can = try state.canWiring(root.table, files);
     const preloaded = try preloadedSignals(arena, root.table, diag);
@@ -141,6 +152,8 @@ fn viewEntries(arena: std.mem.Allocator, root: toml.Fields, diag: *Diagnostic) !
 const State = struct {
     board: *Board,
     diag: *Diagnostic,
+    /// Run under a lockstep master.
+    lockstep: bool = false,
     slots: std.ArrayList(ui_inputs.Slot) = .empty,
     /// Analog stimuli to add to the board's.
     added: std.ArrayList(analog_mod.Entry) = .empty,
@@ -256,6 +269,7 @@ const State = struct {
             try fields.finish();
             if (kind == .button) {
                 const pin_line = value.table.find("pin").?.line;
+                if (self.lockstep) return diag.fail(pin_line, "component: a button drives its pin, not available under --lockstep (the master drives the pins)", .{});
                 const pin = try board.gpioPin(pins.items[0]["gpio.".len..], "component.pin", pin_line, diag);
                 const input = try arena.create(ui_inputs.GpioInput);
                 // Released: high on an active-low button.
@@ -379,6 +393,16 @@ test "rejected CAN entries" {
     try expectRejected(node, "can = ['CANB']\n", 1, "can: CANB has no node in the board file (add a [[can]] entry with bus = \"CANB\" and no script)");
     try expectRejected(node, "can_db = 'ui.kcd'\n", 1, "can_db: needs 'can' (the buses it describes)");
     try expectRejected(node, "can = ['CANA']\ncan_db = 'nope.kcd'\n", 2, "can_db: nope.kcd: FileNotFound");
+}
+
+test "lockstep rejects the features that drive pins and buses" {
+    const board = try loadBoard(board_head);
+    defer board.destroy();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidInput, loadFor(board, "inputs = ['gpio.GPIO8']\n", null, &diag, true));
+    try testing.expectEqualStrings("inputs: not available under --lockstep (the master drives the pins and the CAN buses)", diag.message);
+    try testing.expectError(error.InvalidInput, loadFor(board, "[[component]]\nkind = 'button'\npin = 'GPIO1'\n", null, &diag, true));
+    _ = try loadFor(board, "[[component]]\nkind = 'led'\npin = 'GPIO1'\n", null, &diag, true);
 }
 
 test "rejected inputs" {

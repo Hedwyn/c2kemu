@@ -302,13 +302,12 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     // A plain headless run does not read it.
     var ui_loaded: emu.ui_file.Loaded = .{};
     if (options.ui_file != null and board == null) return failure.fail("--ui_file needs --board", .{});
-    if (options.ui_file != null and options.lockstep != null) return failure.fail("--ui_file is not available with --lockstep: the master drives the pins and the CAN buses", .{});
-    if (board) |b| if (options.lockstep == null and (options.ui_file != null or session.dap != null)) {
+    if (board) |b| if (options.ui_file != null or session.dap != null) {
         const explicit = options.ui_file != null;
         const path = options.ui_file orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(options.board.?) orelse "", emu.ui_file.default_name });
         if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))) |source| {
             var board_files: BoardFiles = .{ .io = io };
-            ui_loaded = emu.ui_file.load(b, source, board_files.files(), &diag) catch |err| switch (err) {
+            ui_loaded = emu.ui_file.loadFor(b, source, board_files.files(), &diag, options.lockstep != null) catch |err| switch (err) {
                 error.InvalidInput => return failure.fail("ui file {s}: {f}", .{ path, diag }),
                 else => return err,
             };

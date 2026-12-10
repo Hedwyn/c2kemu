@@ -14,7 +14,7 @@ an analog pin at mid-scale), and the UI has no inputs, parts or CAN buses to sho
 | `--ui_file <file>` | this file |
 | none | `ui.toml` in the directory of the board file, when it exists |
 
-Not combined with `--lockstep`: the master drives the pins and the CAN buses.
+Under `--lockstep` the master drives the pins and the CAN buses: a UI file using `inputs`, `can`, `can_db` or button components is rejected; the other entries apply.
 
 ```toml
 inputs = ["analog.A2", "gpio.GPIO8"]
