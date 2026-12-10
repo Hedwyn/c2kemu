@@ -33,6 +33,7 @@ extern fn c2kPlot_SetupAxisLinks(axis: i32, link_min: *f64, link_max: *f64) void
 extern fn c2kPlot_DragLineX(id: i32, x: *f64, color: *const [4]f32, thickness: f32) bool;
 extern fn c2kPlot_PlotInfLinesX(label: [*:0]const u8, values: [*]const f64, count: i32) void;
 extern fn c2kPlot_BeginDragDropTargetPlot() bool;
+extern fn c2kPlot_YAxisGesture() bool;
 
 /// Drag and drop payload type of a source id (`u16`).
 pub const payload_type = "C2K_SIGNAL";
@@ -104,6 +105,11 @@ const Plot = struct {
     /// Name given by the `group` option of a view rule; empty for a plot made by a drop.
     group: [view_rule.group_len:0]u8 = std.mem.zeroes([view_rule.group_len:0]u8),
     auto_y: bool = true,
+    /// Box-select in progress while `auto y` is on: ImPlot ignores the vertical extent of the box then, so the
+    /// start of the drag is tracked here (screen y, plot y).
+    box_start: ?[2]f64 = null,
+    /// Vertical range chosen by a box-select, applied on the next frame once `auto y` is off.
+    box_range_y: ?[2]f64 = null,
     traces: std.ArrayList(Trace) = .empty,
 
     fn deinit(self: *Plot, gpa: std.mem.Allocator) void {
@@ -722,6 +728,10 @@ pub const Panel = struct {
             zgui.plot.setupAxisLimits(.y1, .{ .min = -0.4, .max = (lanes - 1) * lane_pitch + 1.4, .cond = .always });
         } else {
             zgui.plot.setupAxis(.y1, .{ .flags = .{ .auto_fit = plot.auto_y, .range_fit = plot.auto_y } });
+            if (plot.box_range_y) |range| {
+                zgui.plot.setupAxisLimits(.y1, .{ .min = range[0], .max = range[1], .cond = .always });
+                plot.box_range_y = null;
+            }
         }
         zgui.plot.setupLegend(.north_west, .{});
 
@@ -736,6 +746,11 @@ pub const Panel = struct {
             const color = [4]f32{ 1, 0.85, 0.2, 1 };
             _ = c2kPlot_DragLineX(@intCast(plot.id), &self.cursor_ps, &color, 1.5);
         }
+        if (!plot.digital and plot.auto_y) {
+            trackBoxSelect(plot);
+            // A wheel or drag on the Y axis strip is ignored while auto-fitting: turn it off so the next frame zooms or pans Y.
+            if (c2kPlot_YAxisGesture()) plot.auto_y = false;
+        }
         if (zgui.plot.isPlotHovered() and zgui.isMouseClicked(.middle)) {
             self.cursor_ps = @max(@round(zgui.plot.getPlotMousePos(.{})[0]), 0);
             self.cursor_set = true;
@@ -749,6 +764,23 @@ pub const Panel = struct {
             }
             zgui.endDragDropTarget();
         }
+    }
+
+    /// Makes a box-select zoom vertically under `auto y`: ImPlot only applies its horizontal extent then. A box
+    /// that is tall enough turns `auto y` off and sets the Y range to the box.
+    fn trackBoxSelect(plot: *Plot) void {
+        if (zgui.plot.isPlotHovered() and zgui.isMouseClicked(.right)) {
+            plot.box_start = .{ zgui.getMousePos()[1], zgui.plot.getPlotMousePos(.{})[1] };
+        }
+        const start = plot.box_start orelse return;
+        if (zgui.isMouseClicked(.left)) plot.box_start = null; // cancels the box
+        if (!zgui.isMouseReleased(.right)) return;
+        plot.box_start = null;
+        if (zgui.isKeyDown(.left_alt) or zgui.isKeyDown(.right_alt)) return; // horizontal-only box
+        if (@abs(zgui.getMousePos()[1] - start[0]) <= 2) return;
+        const end = zgui.plot.getPlotMousePos(.{})[1];
+        plot.box_range_y = .{ @min(start[1], end), @max(start[1], end) };
+        plot.auto_y = false;
     }
 
     /// Times at which the run stopped, as vertical lines.

@@ -1,4 +1,4 @@
-// ImPlot entry points that zgui does not wrap: linked axes, drag lines, plot limits, infinite lines and the
+// ImPlot entry points that zgui does not wrap: linked axes, drag lines, plot limits, Y axis gestures, infinite lines and the
 // plot drop target. Compiled into zgui's `imgui` module (same headers and macros), see `build.zig`.
 //
 // @date: 01.12.2026
@@ -26,6 +26,13 @@ void c2kPlot_GetPlotLimits(double out[4]) {
     out[1] = rect.X.Max;
     out[2] = rect.Y.Min;
     out[3] = rect.Y.Max;
+}
+
+/// True when the Y1 axis strip is hovered and the user wheels or presses the left button on it.
+bool c2kPlot_YAxisGesture() {
+    if (!ImPlot::IsAxisHovered(ImAxis_Y1)) return false;
+    const ImGuiIO& io = ImGui::GetIO();
+    return io.MouseWheel != 0.0f || ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 }
 
 /// Vertical lines across the plot.
