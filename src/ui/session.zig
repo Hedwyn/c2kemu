@@ -530,7 +530,15 @@ pub const Session = struct {
                         !real and width == 1,
                         if (signed) .{ .signed = 64 } else .unsigned,
                         unsignedOf(item.object.get("initial")),
-                    ) catch {};
+                    ) catch continue;
+                    if (stringOf(item.object.get("unit"))) |unit| {
+                        const scale: f64 = switch (item.object.get("scale") orelse .null) {
+                            .float => |value| value,
+                            .integer => |value| @floatFromInt(value),
+                            else => 1,
+                        };
+                        self.data.setUnit(unit, scale);
+                    }
                 }
                 const count = self.data.sources.items.len;
                 self.data.unlock();

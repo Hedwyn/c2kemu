@@ -44,7 +44,7 @@ const transport = @import("../lockstep/transport.zig");
 
 pub const Endpoint = transport.Endpoint;
 
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 
 pub const FrameType = enum(u8) { hello = 0, samples = 1 };
 

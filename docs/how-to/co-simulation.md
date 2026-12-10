@@ -13,7 +13,9 @@ and frames: [Lockstep session](../reference/lockstep.md).
    file: the inputs the simulator drives (`analog.<pin>`, `gpio.GPIO<n>`) and
    the outputs it receives. After the `hello` / `bindings` exchange the adapter
    knows the names, kinds and order, and maps them to the ports of the
-   simulator's block.
+   simulator's block. The analog inputs are traced signals (`analog.A2`): list
+   them in `--vcd_signals`, `--plot` or the UI's `preloaded_signals` to see the
+   plant's quantities next to the gates, without a second viewer.
 2. **Time.** Keep emulated time in integer picoseconds. A simulator that counts
    in floating-point seconds converts at one place and rounds to the nearest
    picosecond; doubles are exact to the picosecond up to about 2.5 hours.

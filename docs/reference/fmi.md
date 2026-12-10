@@ -53,7 +53,7 @@ Variables come from the `[lockstep]` section, in the order of its lists:
 | Binding | FMI variable | Notes |
 |---|---|---|
 | input `gpio.GPIO<n>` | `Boolean`, input | pin level, low at start |
-| input `analog.<pin>` | `Float64`, input, volts at the pin; in the unit of the quantity (V or A) when the pin has an [`[analog_scale]`](board-file.md#analog_scale) | mid-scale (1.65 V at the pin) at start; held until the next change (no slope) |
+| input `analog.<pin>` | `Float64`, input, volts at the pin; in the unit of the quantity (V or A) when the pin has an [`[analog_scale]`](board-file.md#analog_scale) | mid-scale (1.65 V at the pin) at start; held until the next change (no slope); traced as `analog.<pin>` ([Traced signals](signals.md)) |
 | output, logic signal (`gpio.GPIO0`, `epwm1.A`) | `Boolean`, output | level at the end of the step |
 | output, logic signal | `Clock`, output, `<name>.edge` | ticks at each edge |
 | output, real signal (`dac.DACA`) | `Float64`, output, volts | last value of the step |

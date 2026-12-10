@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const analog = @import("../analog.zig");
+const analog_trace = @import("../analog_trace.zig");
 const gpio_input = @import("../gpio_input.zig");
 
 const ps_per_s: i128 = 1_000_000_000_000;
@@ -78,6 +79,10 @@ pub const AnalogInput = struct {
     /// Value before the first change: mid-scale at the pin, so in micro-units
     /// of the quantity when the pin has a scale.
     idle: i64 = analog.idle_uv,
+    /// Traced signal of the pin, null when the board does not trace it.
+    signal: ?*analog_trace.Signal = null,
+    /// Points before this index have been reported to `signal`.
+    reported: usize = 0,
 
     pub const Point = struct {
         stamp_ps: u64,
@@ -97,6 +102,29 @@ pub const AnalogInput = struct {
             .slope_uv_per_s = slope_uv_per_s,
             .end_ps = @max(end_ps, stamp_ps),
         });
+    }
+
+    /// Reports to the traced signal the points stamped at or before `up_to_ps`,
+    /// with the value the device sees from the stamp (the slope is not
+    /// sampled). Called once the run has reached `up_to_ps`.
+    pub fn reportDue(self: *AnalogInput, up_to_ps: u64) void {
+        const signal = self.signal orelse return;
+        if (self.reported >= self.points.items.len) return;
+        const end = if (self.indexAt(up_to_ps)) |index| index + 1 else 0;
+        if (end <= self.reported) return;
+        for (self.points.items[self.reported..end]) |point| signal.publish(point.stamp_ps, point.uv);
+        self.reported = end;
+    }
+
+    fn reportDueOf(ptr: *anyopaque, up_to_ps: u64) void {
+        const self: *AnalogInput = @ptrCast(@alignCast(ptr));
+        self.reportDue(up_to_ps);
+    }
+
+    /// Hooks the input to `signal`: the registry asks it for its changes.
+    pub fn trace(self: *AnalogInput, signal: *analog_trace.Signal) void {
+        self.signal = signal;
+        signal.feeder = .{ .ptr = self, .call = reportDueOf };
     }
 
     /// Index of the last point whose stamp is at or before `at_ps`.
@@ -151,6 +179,7 @@ pub const AnalogInput = struct {
         const kept = self.points.items.len - index;
         std.mem.copyForwards(Point, self.points.items[0..kept], self.points.items[index..]);
         self.points.shrinkRetainingCapacity(kept);
+        self.reported -|= index;
     }
 
     pub fn driver(self: *AnalogInput) analog.Driver {
@@ -232,4 +261,50 @@ test "analog input: prune keeps the value held at the horizon of the past" {
     try testing.expectEqual(@as(usize, 5), input.points.items.len);
     try testing.expectEqual(@as(i64, 5_000), input.microvolts(550, "A2"));
     try testing.expectEqual(@as(i64, 9_000), input.microvolts(5_000, "A2"));
+}
+
+test "analog input: the traced signal carries the master's values at its stamps, slopes not sampled" {
+    const trace = @import("../trace.zig");
+    var cycles: u64 = 0;
+    var time: @import("../timebase.zig").TimeBase = .init(&cycles, 100_000_000);
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    var registry: analog_trace.Registry = .{};
+    defer {
+        for (registry.signals.items) |signal| testing.allocator.destroy(signal);
+        registry.signals.deinit(testing.allocator);
+    }
+    var input: AnalogInput = .{ .gpa = testing.allocator, .horizon_ps = 10_000_000 };
+    defer input.points.deinit(testing.allocator);
+    input.trace(try registry.add(testing.allocator, "A2", "A", input.idle));
+    try registry.connect(testing.allocator, &bus);
+    var buffer: [64]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(testing.allocator, .{ .ring = &ring });
+    try bus.begin(testing.allocator);
+    cycles = 2_000;
+    // Stamps ahead of the time the run has reached, one with a slope.
+    try input.push(1_000_000, 100, 0, 10_000_000);
+    try input.push(4_000_000, 250, 1_000_000_000_000, 10_000_000);
+    try input.push(4_000_000, 250, 0, 10_000_000);
+    try input.push(9_000_000, -40, 0, 10_000_000);
+    registry.flush(3_000_000);
+    try testing.expectEqual(1, ring.readable().len);
+    registry.flush(4_000_000);
+    registry.flush(4_000_000);
+    registry.flush(10_000_000);
+    const events = ring.readable();
+    // The repeated 250 is not reported again.
+    try testing.expectEqual(3, events.len);
+    const expected = [_]struct { ps: u64, value: i64 }{ .{ .ps = 1_000_000, .value = 100 }, .{ .ps = 4_000_000, .value = 250 }, .{ .ps = 9_000_000, .value = -40 } };
+    for (events, expected) |event, want| {
+        try testing.expectEqual(want.ps, event.time_ps);
+        try testing.expectEqual(want.value, @as(i64, @bitCast(event.value)));
+    }
+    // Pruning keeps the count of what was reported.
+    for (0..40) |i| try input.push(20_000_000 + i * 1_000, @intCast(i), 0, 10_000_000);
+    registry.flush(20_030_000);
+    input.prune(20_025_000);
+    registry.flush(30_000_000);
+    try testing.expectEqual(3 + 40, ring.readable().len);
 }

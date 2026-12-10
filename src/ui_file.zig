@@ -154,6 +154,7 @@ const State = struct {
                 const input = try arena.create(ui_inputs.AnalogInput);
                 input.* = .{ .gpa = arena };
                 if (scale) |known| input.idle = known.microUnits(analog_mod.idle_uv);
+                input.trace(try board.analogSignal(pin_name, scale, input.idle));
                 const pin_z = try arena.allocSentinel(u8, pin.len, 0);
                 @memcpy(pin_z, pin);
                 try self.added.append(arena, .{ .pin = pin, .scale = scale, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });

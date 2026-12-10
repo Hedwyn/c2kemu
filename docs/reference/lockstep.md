@@ -31,7 +31,7 @@ from that stamp on:
 | Input | Value | Held |
 |---|---|---|
 | `gpio.GPIO<n>` | pin level, 0 or 1 | until the next change; low before the first |
-| `analog.<pin>` | microvolts at the pin; micro-units of the quantity (µV, µA) when the pin has an [`[analog_scale]`](board-file.md#analog_scale) | zero-order, until the next change; mid-scale (1.65 V at the pin) before the first. Optionally with a slope (µ-units/s), which holds from the stamp to the end of the grant and feeds the comparators' prediction (see [Plugin API](plugin-api.md)) |
+| `analog.<pin>` | microvolts at the pin; micro-units of the quantity (µV, µA) when the pin has an [`[analog_scale]`](board-file.md#analog_scale) | traced as `analog.<pin>` ([Traced signals](signals.md)), so that a plot shows what the master supplied next to the gates; zero-order, until the next change; mid-scale (1.65 V at the pin) before the first. Optionally with a slope (µ-units/s), which holds from the stamp to the end of the grant and feeds the comparators' prediction (see [Plugin API](plugin-api.md)) |
 
 A stamp may lie in the future (a plant with a transport delay stamps its new
 value ahead of time). A stamp earlier than the time reached so far is an error,

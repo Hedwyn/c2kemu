@@ -41,6 +41,10 @@ pub const Signal = struct {
     kind: Kind = .wire,
     /// A `real` signal whose value is a two's complement `i64`.
     signed: bool = false,
+    /// Unit of the quantity a `real` signal holds (`V`, `A`), null for none.
+    unit: ?[]const u8 = null,
+    /// Factor from the raw value to `unit`: 1e-6 for a value in micro-units.
+    scale: f64 = 1,
 
     pub const Kind = enum {
         /// Logic level, or bit vector when wider than 1.

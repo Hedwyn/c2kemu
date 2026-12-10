@@ -24,6 +24,7 @@ Times are emulated time in picoseconds.
 | `mcana.INT0`, `mcana.INT1`, `mcanb.INT0`, `mcanb.INT1` | 1 | MCAN interrupt lines |
 | `cana.INT0`, `cana.INT1`, `canb.INT0`, `canb.INT1` | 1 | DCAN interrupt lines |
 | `watch.0` .. `watch.31` | 64 | firmware variables followed live, raw words (see [Watch protocol](watch.md#variable-watches)); not exported to VCD unless selected |
+| `analog.<pin>` (`analog.A2`) | real, signed | analog inputs of the board (`[lockstep]` and `[inputs]` inputs, `[analog]` stimuli), in micro-units of the quantity of the pin: µV, or µA and so on with an [`[analog_scale]`](board-file.md#analog_scale). One change per new value, stamped with the time it applies from (the master's stamp); an unchanged value is not repeated. A stimulus that is a function of time (`[analog]` script, plugin) is reported at the conversions that sample it, noise excluded. The slope of a lockstep input is not sampled. Named as the board names the pin (`A2`, not `B6` of the pin group `A2/B6`). The sample stream gives the unit (`V`, `A`) and the scale (1e-6) in [`c2k/watch/sources`](watch.md) |
 | `<plugin>.<name>` | real, signed | quantities published by plugins (see [Plugin API](plugin-api.md#signals)) |
 | `i2c.<bus>_busy` | 1 | bus between a start and a stop (`I2CA`, `I2CB`; with a board file) |
 | `can.<module>_busy` | 1 | a frame (or its error frame) on the wire of the CAN bus of a module (`MCANA`, `CANA`; buses in use only: a `[[can]]` entry, a CAN participant, `--can` or a bound [lockstep](lockstep.md#can-buses) bus) |

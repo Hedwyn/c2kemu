@@ -217,7 +217,8 @@ pub const Panel = struct {
 
     /// `addSignal` with a view rule for the trace. A non-empty `group` names the plot the trace goes to: the plot
     /// of that name, made when there is none (a drop target `plot_index` is ignored then).
-    pub fn addTrace(self: *Panel, session: *Session, source: u16, plot_index: ?usize, group: []const u8, rule: ViewRule) void {
+    pub fn addTrace(self: *Panel, session: *Session, source: u16, plot_index: ?usize, group: []const u8, given: ViewRule) void {
+        var rule = given;
         var name: [max_name]u8 = undefined;
         var name_len: usize = 0;
         var digital = false;
@@ -229,6 +230,11 @@ pub const Panel = struct {
             name_len = @min(entry.label.len, max_name);
             @memcpy(name[0..name_len], entry.label[0..name_len]);
             digital = entry.digital;
+            // A rule that says nothing takes the unit of the source.
+            if (rule.unitText().len == 0 and rule.scale == 1 and rule.offset == 0) {
+                rule.unit = entry.unit;
+                rule.scale = entry.scale;
+            }
         }
         var target: ?*Plot = null;
         if (group.len != 0) {

@@ -10,6 +10,7 @@
 const std = @import("std");
 const Io = std.Io;
 const history = @import("history.zig");
+const view_rule = @import("view_rule.zig");
 
 /// How the raw 64-bit value of a source is read as a number.
 pub const Decode = union(enum) {
@@ -45,6 +46,10 @@ pub const Source = struct {
     decode: Decode,
     /// Value at the start of the run, as the sources list gives it.
     initial: u64,
+    /// Unit of the quantity and factor from the raw value to it, as the
+    /// sources list gives them; empty and 1 without a unit.
+    unit: [view_rule.unit_len:0]u8 = std.mem.zeroes([view_rule.unit_len:0]u8),
+    scale: f64 = 1,
     /// Display name, `scope.name` unless renamed (a variable shows its expression).
     label: []u8,
 
@@ -135,6 +140,15 @@ pub const Data = struct {
             .label = label,
         });
         try self.histories.append(self.gpa, null);
+    }
+
+    /// Sets the unit and scale of the last source added. Caller holds the lock.
+    pub fn setUnit(self: *Data, unit: []const u8, scale: f64) void {
+        const source = &self.sources.items[self.sources.items.len - 1];
+        const length = @min(unit.len, view_rule.unit_len);
+        @memcpy(source.unit[0..length], unit[0..length]);
+        source.unit[length] = 0;
+        source.scale = scale;
     }
 
     /// Sets how a source is read and named, once the protocol told what it holds (a variable watch).

@@ -1907,13 +1907,13 @@ pub const Server = struct {
     fn watchSources(self: *Server, request: Request) void {
         const hub = self.acquireWatch(request) orelse return;
         defer self.release();
-        const Source = struct { id: usize, scope: []const u8, name: []const u8, width: u8, kind: []const u8, signed: bool, initial: u64 };
+        const Source = struct { id: usize, scope: []const u8, name: []const u8, width: u8, kind: []const u8, signed: bool, initial: u64, unit: ?[]const u8, scale: f64 };
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const sources_list = arena.alloc(Source, hub.signals.len) catch return self.fail(request, "out of memory");
         for (hub.signals, sources_list, 0..) |signal, *slot, id| {
-            slot.* = .{ .id = id, .scope = signal.scope, .name = signal.name, .width = signal.width, .kind = @tagName(signal.kind), .signed = signal.signed, .initial = signal.initial };
+            slot.* = .{ .id = id, .scope = signal.scope, .name = signal.name, .width = signal.width, .kind = @tagName(signal.kind), .signed = signal.signed, .initial = signal.initial, .unit = signal.unit, .scale = signal.scale };
         }
         self.respond(request, .{ .signals = sources_list, .version = watch_stream.version });
     }

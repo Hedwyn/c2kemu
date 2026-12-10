@@ -22,6 +22,7 @@
 //! SPDX-License-Identifier: LGPL-3.0-only
 
 const std = @import("std");
+const analog_trace = @import("analog_trace.zig");
 
 /// ADC reference span: 0 V to `full_scale_uv`.
 pub const full_scale_uv: i64 = 3_300_000;
@@ -119,6 +120,10 @@ pub const Entry = struct {
     /// (`Memory.run_stop`), so that a lockstep master can refresh the voltage
     /// before the sample is taken.
     sample_stop: bool = false,
+    /// Traced signal of a stimulus that is a function of time: the ADC reports
+    /// its value (noise excluded) when a conversion samples it. Null for
+    /// inputs fed by changes, which report them themselves.
+    signal: ?*analog_trace.Signal = null,
 
     /// Voltage of the pin at `time_ps`, noise excluded, in microvolts.
     pub fn pinMicrovolts(self: Entry, time_ps: u64) i64 {

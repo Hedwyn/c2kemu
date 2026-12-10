@@ -634,10 +634,14 @@ pub const Adc = struct {
         const bit = @as(u16, 1) << n;
         self.converting &= ~bit;
         const full: i128 = if (self.sixteenBit()) 65535 else 4095;
-        const uv: i128 = if (self.analog) |inputs|
-            inputs.entryMicrovolts(self.channelInput(inputs, self.channel(n)), self.timePs(self.sample_at[n]))
-        else
-            analog.idle_uv;
+        const uv: i128 = if (self.analog) |inputs| blk: {
+            const stimulus = self.channelInput(inputs, self.channel(n));
+            const sample_ps = self.timePs(self.sample_at[n]);
+            if (stimulus) |entry| if (entry.signal) |signal| {
+                if (signal.live()) signal.publish(sample_ps, analog.evaluate(entry.source, sample_ps));
+            };
+            break :blk inputs.entryMicrovolts(stimulus, sample_ps);
+        } else analog.idle_uv;
         const code = std.math.clamp(@divFloor(uv * full * 2 + analog.full_scale_uv, 2 * analog.full_scale_uv), 0, full);
         self.results[n] = @intCast(code);
     }
@@ -866,6 +870,38 @@ test "plugin input is queried at the end of the sample window, not at the trigge
     const expected_uv: i128 = analog.evaluate(.{ .ramp = .{ .from_uv = 0, .to_uv = 3_300_000, .period_ps = 1_000_000_000 } }, sample_ps);
     const code = @divFloor(expected_uv * 4095 * 2 + analog.full_scale_uv, 2 * analog.full_scale_uv);
     try testing.expectEqual(code, f.adc.results[0]);
+}
+
+test "a stimulus that is a function of time is traced at the conversions that sample it" {
+    const analog_trace = @import("analog_trace.zig");
+    var f: Fixture = undefined;
+    f.init(.f28004x);
+    var cycles: u64 = 0;
+    var time: @import("timebase.zig").TimeBase = .init(&cycles, 100_000_000);
+    var bus: trace.Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    var registry: analog_trace.Registry = .{};
+    defer {
+        for (registry.signals.items) |signal| testing.allocator.destroy(signal);
+        registry.signals.deinit(testing.allocator);
+    }
+    const signal = try registry.add(testing.allocator, "A3", "A", 0);
+    try registry.connect(testing.allocator, &bus);
+    var buffer: [8]trace.Event = undefined;
+    var ring: trace.Ring = .init(&buffer);
+    try bus.subscribe(testing.allocator, .{ .ring = &ring });
+    try bus.begin(testing.allocator);
+    f.adc.trace = &bus;
+    f.inputs = .{ .entries = &.{.{ .pin = "A3", .source = .{ .constant = 825_000 }, .noise_uv = 100, .signal = signal }} };
+    f.setUp();
+    f.setSoc(0, 3, 14, 0);
+    for (0..2) |_| {
+        f.poke("SOCFRC1", 1);
+        f.adc.tick(1000);
+    }
+    // The noise-free value, once: the second sample did not change it.
+    try testing.expectEqual(1, ring.readable().len);
+    try testing.expectEqual(825_000, @as(i64, @bitCast(ring.readable()[0].value)));
 }
 
 test "a stopping pin asks the run to return when its conversion begins, others do not" {

@@ -69,6 +69,7 @@ pub const flash_fsm = @import("flash_fsm.zig");
 pub const probes = @import("probes.zig");
 pub const live_watch = @import("live_watch.zig");
 pub const plugin_signals = @import("plugin_signals.zig");
+pub const analog_trace = @import("analog_trace.zig");
 pub const util = @import("util/root.zig");
 pub const affinity = @import("affinity.zig");
 pub const run_registry = @import("run_registry.zig");

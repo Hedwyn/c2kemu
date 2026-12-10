@@ -650,6 +650,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
     }
     if (board) |b| try b.taps.connect(arena, &bus);
     if (board) |b| try b.signals.connect(arena, &bus);
+    if (board) |b| try b.analog_signals.connect(arena, &bus);
     var lockstep_session: emu.lockstep.Session = undefined;
     var lockstep_active = false;
     defer if (lockstep_active) lockstep_session.deinit();
@@ -750,6 +751,7 @@ fn runSession(io: Io, arena: std.mem.Allocator, config: Config, session: *Sessio
         .resets = &resets,
         .gpio_inputs = &gpio_inputs,
         .taps = if (board) |b| &b.taps else null,
+        .analog_signals = if (board) |b| &b.analog_signals else null,
         .gpio = &periph.gpio,
         .reset_controller = &periph.reset_controller,
         .mem = &mem,
@@ -1242,6 +1244,8 @@ const Run = struct {
     gpio_inputs: *emu.gpio_input.Inputs,
     /// Plugin taps on pins and analog outputs, told of the changes of a slice.
     taps: ?*emu.pin_tap.Dispatcher,
+    /// Traced analog inputs: their changes are reported once the run reaches them.
+    analog_signals: ?*emu.analog_trace.Registry,
     gpio: *emu.gpio.Gpio,
     reset_controller: *emu.reset.Controller,
     /// Told when host CAN frames are queued between slices.
@@ -1344,6 +1348,7 @@ const Run = struct {
             for (self.bus_logs) |log| try log.flush();
             for (self.can_logs) |log| try log.flush();
             if (self.taps) |taps| taps.flush();
+            if (self.analog_signals) |registry| registry.flush(self.time.nowPs());
             if (self.sampler) |sampler| sampler.sampleBoundary();
             try self.flushBackends();
             if (event == .software_breakpoint) break .software_breakpoint;

@@ -17,7 +17,7 @@ Custom DAP requests, sent on the session once a run exists (after `launch` or
 | Request | Arguments | Response body |
 |---|---|---|
 | `c2k/watch/open` | `endpoint`: `tcp:<port>` (0: a free port, default) or `unix:<path>` | `kind` (`tcp`, `unix`), `port`, `path` |
-| `c2k/watch/sources` | | `version`, `signals`: list of `id`, `scope`, `name`, `width`, `kind` (`wire`, `real`), `signed` (a `real` holding a two's complement integer), `initial` (value at the start of the run) |
+| `c2k/watch/sources` | | `version`, `signals`: list of `id`, `scope`, `name`, `width`, `kind` (`wire`, `real`), `signed` (a `real` holding a two's complement integer), `initial` (value at the start of the run), `unit` (`V`, `A`; null for a signal without one) and `scale` (factor from the raw value to `unit`: 1e-6 for the `analog.*` signals, 1 otherwise) |
 | `c2k/watch/subscribe` | `patterns`: signal globs, as `--vcd_signals` (`gpio.GPIO1*`) | `matched`: signals matching |
 | `c2k/watch/unsubscribe` | `patterns` | `matched` |
 | `c2k/watch/speed` | `factor` (optional): emulated time per wall-clock time, 0 for as fast as possible | `factor`, `adjustable` |
@@ -142,7 +142,7 @@ follow), `type: u8`, payload; frames of an unknown type are skipped.
 
 | Type | Payload |
 |---|---|
-| 0, `hello`: first frame | `version: u16` (1), `signal_count: u16` |
+| 0, `hello`: first frame | `version: u16` (2), `signal_count: u16` |
 | 1, `samples` | `seq: u32`, `dropped: u64`, `end_ps: u64`, `count: u32`, `count` records of `signal: u16`, `value: u64`, `time_ps: u64` |
 
 * `seq` counts batches, those lost included: a jump is a gap.

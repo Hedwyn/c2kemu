@@ -139,6 +139,7 @@ kanban-plugin: board
 
 ## In progress
 
+- [ ] [[M16.19 Analog input signals]] #M16
 - [ ] [[M16.14 Layout files and panel defaults]] #M16
 - [ ] [[M16.13 Observable headless runs]] #M16
 - [ ] [[M16.11 CAN log and command panel]] #M16

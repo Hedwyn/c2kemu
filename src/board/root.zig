@@ -99,6 +99,7 @@ const analog_mod = @import("../analog.zig");
 const gpio_input = @import("../gpio_input.zig");
 const pin_tap = @import("../pin_tap.zig");
 const plugin_signals = @import("../plugin_signals.zig");
+const analog_trace = @import("../analog_trace.zig");
 const devid = @import("../devid.zig");
 const ti_otp = @import("../ti_otp.zig");
 const lockstep = @import("../lockstep/root.zig");
@@ -224,6 +225,9 @@ pub const Board = struct {
     taps: pin_tap.Dispatcher = .{},
     /// Signals published by plugins; the run connects it to the trace bus.
     signals: plugin_signals.Registry = .{},
+    /// Traced signals of the analog inputs (`analog.<pin>`); the run connects
+    /// it to the trace bus.
+    analog_signals: analog_trace.Registry = .{},
     /// What a lockstep master drives and watches (`[lockstep]`).
     lockstep: lockstep.Wiring = .{},
     /// Nodes of the CAN buses: `[[can]]` entries, then plugins.
@@ -594,6 +598,7 @@ pub const Board = struct {
                     const input = try arena.create(lockstep.session.AnalogInput);
                     input.* = .{ .gpa = arena };
                     if (scale) |known| input.idle = known.microUnits(analog_mod.idle_uv);
+                    input.trace(try self.analogSignal(pin_name, scale, input.idle));
                     const pin_z = try arena.allocSentinel(u8, pin.len, 0);
                     @memcpy(pin_z, pin);
                     try added.append(arena, .{ .pin = pin, .scale = scale, .source = .{ .plugin = .{ .driver = input.driver(), .pin = pin_z } } });
@@ -761,9 +766,22 @@ pub const Board = struct {
                 },
                 else => return diag.fail(entry.line, "analog.{s}: expected millivolts or a table, got {s}", .{ entry.key, entry.value.typeName() }),
             }
+            const initial = switch (parsed.source) {
+                .plugin => if (scale) |known| known.microUnits(analog_mod.idle_uv) else analog_mod.idle_uv,
+                else => analog_mod.evaluate(parsed.source, 0),
+            };
+            const first_member = std.mem.sliceTo(pin, '/');
+            parsed.signal = try self.analogSignal(first_member, scale, initial);
             try entries.append(arena, parsed);
         }
         self.analog.entries = entries.items;
+    }
+
+    /// Traced signal `analog.<name>` of an analog input, in micro-units of
+    /// the quantity of its pin (volts without a scale).
+    pub fn analogSignal(self: *Board, name: []const u8, scale: ?analog_mod.Scale, initial: i64) !*analog_trace.Signal {
+        const arena = self.arena.allocator();
+        return self.analog_signals.add(arena, try arena.dupe(u8, name), if (scale) |known| known.unit else "V", initial);
     }
 
     /// Source of an `[analog]` entry given by a plugin:
