@@ -691,6 +691,9 @@ pub const Panel = struct {
             _ = plot.traces.orderedRemove(i);
         }
 
+        // Margin around auto-fitted data so edge curves are not clipped by the frame.
+        zgui.plot.pushStyleVar2f(.{ .idx = .fit_padding, .v = .{ 0, 0.08 } });
+        defer zgui.plot.popStyleVar(.{});
         if (!zgui.plot.beginPlot("##plot", .{ .w = width, .h = height, .flags = .{ .no_title = true } })) return;
         defer zgui.plot.endPlot();
         zgui.plot.setupAxis(.x1, .{ .flags = .{ .no_label = true } });
