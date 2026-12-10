@@ -1575,7 +1575,7 @@ pub const Server = struct {
     }
 
     /// Custom request `c2k/ui/config`: what the UI file says the UI opens on:
-    /// `preloadedSignals` (signal labels to plot) and `view` (panel name to
+    /// `preloadedSignals` (`signal` label to plot, optional `label` to show) and `view` (panel name to
     /// shown). Both empty without a UI file. Panel names are not checked here.
     fn uiConfig(self: *Server, request: Request) void {
         const loaded: ?*const ui_file.Loaded = blk: {
@@ -1591,7 +1591,7 @@ pub const Server = struct {
             view.map.put(arena, entry.name, entry.shown) catch return self.fail(request, "out of memory");
         };
         self.respond(request, .{
-            .preloadedSignals = if (loaded) |found| found.preloaded_signals else &[_][]const u8{},
+            .preloadedSignals = if (loaded) |found| found.preloaded_signals else &[_]ui_file.PreloadedSignal{},
             .view = view,
         });
     }

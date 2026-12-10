@@ -5,7 +5,8 @@
 //! inputs = ["analog.A2", "gpio.GPIO8"]   # pins the UI drives (one source per pin)
 //! can = ["MCANA"]                        # CAN buses the CAN panel shows and sends on
 //! can_db = "commands.kcd"                # signal database (KCD) naming and decoding the frames
-//! preloaded_signals = ["gpio.GPIO23"]    # signals the UI plots at start (labels as `--plot`)
+//! preloaded_signals = ["gpio.GPIO23",    # signals the UI plots at start (labels as `--plot`);
+//!   { signal = "buck.il1", label = "Inductor current" }]   # a table gives the name shown
 //!
 //! [view]                           # panels shown (true) or hidden (false) at start
 //! source = false
@@ -48,10 +49,18 @@ pub const ViewEntry = struct {
     shown: bool,
 };
 
+/// A signal the UI plots at start.
+pub const PreloadedSignal = struct {
+    /// Label of the signal in the run.
+    signal: []const u8,
+    /// Name the UI shows instead; empty for `signal`.
+    label: []const u8 = "",
+};
+
 /// What the UI file gives the run. Lives as long as the board.
 pub const Loaded = struct {
     /// Signals the UI plots at start.
-    preloaded_signals: []const []const u8 = &.{},
+    preloaded_signals: []const PreloadedSignal = &.{},
     /// Panels forced shown or hidden at start; the others follow availability.
     view: []const ViewEntry = &.{},
     /// Pins the UI drives and parts it draws, with the other inputs of the board.
@@ -83,22 +92,36 @@ pub fn load(board: *Board, source: []const u8, files: ?models.Files, diag: *Diag
     return .{ .inputs = .{ .slots = slots, .foreign = try foreignInputs(board, slots), .components = components }, .can = can, .preloaded_signals = preloaded, .view = view };
 }
 
-/// Reads `preloaded_signals`: non-empty signal labels.
-fn preloadedSignals(arena: std.mem.Allocator, table: *toml.Table, diag: *Diagnostic) ![]const []const u8 {
+/// Reads `preloaded_signals`: signal labels, or `{ signal, label }` tables.
+fn preloadedSignals(arena: std.mem.Allocator, table: *toml.Table, diag: *Diagnostic) ![]const PreloadedSignal {
     const entry = table.get("preloaded_signals") orelse return &.{};
     const items = switch (entry.value) {
         .array => |array| array.items.items,
         else => return diag.fail(entry.line, "preloaded_signals: expected an array of signal names", .{}),
     };
-    const names = try arena.alloc([]const u8, items.len);
-    for (items, names) |item, *name| {
-        name.* = switch (item) {
-            .string => |text| text,
-            else => return diag.fail(entry.line, "preloaded_signals: expected signal names (\"gpio.GPIO23\")", .{}),
+    const signals = try arena.alloc(PreloadedSignal, items.len);
+    for (items, signals, 0..) |item, *preloaded, index| {
+        preloaded.* = switch (item) {
+            .string => |text| .{ .signal = text },
+            .table => |sub| blk: {
+                const fields: toml.Fields = .{ .table = sub, .diag = diag, .context = "preloaded_signals" };
+                const signal = try fields.string("signal") orelse
+                    return diag.fail(entry.line, "preloaded_signals: a table needs 'signal'", .{});
+                const label = try fields.string("label") orelse "";
+                if (fields.table.find("label") != null and label.len == 0)
+                    return diag.fail(entry.line, "preloaded_signals: empty label for '{s}'", .{signal});
+                try fields.finish();
+                break :blk .{ .signal = signal, .label = label };
+            },
+            else => return diag.fail(entry.line, "preloaded_signals: expected signal names (\"gpio.GPIO23\") or {{ signal, label }} tables", .{}),
         };
-        if (name.len == 0) return diag.fail(entry.line, "preloaded_signals: empty signal name", .{});
+        if (preloaded.signal.len == 0) return diag.fail(entry.line, "preloaded_signals: empty signal name", .{});
+        for (signals[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.signal, preloaded.signal))
+                return diag.fail(entry.line, "preloaded_signals: duplicate signal '{s}'", .{preloaded.signal});
+        }
     }
-    return names;
+    return signals;
 }
 
 /// Reads `[view]`: one boolean per panel.
@@ -373,16 +396,31 @@ test "preloaded signals and view" {
     var diag: Diagnostic = .{};
     const loaded = try load(board, "preloaded_signals = ['gpio.GPIO23', 'x.y']\n[view]\nsource = false\ncan = true\n", null, &diag);
     try testing.expectEqual(@as(usize, 2), loaded.preloaded_signals.len);
-    try testing.expectEqualStrings("x.y", loaded.preloaded_signals[1]);
+    try testing.expectEqualStrings("x.y", loaded.preloaded_signals[1].signal);
+    try testing.expectEqualStrings("", loaded.preloaded_signals[1].label);
     try testing.expectEqual(@as(usize, 2), loaded.view.len);
     try testing.expectEqualStrings("source", loaded.view[0].name);
     try testing.expect(!loaded.view[0].shown);
     try testing.expect(loaded.view[1].shown);
 }
 
+test "preloaded signal labels" {
+    const board = try loadBoard(board_head);
+    defer board.destroy();
+    var diag: Diagnostic = .{};
+    const loaded = try load(board, "preloaded_signals = ['a.b', { signal = 'x.y', label = 'Current' }]\n", null, &diag);
+    try testing.expectEqualStrings("a.b", loaded.preloaded_signals[0].signal);
+    try testing.expectEqualStrings("x.y", loaded.preloaded_signals[1].signal);
+    try testing.expectEqualStrings("Current", loaded.preloaded_signals[1].label);
+}
+
 test "rejected preloaded signals and view" {
+    try expectRejected(board_head, "preloaded_signals = [{ label = 'a' }]\n", 1, "preloaded_signals: a table needs 'signal'");
+    try expectRejected(board_head, "preloaded_signals = [{ signal = 'a', label = '' }]\n", 1, "preloaded_signals: empty label for 'a'");
+    try expectRejected(board_head, "preloaded_signals = [{ signal = 'a', name = 'b' }]\n", 1, "preloaded_signals: unknown key 'name'");
+    try expectRejected(board_head, "preloaded_signals = ['a', { signal = 'a' }]\n", 1, "preloaded_signals: duplicate signal 'a'");
     try expectRejected(board_head, "preloaded_signals = 'a'\n", 1, "preloaded_signals: expected an array of signal names");
-    try expectRejected(board_head, "preloaded_signals = [1]\n", 1, "preloaded_signals: expected signal names (\"gpio.GPIO23\")");
+    try expectRejected(board_head, "preloaded_signals = [1]\n", 1, "preloaded_signals: expected signal names (\"gpio.GPIO23\") or { signal, label } tables");
     try expectRejected(board_head, "preloaded_signals = ['']\n", 1, "preloaded_signals: empty signal name");
     try expectRejected(board_head, "[view]\nsource = 'no'\n", 2, "view.source: expected a boolean, got a string");
     try expectRejected(board_head, "view = 1\n", 1, "ui file.view: expected a table, got an integer");

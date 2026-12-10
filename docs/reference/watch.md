@@ -68,7 +68,7 @@ What the UI file (see [UI file](ui-file.md)) says the UI opens on; read once at 
 
 | Request | Arguments | Response body |
 |---|---|---|
-| `c2k/ui/config` | | `preloadedSignals`: signal labels to plot; `view`: panel name to boolean (shown or hidden). Both empty without a UI file |
+| `c2k/ui/config` | | `preloadedSignals`: signals to plot, each `signal` (label) and optional `label` (name to show); `view`: panel name to boolean (shown or hidden). Both empty without a UI file |
 
 Panel names are not checked by the emulator: the UI warns about an unknown one.
 

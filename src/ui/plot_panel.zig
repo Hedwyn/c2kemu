@@ -80,12 +80,21 @@ const Trace = struct {
     /// Label of the source when the trace was added: a new run that reuses the id for something else drops it.
     name: [max_name]u8,
     name_len: u8,
+    /// Custom label shown instead of `name` (UI file); empty for the label of the source.
+    display: [max_name]u8 = undefined,
+    display_len: u8 = 0,
     rule: ViewRule = .{},
     points: history.Points = .{},
     key: Key = .{},
 
     fn nameText(self: *const Trace) []const u8 {
         return self.name[0..self.name_len];
+    }
+
+    /// What the panel shows: the custom label when there is one, the source label otherwise.
+    fn displayText(self: *const Trace) []const u8 {
+        if (self.display_len != 0) return self.display[0..self.display_len];
+        return self.nameText();
     }
 };
 
@@ -218,6 +227,11 @@ pub const Panel = struct {
     /// `addSignal` with a view rule for the trace. A non-empty `group` names the plot the trace goes to: the plot
     /// of that name, made when there is none (a drop target `plot_index` is ignored then).
     pub fn addTrace(self: *Panel, session: *Session, source: u16, plot_index: ?usize, group: []const u8, given: ViewRule) void {
+        self.addLabeledTrace(session, source, plot_index, group, given, "");
+    }
+
+    /// `addTrace` showing `display` instead of the label of the source (empty: the label of the source).
+    pub fn addLabeledTrace(self: *Panel, session: *Session, source: u16, plot_index: ?usize, group: []const u8, given: ViewRule, display: []const u8) void {
         var rule = given;
         var name: [max_name]u8 = undefined;
         var name_len: usize = 0;
@@ -276,7 +290,10 @@ pub const Panel = struct {
                 target = &self.plots.items[self.plots.items.len - 1];
             }
         }
-        target.?.traces.append(self.gpa, .{ .source = source, .name = name, .name_len = @intCast(name_len), .rule = rule }) catch return;
+        var trace: Trace = .{ .source = source, .name = name, .name_len = @intCast(name_len), .rule = rule };
+        trace.display_len = @intCast(@min(display.len, max_name));
+        @memcpy(trace.display[0..trace.display_len], display[0..trace.display_len]);
+        target.?.traces.append(self.gpa, trace) catch return;
         session.subscribe(source);
     }
 
@@ -658,7 +675,7 @@ pub const Panel = struct {
         var removed_trace: ?usize = null;
         for (plot.traces.items, 0..) |*trace, i| {
             var chip: [max_name + 8:0]u8 = undefined;
-            const text = std.fmt.bufPrintSentinel(&chip, "{s} x##{d}", .{ trace.nameText(), trace.source }, 0) catch continue;
+            const text = std.fmt.bufPrintSentinel(&chip, "{s} x##{d}", .{ trace.displayText(), trace.source }, 0) catch continue;
             // Chips wrap like text: on the same line when the next one fits in the panel.
             if (i > 0) {
                 const next_width = zgui.calcTextSize(text, .{})[0] + 2 * zgui.getStyle().frame_padding[0] + zgui.getStyle().item_spacing[0];
@@ -666,7 +683,7 @@ pub const Panel = struct {
             }
             if (zgui.smallButton(text)) removed_trace = i;
             if (zgui.beginPopupContextItem()) {
-                zgui.textUnformatted(trace.nameText());
+                zgui.textUnformatted(trace.displayText());
                 if (!plot.digital) {
                     zgui.setNextItemWidth(120);
                     _ = zgui.inputDouble("scale", .{ .v = &trace.rule.scale, .cfmt = "%.6g" });
@@ -710,7 +727,7 @@ pub const Panel = struct {
 
         for (plot.traces.items, 0..) |*trace, i| {
             var label: [max_name + 24:0]u8 = undefined;
-            const text = std.fmt.bufPrintSentinel(&label, "{s}##t{d}", .{ trace.nameText(), i }, 0) catch continue;
+            const text = std.fmt.bufPrintSentinel(&label, "{s}##t{d}", .{ trace.displayText(), i }, 0) catch continue;
             if (trace.rule.color) |color| zgui.plot.setNextLineStyle(.{ .col = color });
             zgui.plot.plotLine(text, f64, .{ .xv = trace.points.xs.items, .yv = trace.points.ys.items });
         }
@@ -758,9 +775,9 @@ pub const Panel = struct {
             const unit = trace.rule.unitText();
             if (h.valueAt(time_ps)) |raw| {
                 const shown = if (plot.digital) raw else trace.rule.shown(raw);
-                zgui.text("{s}: {d:.6} {s}", .{ trace.nameText(), shown, unit });
+                zgui.text("{s}: {d:.6} {s}", .{ trace.displayText(), shown, unit });
             } else {
-                zgui.text("{s}: no value", .{trace.nameText()});
+                zgui.text("{s}: no value", .{trace.displayText()});
             }
             if (h.nearestEdge(time_ps)) |edge| {
                 zgui.sameLine(.{});

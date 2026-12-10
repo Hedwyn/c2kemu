@@ -193,10 +193,13 @@ const Prune = struct {
     /// Frames since the run answered, for the missing-signal warning.
     frames_waiting: u32 = 0,
 
-    const Preloaded = struct { label: []u8, plotted: bool = false, warned: bool = false };
+    const Preloaded = struct { label: []u8, display: []u8, plotted: bool = false, warned: bool = false };
 
     fn deinit(self: *Prune, gpa: std.mem.Allocator) void {
-        for (self.preloaded.items) |item| gpa.free(item.label);
+        for (self.preloaded.items) |item| {
+            gpa.free(item.label);
+            gpa.free(item.display);
+        }
         self.preloaded.deinit(gpa);
         for (self.view.items) |item| gpa.free(item.name);
         self.view.deinit(gpa);
@@ -800,15 +803,19 @@ fn pruneEmptyPanels(app: *App) void {
     }
 }
 
-/// Keeps the `preloadedSignals` and `view` of a `c2k/ui/config` body.
+/// Keeps the `preloadedSignals` (`signal`, optional `label`) and `view` of a `c2k/ui/config` body.
 fn readUiConfig(app: *App, text: []const u8) void {
-    const Config = struct { preloadedSignals: []const []const u8 = &.{}, view: std.json.ArrayHashMap(bool) = .{} };
+    const Config = struct { preloadedSignals: []const struct { signal: []const u8, label: []const u8 = "" } = &.{}, view: std.json.ArrayHashMap(bool) = .{} };
     const parsed = std.json.parseFromSlice(Config, app.gpa, text, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
     const state = &app.prune;
-    for (parsed.value.preloadedSignals) |label| {
-        const copy = app.gpa.dupe(u8, label) catch return;
-        state.preloaded.append(app.gpa, .{ .label = copy }) catch return app.gpa.free(copy);
+    for (parsed.value.preloadedSignals) |preloaded| {
+        const copy = app.gpa.dupe(u8, preloaded.signal) catch return;
+        const display = app.gpa.dupe(u8, preloaded.label) catch return app.gpa.free(copy);
+        state.preloaded.append(app.gpa, .{ .label = copy, .display = display }) catch {
+            app.gpa.free(copy);
+            return app.gpa.free(display);
+        };
     }
     var entries = parsed.value.view.map.iterator();
     while (entries.next()) |entry| {
@@ -855,7 +862,7 @@ fn applyStartupPlots(app: *App, options: Options, plotted: *[max_plot_options]bo
         }
         if (found) |id| {
             item.plotted = true;
-            app.plots.addSignal(&app.session, id, null);
+            app.plots.addLabeledTrace(&app.session, id, null, "", .{}, item.display);
         } else if (state.frames_waiting > preloaded_grace_frames and !item.warned) {
             item.warned = true;
             var buffer: [200]u8 = undefined;

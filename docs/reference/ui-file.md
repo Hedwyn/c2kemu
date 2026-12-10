@@ -20,7 +20,10 @@ Not combined with `--lockstep`: the master drives the pins and the CAN buses.
 inputs = ["analog.A2", "gpio.GPIO8"]
 can = ["MCANA"]
 can_db = "commands.kcd"
-preloaded_signals = ["gpio.GPIO23", "buck_plant.il1_mA"]
+preloaded_signals = [
+  "gpio.GPIO23",
+  { signal = "buck_plant.il1_mA", label = "Inductor current" },
+]
 
 [view]
 source = false
@@ -42,7 +45,7 @@ Unknown keys are rejected; errors name the file and the line.
 | `can` | array of strings | CAN modules (`MCANA`, `CANA`, ...) the CAN panel shows and sends frames on. Each needs a node on the board: a [`[[can]]`](board-file.md#can) entry without `script`, which acknowledges frames in every run and sends what the panel queues |
 | `can_db` | string | signal database in KCD (Kayak XML) format (relative paths as for `[[can]]` scripts). The panel names and decodes the frames of its messages and builds frames from signal values. The `<Bus>` of the file named like the module is used, or the only bus of the file. Needs `can` |
 
-| `preloaded_signals` | array of strings | signals the UI follows and plots (one plot each) as soon as the run lists them, named by their label as with `--plot` (no globs). Added to the `--plot` options. A name the run does not list gives a console warning |
+| `preloaded_signals` | array of strings or tables | signals the UI follows and plots (one plot each) as soon as the run lists them, named by their label as with `--plot` (no globs). Added to the `--plot` options. A name the run does not list gives a console warning. An entry is a string (the signal label) or a table `{ signal = "...", label = "..." }`: `signal` is required, `label` is the name the plot shows for it instead of the signal label (non-empty; it changes the display only, not the lookup or the VCD export). A signal listed twice is an error |
 
 The UI sets a value at any time; the emulator applies it at the start of its next run slice,
 stamped with the emulated time reached then (a value set while the run is stopped applies
