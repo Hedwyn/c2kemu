@@ -167,6 +167,8 @@ test "led_blink: the stream carries the VCD export's value changes at the same t
 
     var received: usize = 0;
     var last_seq: ?u32 = null;
+    // Selecting a signal delivers its value at that time first: both start low at time 0.
+    var seeds_left: usize = 2;
     while (received < expected.items.len) {
         const samples = (try client.next()).samples;
         if (last_seq) |seq| try testing.expectEqual(seq +% 1, samples.seq);
@@ -174,6 +176,12 @@ test "led_blink: the stream carries the VCD export's value changes at the same t
         try testing.expectEqual(0, samples.dropped);
         for (0..samples.count) |i| {
             const sample = samples.at(i);
+            if (seeds_left > 0) {
+                try testing.expectEqual(0, sample.time_ps);
+                try testing.expectEqual(0, sample.value);
+                seeds_left -= 1;
+                continue;
+            }
             try testing.expectEqualDeep(expected.items[received], sample);
             received += 1;
         }

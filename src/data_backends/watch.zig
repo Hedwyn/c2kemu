@@ -644,7 +644,7 @@ test "records are cut into batches with sequence numbers and drop counts" {
     var time_base: @import("../timebase.zig").TimeBase = .init(&zero_cycles, 1_000_000);
     var bus: trace.Bus = .init(&time_base);
     defer bus.deinit(t.allocator);
-    const id = try bus.register(t.allocator, .{ .scope = "gpio", .name = "GPIO1" });
+    const id = try bus.register(t.allocator, .{ .scope = "gpio", .name = "GPIO1", .held = false });
     var hub: Hub = undefined;
     try hub.init(t.allocator, t.io, &bus, false, false);
     defer hub.deinit();
@@ -734,7 +734,7 @@ test "sender-side encoding gives the frames the emulation thread made" {
     var bus: trace.Bus = .init(&time_base);
     defer bus.deinit(t.allocator);
     var ids: [3]trace.SignalId = undefined;
-    for (&ids, [_][]const u8{ "a", "b", "c" }) |*id, name| id.* = try bus.register(t.allocator, .{ .scope = "s", .name = name, .width = 16 });
+    for (&ids, [_][]const u8{ "a", "b", "c" }) |*id, name| id.* = try bus.register(t.allocator, .{ .scope = "s", .name = name, .width = 16, .held = false });
     var hub: Hub = undefined;
     try hub.init(t.allocator, t.io, &bus, false, false);
     defer hub.deinit();

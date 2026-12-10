@@ -64,7 +64,7 @@ pub const Sampler = struct {
     pub fn connect(gpa: std.mem.Allocator, bus: *trace.Bus, mem: *memory.Memory) !Sampler {
         var first_signal: trace.SignalId = 0;
         for (slot_names, 0..) |name, i| {
-            const id = try bus.register(gpa, .{ .scope = "watch", .name = name, .width = 64 });
+            const id = try bus.register(gpa, .{ .scope = "watch", .name = name, .width = 64, .held = false });
             if (i == 0) first_signal = id;
         }
         return .{ .bus = bus, .mem = mem, .first_signal = first_signal };

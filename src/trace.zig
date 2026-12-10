@@ -39,6 +39,9 @@ pub const Signal = struct {
     /// Value at the start of the run.
     initial: u64 = 0,
     kind: Kind = .wire,
+    /// The value holds between publications (a level). False for a stream of readings, where each
+    /// publication is a sample and no value is current in between.
+    held: bool = true,
     /// A `real` signal whose value is a two's complement `i64`.
     signed: bool = false,
     /// Unit of the quantity a `real` signal holds (`V`, `A`), null for none.
@@ -87,6 +90,9 @@ pub const Bus = struct {
     /// Counts `select` calls: devices that cache `isSelected` answers compare
     /// it to know when to ask again.
     generation: u32 = 0,
+    /// Last value published per signal (its `initial` until then), indexed by `SignalId`.
+    /// Recorded whether or not a subscriber selects the signal.
+    values: []u64 = &.{},
 
     const Entry = struct {
         ring: *Ring,
@@ -104,6 +110,7 @@ pub const Bus = struct {
 
     pub fn deinit(self: *Bus, gpa: std.mem.Allocator) void {
         for (self.entries.items) |*entry| entry.selected.deinit(gpa);
+        gpa.free(self.values);
         self.entries.deinit(gpa);
         self.signals.deinit(gpa);
     }
@@ -133,12 +140,23 @@ pub const Bus = struct {
 
     /// Replaces what subscriber `index` receives by `ids`, from now on. Only
     /// called by the thread that publishes, between publications (e.g. between
-    /// run slices). Events already in the ring stay.
+    /// run slices). Events already in the ring stay. A wire signal selected
+    /// anew is delivered once with its value now, so that a subscriber knows
+    /// it before the first change. Neither is a `real` signal (its value is only
+    /// computed while selected, and its device reports it on selection) nor a
+    /// signal that is not `held`.
     pub fn select(self: *Bus, index: usize, ids: []const SignalId) void {
         std.debug.assert(self.started);
-        const selected = &self.entries.items[index].selected;
-        selected.unsetAll();
-        for (ids) |id| selected.set(id);
+        const entry = &self.entries.items[index];
+        const cycle = self.time_base.cycles.*;
+        const time_ps = self.time_base.psAt(cycle);
+        for (ids) |id| {
+            if (entry.selected.isSet(id) or self.signals.items[id].kind == .real or !self.signals.items[id].held) continue;
+            const event: Event = .{ .cycle = cycle, .time_ps = time_ps, .signal = id, .value = self.values[id] };
+            _ = entry.ring.pushDraining(event, &entry.drain_handler, &entry.err);
+        }
+        entry.selected.unsetAll();
+        for (ids) |id| entry.selected.set(id);
         self.generation +%= 1;
     }
 
@@ -152,6 +170,8 @@ pub const Bus = struct {
                 if (entry.patterns == null or matchesAny(entry.patterns.?, signal)) entry.selected.set(id);
             }
         }
+        self.values = try gpa.alloc(u64, signals.len);
+        for (signals, self.values) |signal, *value| value.* = signal.initial;
         self.started = true;
     }
 
@@ -166,6 +186,7 @@ pub const Bus = struct {
     /// advanced.
     pub fn publishAt(self: *Bus, id: SignalId, value: u64, cycle: u64, time_ps: u64) void {
         std.debug.assert(self.started);
+        self.values[id] = value;
         const event: Event = .{ .cycle = cycle, .time_ps = time_ps, .signal = id, .value = value };
         for (self.entries.items) |*entry| {
             if (!entry.selected.isSet(id)) continue;
@@ -342,6 +363,35 @@ test "events fan out to the rings of selecting subscribers, stamped with cycle c
         .{ .cycle = 7, .time_ps = 70_000, .signal = b, .value = 1 },
     }, take(&all, &out));
     try testing.expectEqualSlices(Event, &.{.{ .cycle = 7, .time_ps = 70_000, .signal = b, .value = 1 }}, take(&some, &out));
+}
+
+test "selecting a signal anew delivers its current value, also when it changed while unselected" {
+    var cycles: u64 = 0;
+    var time: TimeBase = .init(&cycles, test_hz);
+    var bus: Bus = .init(&time);
+    defer bus.deinit(testing.allocator);
+    const high = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "HIGH", .initial = 1 });
+    const moved = try bus.register(testing.allocator, .{ .scope = "gpio", .name = "MOVED" });
+    const analog = try bus.register(testing.allocator, .{ .scope = "adc", .name = "V", .kind = .real, .width = 64 });
+
+    var buf: [8]Event = undefined;
+    var ring: Ring = .init(&buf);
+    const index = try bus.subscribeAt(testing.allocator, .{ .ring = &ring, .patterns = &.{"nothing"} });
+    try bus.begin(testing.allocator);
+
+    cycles = 3;
+    bus.publish(moved, 1);
+    cycles = 7;
+    bus.select(index, &.{ high, moved, analog });
+    var out: [8]Event = undefined;
+    try testing.expectEqualSlices(Event, &.{
+        .{ .cycle = 7, .time_ps = 70_000, .signal = high, .value = 1 },
+        .{ .cycle = 7, .time_ps = 70_000, .signal = moved, .value = 1 },
+    }, take(&ring, &out));
+
+    // Still selected: no second seed.
+    bus.select(index, &.{ high, moved });
+    try testing.expectEqual(@as(usize, 0), take(&ring, &out).len);
 }
 
 test "ring wraps around and keeps event order" {
